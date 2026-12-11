@@ -7,6 +7,8 @@ from pathlib import Path
 
 from loguru import logger
 
+from src.control import ControlNotReady
+
 # 尝试导入 MinerU；4.x 走 mineru.parser SDK，3.4.5 走 cli.common
 MINERU4 = False
 MINERU_AVAILABLE = False
@@ -137,6 +139,9 @@ async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, t
             if control_service is not None:
                 await control_service.before_parse()
                 control_active = True
+        except ControlNotReady:
+            # 严格让卡：控制面拒绝必须让调用方看到明确失败，不能吞成 None
+            raise
         except Exception as e:
             logger.error(f"OCR 控制面拒绝解析: {e}")
             return None

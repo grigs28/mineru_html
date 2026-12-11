@@ -43,7 +43,7 @@ from src.file.handler import sanitize_filename, image_to_base64, replace_image_w
 from src.file.pdf_processor import parse_pdf, to_pdf
 from src.utils.vram import cleanup_vram, check_vram_available
 from src.utils.helpers import _ensure_output_dir
-from src.control import ControlService, set_control_service
+from src.control import ControlNotReady, ControlService, set_control_service
 from src.control.app import start_control_server, start_control_monitor
 from src.control.mineru_backend import create_mineru_backend
 
@@ -897,6 +897,13 @@ async def parse_files(
                 "file_name": pdf_file_names[0] if pdf_file_names else "unknown"
             })
         
+    except ControlNotReady as e:
+        # 严格让卡：控制面未加载/加载失败时明确失败，绝不能返回示例内容冒充成功
+        logger.warning(f"/file_parse 被控制面拒绝: {e.code}")
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": e.code},
+        )
     except Exception as e:
         logger.exception(e)
         return JSONResponse(

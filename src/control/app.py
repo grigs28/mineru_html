@@ -1,6 +1,6 @@
 """控制口 FastAPI 应用与 uvicorn 启动器。
 
-生产：控制口只发布到宿主机 127.0.0.1:5556 → 容器 7861；
+生产：控制口只发布到宿主机 127.0.0.1:5557 → 容器 7861；
 控制口进程在容器内监听 0.0.0.0:7861（Docker 端口映射要求）。
 业务口 7860/5555 不受影响。
 """
@@ -48,6 +48,8 @@ def create_control_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        # Aster 契约要求不返回 3xx（含斜杠重定向）
+        redirect_slashes=False,
     )
 
     async def require_token(x_control_token: Optional[str] = Header(default=None)) -> None:

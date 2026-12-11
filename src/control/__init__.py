@@ -4,9 +4,16 @@
 业务端口 5555/7860 保持不变。
 """
 
-from .service import ControlResult, ControlService, get_control_service, set_control_service
+from .service import (
+    ControlNotReady,
+    ControlResult,
+    ControlService,
+    get_control_service,
+    set_control_service,
+)
 
 __all__ = [
+    "ControlNotReady",
     "ControlResult",
     "ControlService",
     "get_control_service",
