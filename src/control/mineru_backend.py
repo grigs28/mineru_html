@@ -60,6 +60,12 @@ def _default_measure_gpu(auto_track: bool = False) -> Optional[int]:
     return measure_engine_gpu_mem_mb(auto_track=auto_track)
 
 
+def _default_process_present() -> bool:
+    from .gpu import engine_process_present
+
+    return engine_process_present()
+
+
 class MinerU345Backend:
     def __init__(
         self,
@@ -67,11 +73,13 @@ class MinerU345Backend:
         measure_gpu: Optional[Callable[..., Optional[int]]] = None,
         preload: Optional[Callable[[], None]] = None,
         shutdown: Optional[Callable[[], None]] = None,
+        process_present: Optional[Callable[[], bool]] = None,
     ):
         self._engine_provider = engine_provider or _get_async_llm
         self._measure_gpu = measure_gpu or _default_measure_gpu
         self._preload = preload or _default_preload
         self._shutdown = shutdown or _default_shutdown
+        self._process_present = process_present or _default_process_present
 
     def engine_loaded(self) -> bool:
         try:
@@ -144,7 +152,16 @@ class MinerU345Backend:
         while gpu is not None and gpu >= UNLOAD_GPU_THRESHOLD_MB and time.monotonic() < deadline:
             await asyncio.sleep(GPU_POLL_INTERVAL_S)
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
+
         if gpu is None:
-            # 引擎进程已退出时 NVML 可能取不到；以 engine_loaded 为准
-            return 0 if not self.engine_loaded() else int(UNLOAD_GPU_THRESHOLD_MB)
+            # 显存查询失败：只有确认 EngineCore 进程已退出才认为释放；
+            # 否则必须报错，不能把故障当成 0 MB（fail closed）。
+            try:
+                present = bool(self._process_present())
+            except Exception:
+                present = True
+            if present:
+                raise RuntimeError("gpu_measure_unavailable")
+            return 0
+
         return int(gpu)

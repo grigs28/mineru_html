@@ -9,6 +9,7 @@
 """
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.control.app import create_control_app
@@ -66,9 +67,11 @@ class SlowBackend(FakeBackend):
         return 0
 
 
-def _service(backend=None, waiting=0, active=0):
+def _service(backend=None, waiting=0, active=0, auto_load=True):
     backend = backend or FakeBackend()
-    svc = ControlService(backend=backend, waiting_provider=lambda: waiting)
+    svc = ControlService(
+        backend=backend, waiting_provider=lambda: waiting, auto_load=auto_load
+    )
     svc.state = "loaded"
     svc.gpu_mem_mb = backend.gpu_mem_mb
     svc.engine_present = backend.engine_loaded()
@@ -284,6 +287,38 @@ def test_before_parse_waits_for_running_unload_then_loads():
     asyncio.run(run())
     assert backend.load_calls == 1
     assert svc.state == "loaded"
+
+
+def test_before_parse_rejects_when_auto_load_disabled():
+    """严格让卡模式：未加载时业务请求不得绕过 /control/load 把模型拉起。"""
+    backend = FakeBackend()
+    backend.engine_present = False
+    backend.gpu_mem_mb = 0
+    svc = _service(backend, auto_load=False)
+    svc.state = "unloaded"
+    svc.gpu_mem_mb = 0
+    svc.engine_present = False
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(svc.before_parse())
+
+    assert backend.load_calls == 0
+    assert svc.health()["active_requests"] == 0
+
+
+def test_control_load_still_works_when_auto_load_disabled():
+    backend = FakeBackend()
+    backend.engine_present = False
+    backend.gpu_mem_mb = 0
+    svc = _service(backend, auto_load=False)
+    svc.state = "unloaded"
+    svc.gpu_mem_mb = 0
+    svc.engine_present = False
+
+    res = asyncio.run(svc.load())
+    assert res.status_code == 200
+    assert res.body["loaded"] is True
+    assert backend.load_calls == 1
 
 
 # ── HTTP 层 ─────────────────────────────────────────────────────────

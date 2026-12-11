@@ -81,6 +81,10 @@ control_service = ControlService(
     backend=MinerU345Backend(),
     waiting_provider=task_manager.count_waiting,
     initial_state="unloaded" if MINERU_AVAILABLE else "error",
+    # 默认允许首个业务请求自动加载（Aster 契约的 5555 直连兜底）；
+    # 设 MINERU_CONTROL_AUTO_LOAD=0 可改为严格让卡：未加载时业务请求失败，只认 /control/load。
+    auto_load=os.getenv("MINERU_CONTROL_AUTO_LOAD", "1").strip().lower()
+    not in {"0", "false", "no", "off"},
 )
 set_control_service(control_service)
 

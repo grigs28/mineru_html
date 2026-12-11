@@ -23,12 +23,16 @@ def reset_engine_pid() -> None:
     _tracked_engine_pid = None
 
 
-def _all_gpu_processes() -> list[tuple[int, int]]:
-    """返回所有 GPU 计算进程的 (host_pid, used_mb)。"""
+def _all_gpu_processes() -> Optional[list[tuple[int, int]]]:
+    """返回所有 GPU 计算进程的 (host_pid, used_mb)。
+
+    查询失败返回 ``None``，与“成功查询但列表为空”严格区分；
+    否则会把 NVML 故障误判为显存已释放（fail-open）。
+    """
     try:
         import pynvml
     except Exception:
-        return []
+        return None
 
     result: list[tuple[int, int]] = []
     try:
@@ -40,7 +44,7 @@ def _all_gpu_processes() -> list[tuple[int, int]]:
                     (int(proc.pid), int(proc.usedGpuMemory or 0) // (1024 * 1024))
                 )
     except Exception:
-        return []
+        return None
     finally:
         try:
             pynvml.nvmlShutdown()
@@ -49,16 +53,43 @@ def _all_gpu_processes() -> list[tuple[int, int]]:
     return result
 
 
+def engine_process_present() -> bool:
+    """显存查询失败时，用 EngineCore 子进程是否仍在作为兜底证据。
+
+    无法确认时一律返回 True（fail closed），宁可让 unload 报错，
+    也不能把仍占着显卡的引擎误报为已释放。
+    """
+    try:
+        import os
+        import psutil
+    except Exception:
+        return True
+    try:
+        children = psutil.Process(os.getpid()).children(recursive=True)
+    except Exception:
+        return True
+    for child in children:
+        try:
+            if child.name().startswith("VLLM::"):
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def measure_engine_gpu_mem_mb(auto_track: bool = False) -> Optional[int]:
     global _tracked_engine_pid
 
     procs = _all_gpu_processes()
+    if procs is None:
+        # NVML 故障：不能当成“进程已退出/显存已释放”
+        return None
 
     if _tracked_engine_pid is not None:
         for pid, used_mb in procs:
             if pid == _tracked_engine_pid:
                 return used_mb
-        # 指纹进程已退出（shutdown / 崩溃）：清除，返回 0
+        # 成功枚举且指纹进程不在：确实退出了
         _tracked_engine_pid = None
         return 0
 

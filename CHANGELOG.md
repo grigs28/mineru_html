@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.10.1] - 2026-12-11
+
+### 🔒 控制面安全加固
+- 修复显存测量 fail-open：NVML 查询失败不再被当作 0 MB；若 EngineCore 进程仍存在，`unload` 返回失败而不是谎报 released
+- 新增 `MINERU_CONTROL_AUTO_LOAD`（默认 `1`，保留 Aster 契约的 5555 直连自动加载兜底）；设为 `0` 时严格让卡，未加载期间业务请求失败，只接受带令牌的 `/control/load`
+- 新增 NVML 查询失败、EngineCore 存活/退出、严格加载模式的回归测试（57 passed）
+
 ## [0.10.0] - 2026-12-11
 
 ### ✨ OCR 控制面：接入 Aster 中心调度

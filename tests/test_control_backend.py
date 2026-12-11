@@ -25,7 +25,7 @@ class FakeEngine:
         self.sleeping = False
 
 
-def _backend(engine=None, gpu=16500, preload=None, shutdown=None):
+def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_present=None):
     calls = {"preload": 0, "shutdown": 0}
 
     def _preload():
@@ -39,6 +39,7 @@ def _backend(engine=None, gpu=16500, preload=None, shutdown=None):
         measure_gpu=lambda: gpu,
         preload=preload or _preload,
         shutdown=shutdown or _shutdown,
+        process_present=process_present,
     ), calls
 
 
@@ -91,3 +92,24 @@ def test_unload_without_engine_reports_current_gpu():
     gpu = asyncio.run(backend.unload_model(timeout=1))
     assert gpu == 0
     assert calls["shutdown"] == 0
+
+
+def test_unload_measure_failure_with_process_alive_fails_closed():
+    """NVML 查询失败且 EngineCore 仍存在时，不能报告 released。"""
+    engine = FakeEngine()
+    backend, calls = _backend(engine, gpu=None, process_present=lambda: True)
+    try:
+        asyncio.run(backend.unload_model(timeout=0.2))
+    except RuntimeError as exc:
+        assert "gpu_measure_unavailable" in str(exc)
+    else:
+        raise AssertionError("unload must fail closed when GPU measurement is unavailable")
+    assert calls["shutdown"] == 1
+
+
+def test_unload_measure_failure_with_process_gone_returns_zero():
+    """NVML 查询失败但 EngineCore 已退出，可确认显存随进程释放。"""
+    engine = FakeEngine()
+    backend, calls = _backend(engine, gpu=None, process_present=lambda: False)
+    assert asyncio.run(backend.unload_model(timeout=0.2)) == 0
+    assert calls["shutdown"] == 1

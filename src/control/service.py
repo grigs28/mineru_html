@@ -52,11 +52,13 @@ class ControlService:
         backend: ControlBackend,
         waiting_provider: Optional[Callable[[], int]] = None,
         initial_state: str = "unloaded",
+        auto_load: bool = True,
     ):
         if initial_state not in VALID_STATES:
             raise ValueError(f"invalid control state: {initial_state}")
         self.backend = backend
         self.waiting_provider = waiting_provider or (lambda: 0)
+        self.auto_load = auto_load
         self.state = initial_state
         self.gpu_mem_mb: Optional[int] = 0
         self.engine_present = False
@@ -133,6 +135,10 @@ class ControlService:
             if self.state == "unloading":
                 await self._unload_done.wait()
             if self.state != "loaded":
+                if not self.auto_load:
+                    # 严格让卡模式：业务流量不得绕过 Aster 租约把模型重新拉起；
+                    # 只有持令牌的 /control/load 才能恢复。
+                    raise RuntimeError("control_unloaded")
                 result = await self.load()
                 if result.status_code != 200:
                     raise RuntimeError(result.body.get("error", "load_failed"))

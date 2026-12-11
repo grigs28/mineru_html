@@ -43,3 +43,16 @@ def test_does_not_auto_track_without_flag(monkeypatch):
 def test_does_not_track_small_process(monkeypatch):
     _reset(monkeypatch, [(1, 200), (2, 480)])
     assert gpu.measure_engine_gpu_mem_mb(auto_track=True) is None
+
+
+def test_query_failure_returns_none_and_keeps_tracker(monkeypatch):
+    """NVML 查询失败不能被当成“进程已退出/显存已释放”。"""
+    _reset(monkeypatch, [(2, 16500)])
+    assert gpu.measure_engine_gpu_mem_mb(auto_track=True) == 16500
+
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: None)
+    assert gpu.measure_engine_gpu_mem_mb() is None
+
+    # 指纹没有被错误清除
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(2, 16000)])
+    assert gpu.measure_engine_gpu_mem_mb() == 16000

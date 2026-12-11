@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.0）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.1）。
 
 **端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5556 → 容器 7861`，只给 Aster Agent 调用。
 
@@ -75,8 +75,9 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - 控制口只发布到宿主 `127.0.0.1:5556 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通）；业务口 `5555 → 7860` 不变。
 - `src/control/service.py` 是状态机：`/control/health` 只读缓存、快速返回；`unload` 前先 drain，`active_requests > 0` 或 `waiting_requests > 0` 返回 `409 busy`；同步 60s 内完成返回 200，否则 202 `unloading`。`active_requests` 在 `parse_pdf()` 统一计数，`waiting_requests` 来自 `TaskManager.count_waiting()`。
 - `src/control/mineru_backend.py`：优先 vLLM `sleep(level=1)`（引擎创建时必须 `enable_sleep_mode=True`，`gradio_app.main()` 已设置）；sleep 后显存仍 ≥1 GiB 自动降级 `shutdown_cached_models()`，EngineCore 退出后再返回。`/control/load` 用 `wake_up()` 或重新 preload，返回 `load_ms`。
-- `src/control/gpu.py`：用 `NSpid` 把容器内 EngineCore PID 映射到宿主机 PID，再用 NVML/nvidia-smi 只统计 OCR 引擎自身显存，不取整卡已用。
+- `src/control/gpu.py`：用 NVML 统计 OCR 引擎自身显存。容器内 `/proc/<pid>/status` 的 `NSpid` 只显示容器 PID，无法映射宿主机 PID，因此用“首次测量时最大的 GPU 进程”作为 EngineCore 指纹：启动/加载时记录、sleep 后继续读残留、shutdown 后归零；NVML 查询失败返回 `None`（fail closed），不会当成 0 MB。
 - 令牌：环境变量 `MINERU_CONTROL_TOKEN`，请求头 `X-Control-Token`；未配置时控制口不启动（fail closed）。`docker/docker-start.sh` 首次在 `docker/.env` 自动生成（0600，不要提交）；Aster 把同一值写入 `/etc/imagehub/agent.env`。
+- `MINERU_CONTROL_AUTO_LOAD`（v0.10.1，默认 `1`）：保留 Aster 契约的“首个业务请求自动加载”兜底；设为 `0` 时严格让卡，未加载期间业务请求失败，只接受带令牌的 `/control/load`。
 - 4.x 升级后按同一控制契约复验；注意 4.x 的 `gpu_memory_utilization` 预算与 3.4.5 不同，`MINERU_VIRTUAL_VRAM_SIZE` 需重新校准。
 
 ### 任务与状态（两层）
