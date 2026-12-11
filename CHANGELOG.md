@@ -12,8 +12,9 @@
 - compose 切到 Phase 2：`127.0.0.1:7860:7860`、`127.0.0.1:5557:7861`、`MINERU_CONTROL_AUTO_LOAD=0`
 - 兼容 3.4.5/4.x 的版本感知导入；本地无 MinerU 时仍可降级启动
 - `/file_parse`：忽略客户端 `output_dir`，每次请求在 `MINERU_FILE_PARSE_OUTPUT_ROOT`（默认 `./output`）下创建独立 `file_parse_<uuid>` 子目录；`parse_method` 白名单；临时文件名服务端 uuid 生成，失败路径也清理；输出路径固定 `vlm` 并做 containment；`parsed_dirs` 再次校验在输出根内；glob 转义；ZIP/JSON 改用 `parse_pdf` 返回的实际输出目录，修复返回示例内容的问题
+- `/file_parse`：先按文件名校验 `parse_method` 与全部文件后缀（不预读内容），再创建 per-request 目录；上传内容逐个读取、写临时文件后立即释放，避免整批请求体驻留内存；响应生成后统一 `rmtree` 回收；客户端 `output_dir` 日志改用截断 `repr`，防换行/控制字符日志注入
 - `replace_image_with_base64` 只读取输出目录内的普通文件，拒绝绝对路径与 `../` 穿越，修复任意文件读
-- 新增 4.x 后端/解析/路径/ZIP/图片读取测试（90 passed）
+- 新增 4.x 后端/解析/路径/ZIP/图片读取/请求目录回收测试（94 passed）
 
 ## [0.10.4] - 2026-12-11
 
