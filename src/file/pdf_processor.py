@@ -56,6 +56,22 @@ async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, t
     """解析PDF文件，采用与sample文件相同的转换方法"""
     os.makedirs(output_dir, exist_ok=True)
 
+    # OCR 控制面（Aster）：计数在途请求 + 按需唤醒/加载模型。
+    # 只有真实 MinerU 环境才接入；降级模式不涉及引擎。
+    control_service = None
+    control_active = False
+    if MINERU_AVAILABLE:
+        try:
+            from src.control import get_control_service
+
+            control_service = get_control_service()
+            if control_service is not None:
+                await control_service.before_parse()
+                control_active = True
+        except Exception as e:
+            logger.error(f"OCR 控制面拒绝解析: {e}")
+            return None
+
     try:
         from src.file.handler import safe_stem
         file_name = f'{safe_stem(Path(doc_path).stem)}_{time.strftime("%y%m%d_%H%M%S")}'
@@ -136,3 +152,6 @@ async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, t
     except Exception as e:
         logger.exception(e)
         return None
+    finally:
+        if control_active and control_service is not None:
+            await control_service.after_parse()

@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple \
 # 输出目录（与历史路径保持一致）
 RUN mkdir -p /sgl-workspace/sglang/output /app/output
 
-EXPOSE 7860
+EXPOSE 7860 7861
 
 # start-period 拉长：vllm 首次加载模型耗时较长
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \

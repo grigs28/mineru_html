@@ -2,11 +2,11 @@
 
 基于 [Opendatalab MinerU](https://github.com/opendatalab/MinerU) 的 Web 封装，提供 PDF/图片文档转 Markdown 服务。
 
-> **v0.9.x**：固定 **vlm-engine（vllm）** 后端，单容器部署；yz-login 统一登录（只锁 UI，API 全放行）；UI/API 双道并发（各 2 任务）。
+> **v0.10.x**：固定 **vlm-engine（vllm）** 后端，单容器部署；yz-login 统一登录（只锁 UI，API 全放行）；UI/API 双道并发（各 2 任务）；新增本机回环控制口，接入 Aster 中心调度。
 
 - 后端：FastAPI + mineru 3.4.x + vllm（VLM 推理）
 - 前端：纯 HTML/CSS/JS（marked + KaTeX）
-- 默认端口：**5555**
+- 默认端口：**5555**（对外）；控制口 **127.0.0.1:5556**（仅本机 Agent，v0.10.0）
 
 ## 🚀 快速部署（Docker）
 
@@ -22,13 +22,25 @@ DOCKER_BUILDKIT=0 docker build -t mineru-base:3.4 -f docker/mineru-base.Dockerfi
 # 2) 定制镜像（叠加本仓库 FastAPI 后端 + 静态前端）
 DOCKER_BUILDKIT=0 docker build -t mineru-web:latest -f docker/Dockerfile .
 
-# 3) 启动单容器
+# 3) 启动单容器（首次会由 docker-start.sh 生成 docker/.env 控制口令牌）
 docker compose -f docker/compose.yaml up -d
 ```
 
 访问 **http://\<server_ip\>:5555** （界面显示版本号（由 /api/version 动态读取））
 
-> 一键脚本：`bash docker/docker-start.sh`（停旧 + 构建 + 启动）
+> 一键脚本：`bash docker/docker-start.sh`（生成令牌 + 停旧 + 构建 + 启动）
+
+### OCR 控制面（v0.10.0，Aster 中心调度）
+
+仅绑定本机回环，不对外：
+
+```bash
+curl -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/health
+curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/unload
+curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/load
+```
+
+令牌写入 `docker/.env`（0600，不提交）；Aster 侧使用同一个值。详细契约见 `/opt/vLLM/ImageHub/docs/OCR-MinerU接入改造要求-2026-12-11.md`。
 
 ### 前置要求
 - NVIDIA GPU（Volta 架构及以上，≥8GB 显存，推荐 RTX 3090 24GB）

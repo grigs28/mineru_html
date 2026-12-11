@@ -13,6 +13,7 @@ import gc
 import threading
 import tempfile
 from pathlib import Path
+from contextlib import asynccontextmanager
 from datetime import datetime
 from enum import Enum
 from typing import Dict, Any
@@ -41,6 +42,9 @@ from src.file.handler import sanitize_filename, image_to_base64, replace_image_w
 from src.file.pdf_processor import parse_pdf, to_pdf
 from src.utils.vram import cleanup_vram, check_vram_available
 from src.utils.helpers import _ensure_output_dir
+from src.control import ControlService, set_control_service
+from src.control.app import start_control_server, start_control_monitor
+from src.control.mineru_backend import MinerU345Backend
 
 # 尝试导入MinerU模块，如果失败则使用替代函数
 try:
@@ -71,6 +75,44 @@ except ImportError:
 # 创建任务管理器实例
 task_manager = TaskManager()
 
+# OCR 控制面（Aster）：业务口 7860/5555 不变，控制口 7861 只由本机 Agent 调用。
+# 初始状态由 main() 预加载后更新；直接 uvicorn 启动时第一个请求会触发加载。
+control_service = ControlService(
+    backend=MinerU345Backend(),
+    waiting_provider=task_manager.count_waiting,
+    initial_state="unloaded" if MINERU_AVAILABLE else "error",
+)
+set_control_service(control_service)
+
+
+class _MainLoopHolder:
+    loop = None
+
+
+_main_loop_holder = _MainLoopHolder()
+
+
+async def _run_on_main_loop(coro):
+    """控制线程把 load/unload 调度到主事件循环执行。"""
+    loop = _main_loop_holder.loop
+    if loop is None or loop.is_closed():
+        coro.close()
+        raise RuntimeError("main event loop not ready")
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    # 给主循环操作留上限：load 最长 180s，避免控制线程无限挂住
+    return await asyncio.to_thread(future.result, 190)
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    """启动回环控制口与显存监控；缺令牌时控制口不启动（fail closed）。"""
+    _main_loop_holder.loop = asyncio.get_running_loop()
+    token = os.getenv("MINERU_CONTROL_TOKEN", "").strip()
+    start_control_server(control_service, token=token, runner=_run_on_main_loop)
+    start_control_monitor(control_service, control_service.backend)
+    yield
+
+
 # 创建FastAPI应用
 def _project_version() -> str:
     """项目版本（单一来源：CHANGELOG.md 首条 ## [x.y.z]）。"""
@@ -85,11 +127,8 @@ def _project_version() -> str:
         pass
     return "0.0.0"
 
-app = FastAPI(title="MinerU Web Interface", version=_project_version())
+app = FastAPI(title="MinerU Web Interface", version=_project_version(), lifespan=_lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
-
-# 创建任务管理器实例
-task_manager = TaskManager()
 
 # 获取静态文件目录路径
 static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -1840,10 +1879,26 @@ def main(ctx, sglang_engine_enable, max_convert_pages, host, port, **kwargs):
             # 用官方 preload_vlm_model 预加载 VLM 引擎（内部 get_vlm_engine 解析底层引擎名，
             # 如 vllm-async-engine；直接传 "vlm-engine" 给 get_model 会报 Unsupported backend）
             from mineru.cli.vlm_preload import preload_vlm_model
-            preload_vlm_model()
-            print("VLM引擎(vllm)初始化成功")
+            try:
+                # 控制面卸载优先用 vLLM sleep/wake，必须在引擎创建时开启
+                preload_vlm_model(model_kwargs={"enable_sleep_mode": True})
+                print("VLM引擎(vllm)初始化成功（sleep mode）")
+            except Exception as sleep_exc:
+                logger.warning(f"enable_sleep_mode 预加载失败，回退普通预加载: {sleep_exc}")
+                preload_vlm_model()
+                print("VLM引擎(vllm)初始化成功")
+            control_service.update_cached(
+                gpu_mem_mb=control_service.backend.measure_gpu_mem_mb(auto_track=True),
+                engine_present=True,
+            )
+            control_service.set_state("loaded")
         except Exception as e:
+            control_service.set_state("error", str(e))
             logger.exception(e)
+    elif MINERU_AVAILABLE:
+        control_service.set_state("unloaded")
+    else:
+        control_service.set_state("error", "mineru_unavailable")
     
     print(f"启动MinerU Web界面: http://{host}:{port}")
     print("界面功能:")

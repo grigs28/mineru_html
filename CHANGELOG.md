@@ -1,5 +1,17 @@
 # 更新日志
 
+## [0.10.0] - 2026-12-11
+
+### ✨ OCR 控制面：接入 Aster 中心调度
+- 新增本机回环控制口 `127.0.0.1:5556 → 容器 7861`，业务口 `5555 → 7860` 保持不变
+- 新增 `GET /control/health`、`POST /control/unload`、`POST /control/load`（`GET /control/status` 可选）
+- 控制口统一校验 `X-Control-Token`，值来自 `MINERU_CONTROL_TOKEN`；未配置令牌时控制口不启动（fail closed）
+- `unload` 优先 vLLM `sleep(level=1)`（启动时 `enable_sleep_mode=True`），残留显存超过 1 GiB 自动降级 `shutdown()`；容器保持运行
+- busy 判定：`active_requests > 0` 或 `waiting_requests > 0` → `409 {"error":"busy"}`；60s 内完成返回 200，超时返回 202
+- `load` 返回实际 `load_ms`；首个业务请求可自动唤醒/加载作为 5555 直连兜底
+- `parse_pdf()` 统一统计在途请求，`TaskManager.count_waiting()` 统计排队任务
+- compose 增加控制口映射与 `MINERU_CONTROL_TOKEN`；`docker/docker-start.sh` 首次自动生成 `docker/.env`（0600，不提交）
+
 ## [0.9.7] - 2026-11-05
 
 ### ⚡ 文件列表分页（每页 100）

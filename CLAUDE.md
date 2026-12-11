@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.9.7）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.0）。
 
-**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。
+**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5556 → 容器 7861`，只给 Aster Agent 调用。
 
 ## 常用命令
 
@@ -71,6 +71,14 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - **v0.7.1 起 `parse_pdf` 内部强制 `backend = "vlm-engine"`**（`src/file/pdf_processor.py`），外部传入的 backend 参数仅作向后兼容、不影响实际引擎——API 调用方传 `pipeline` 等旧值也会走 VLM 引擎，不要再在调用侧做 backend 分支逻辑。
 - CLI 参数 `--enable-sglang-engine`（默认 True）保留作启用 VLM 引擎的 bool 开关（内部走 vlm-engine），向后兼容现有脚本/compose。
 
+### OCR 控制面（v0.10.0，Aster 中心调度）
+- 控制口只发布到宿主 `127.0.0.1:5556 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通）；业务口 `5555 → 7860` 不变。
+- `src/control/service.py` 是状态机：`/control/health` 只读缓存、快速返回；`unload` 前先 drain，`active_requests > 0` 或 `waiting_requests > 0` 返回 `409 busy`；同步 60s 内完成返回 200，否则 202 `unloading`。`active_requests` 在 `parse_pdf()` 统一计数，`waiting_requests` 来自 `TaskManager.count_waiting()`。
+- `src/control/mineru_backend.py`：优先 vLLM `sleep(level=1)`（引擎创建时必须 `enable_sleep_mode=True`，`gradio_app.main()` 已设置）；sleep 后显存仍 ≥1 GiB 自动降级 `shutdown_cached_models()`，EngineCore 退出后再返回。`/control/load` 用 `wake_up()` 或重新 preload，返回 `load_ms`。
+- `src/control/gpu.py`：用 `NSpid` 把容器内 EngineCore PID 映射到宿主机 PID，再用 NVML/nvidia-smi 只统计 OCR 引擎自身显存，不取整卡已用。
+- 令牌：环境变量 `MINERU_CONTROL_TOKEN`，请求头 `X-Control-Token`；未配置时控制口不启动（fail closed）。`docker/docker-start.sh` 首次在 `docker/.env` 自动生成（0600，不要提交）；Aster 把同一值写入 `/etc/imagehub/agent.env`。
+- 4.x 升级后按同一控制契约复验；注意 4.x 的 `gpu_memory_utilization` 预算与 3.4.5 不同，`MINERU_VIRTUAL_VRAM_SIZE` 需重新校准。
+
 ### 任务与状态（两层）
 1. **任务状态（内存）**：`TaskManager`（`src/task/manager.py`）单例，持有 `tasks: Dict[task_id, TaskInfo]` 与 `queue_status`。状态机 `PENDING → QUEUED → PROCESSING → COMPLETED | FAILED`；队列 `QueueStatus(IDLE/RUNNING/PAUSED)`。**v0.9.2 起双道并发**：UI/API 各 2（`_worker(lane)` 每道 2 个，`ui_slots`/`api_slots` 各 Semaphore(2)，总并发 4）；任务来源 `TaskInfo.origin`（UI 上传带 `source=ui`，默认 api）；`_pick_next_task(lane)` 按道原子取任务，任一任务完成即取下一个；`/file_parse` 走 api_slots。**任务状态不持久化**，重启即丢失。
    - **工人标志陷阱（v0.9.6）**：`_workers_started` 为 True 时不会再拉起工人。停止/清空队列必须走 `stop_queue()`（会重置该标志）；若像旧 `clear_all` 那样直接置 `IDLE`，工人退出后标志残留，后续任务永远 `QUEUED` 空转。
@@ -82,8 +90,9 @@ src/task/   models.py(TaskStatus/QueueStatus/TaskInfo) · manager.py(TaskManager
 src/file/   manager.py(文件列表持久化) · handler.py(文件名清洗/base64/Markdown 内容加载) · pdf_processor.py(parse_pdf/to_pdf)
 src/utils/  vram.py(显存清理与可用性检查，≥1.5GB 才处理) · helpers.py(_ensure_output_dir)
 src/auth.py yz-login ticket 验票 + HMAC 签名会话 Cookie（v0.9.1，标准库实现，无新增依赖）
+src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py(3.4.5 sleep/wake + shutdown 兜底) · gpu.py(NSpid+NVML 统计 EngineCore 显存) · app.py(回环控制口，v0.10.0)
 ```
-新增任务相关功能优先落到 `src/task/`，文件操作落到 `src/file/`，认证相关落到 `src/auth.py`，`gradio_app.py` 只保留路由层。`CHANGELOG.md` 显示该重构把原 2269 行单体拆成了 8 个模块（auth 为后加）。
+新增任务相关功能优先落到 `src/task/`，文件操作落到 `src/file/`，认证相关落到 `src/auth.py`，控制面落到 `src/control/`，`gradio_app.py` 只保留路由层。`CHANGELOG.md` 显示该重构把原 2269 行单体拆成了 9 个模块（auth、control 为后加）。
 
 ### 前端（纯 HTML/CSS/JS，无构建工具）
 `static/index.html` 引用三个自研 JS 类（v0.6.1 从内联代码分离）：
@@ -101,6 +110,7 @@ src/auth.py yz-login ticket 验票 + HMAC 签名会话 Cookie（v0.9.1，标准�
 - 下载：`GET /download_file/{name}`、`GET /api/download_zip`（同步 ZIP，推荐给 API 调用方）、`GET|POST /download_all`、`POST /download_all_with_progress`、`GET /download_progress/{task_id}`
 - 输出：`GET /list_output_files`、`POST /delete_output_files`、`GET /output/raw/{path}`、`GET /output/find_pdf`
 - 认证（v0.9.1）：`GET /`（带 `?ticket` 时验票，v0.9.3）、`GET /callback`、`GET /logout`、`GET /api/auth/me`（yz-login ticket 回调，**只锁 `GET /` UI 页面，API 全放行**；`src/auth.py` HMAC 签名 Cookie，`SESSION_SECRET`/`YZ_APP_ID` 环境变量，TTL 12h）
+- 控制面（v0.10.0，**仅本机回环** `127.0.0.1:5556`）：`GET /control/health`、`POST /control/unload`、`POST /control/load`、`GET /control/status`；统一 `X-Control-Token` 鉴权，busy → 409，unload 同步 200/超时 202
 - 元信息：`GET /api/version`、`GET /api/backend_options`、`GET /CHANGELOG.md`
 完整参数与示例见 `docs/API调用说明.md`（文档示例的 `192.168.0.71:5555` 是 docker 部署的宿主地址；本地直接运行用 `127.0.0.1:7860`）。
 

@@ -5,6 +5,14 @@
 set -e
 cd "$(dirname "$0")/.."
 
+# Aster OCR 控制口令牌：首次启动自动生成到 docker/.env（0600），不要提交
+if [ ! -f docker/.env ]; then
+  (umask 077; printf 'MINERU_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" > docker/.env)
+elif ! grep -q '^MINERU_CONTROL_TOKEN=' docker/.env; then
+  (umask 077; printf 'MINERU_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
+fi
+chmod 600 docker/.env
+
 echo "🛑 停止并移除旧容器..."
 docker compose -f docker/compose.yaml down --remove-orphans 2>/dev/null \
   || docker-compose -f docker/compose.yaml down --remove-orphans

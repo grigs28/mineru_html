@@ -10,11 +10,14 @@ services:
     container_name: mineru-web
     restart: unless-stopped
     ports:
-      - "5555:7860"   # 对外 5555（宿主）→ 容器内 7860
+      - "5555:7860"                 # 对外 5555（宿主）→ 容器内 7860，保持不变
+      - "127.0.0.1:5556:7861"       # Aster 本机 Agent 控制口，只绑回环
     environment:
       MINERU_MODEL_SOURCE: local
       MINERU_VIRTUAL_VRAM_SIZE: "6000"
       MINERU_DEVICE_MODE: cuda:0
+      # Aster OCR 控制口令牌（写入 docker/.env，不要提交；docker-start.sh 会自动生成）
+      MINERU_CONTROL_TOKEN: ${MINERU_CONTROL_TOKEN:?控制口令牌未设置}
       # yz-login 统一登录（v0.9.1）：会话签名密钥（生产固定值，防止重启后会话失效）
       SESSION_SECRET: "mineru-web-sess-71-prod"
       YZ_APP_ID: "15"

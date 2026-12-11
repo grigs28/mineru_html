@@ -1,0 +1,45 @@
+"""EngineCore 显存跟踪测试（不依赖 NVML/GPU）。
+
+容器内无法把 host PID 映射到容器 PID，因此用“首次测量时最大的 GPU
+进程”作为 OCR 引擎指纹；该 PID 在 sleep 后仍存在，shutdown 后消失。
+"""
+import src.control.gpu as gpu
+
+
+def _reset(monkeypatch, procs):
+    gpu.reset_engine_pid()
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: procs)
+
+
+def test_auto_tracks_largest_process(monkeypatch):
+    _reset(monkeypatch, [(1, 200), (2, 16500)])
+    assert gpu.measure_engine_gpu_mem_mb(auto_track=True) == 16500
+    # 之后不带 auto_track 也继续读同一个 PID
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(1, 200), (2, 16000)])
+    assert gpu.measure_engine_gpu_mem_mb() == 16000
+
+
+def test_keeps_tracked_pid_after_sleep_memory_drops(monkeypatch):
+    _reset(monkeypatch, [(2, 16500)])
+    assert gpu.measure_engine_gpu_mem_mb(auto_track=True) == 16500
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(2, 512), (3, 9000)])
+    assert gpu.measure_engine_gpu_mem_mb() == 512
+
+
+def test_clears_tracked_pid_when_process_gone(monkeypatch):
+    _reset(monkeypatch, [(2, 16500)])
+    assert gpu.measure_engine_gpu_mem_mb(auto_track=True) == 16500
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(3, 9000)])
+    assert gpu.measure_engine_gpu_mem_mb() == 0
+    # 清除后不会把其它域的进程误认为 OCR
+    assert gpu.measure_engine_gpu_mem_mb() is None
+
+
+def test_does_not_auto_track_without_flag(monkeypatch):
+    _reset(monkeypatch, [(2, 16500)])
+    assert gpu.measure_engine_gpu_mem_mb() is None
+
+
+def test_does_not_track_small_process(monkeypatch):
+    _reset(monkeypatch, [(1, 200), (2, 480)])
+    assert gpu.measure_engine_gpu_mem_mb(auto_track=True) is None

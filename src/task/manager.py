@@ -136,6 +136,18 @@ class TaskManager:
                 queued_tasks.append(task_id)
         # 按上传时间排序，确保先进先出
         return sorted(queued_tasks, key=lambda tid: self.tasks[tid].upload_time)
+
+    def count_waiting(self) -> int:
+        """排队中的任务数（供 OCR 控制面 busy 判断，可在控制线程调用）。"""
+        try:
+            tasks = list(self.tasks.values())
+        except RuntimeError:
+            # 主线程正在修改 dict 快照时可能遇到 RuntimeError，重试一次
+            try:
+                tasks = list(self.tasks.values())
+            except RuntimeError:
+                return 0
+        return sum(1 for task in tasks if task.status == TaskStatus.QUEUED)
     
     def get_next_task(self) -> Optional[str]:
         """获取下一个要处理的任务ID"""
