@@ -124,18 +124,40 @@ class MinerU345Backend:
         if engine is None:
             return int(self.measure_gpu_mem_mb() or 0)
 
-        # 优先 sleep：保留引擎，唤醒秒级
-        try:
-            await asyncio.wait_for(
-                engine.sleep(level=1), timeout=min(timeout, SLEEP_TIMEOUT_S)
-            )
+        # 先确认是否已经处于 sleep：vLLM 0.21 对已 sleeping 的引擎重复 sleep
+        # 可能触发 CuMemAllocator 状态错误（异常消息为空），这里直接返回/跳过。
+        sleeping = False
+        if hasattr(engine, "is_sleeping"):
+            try:
+                sleeping = bool(await engine.is_sleeping())
+            except Exception as exc:
+                logger.warning(
+                    f"查询 vLLM sleep 状态失败，按未睡眠处理: "
+                    f"{type(exc).__name__}: {exc!r}"
+                )
+
+        if sleeping:
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
             if gpu is not None and gpu < UNLOAD_GPU_THRESHOLD_MB:
-                logger.info(f"vLLM sleep 完成，OCR 引擎显存 {gpu} MB")
+                logger.info(f"vLLM 已处于 sleep，OCR 引擎显存 {gpu} MB，跳过重复 sleep")
                 return int(gpu)
-            logger.warning(f"sleep 后显存仍为 {gpu} MB，降级 shutdown")
-        except Exception as exc:
-            logger.warning(f"vLLM sleep 卸载失败，降级 shutdown: {exc}")
+            logger.warning(f"vLLM 已处于 sleep 但显存仍为 {gpu} MB，降级 shutdown")
+        else:
+            # 优先 sleep：保留引擎，唤醒秒级
+            try:
+                await asyncio.wait_for(
+                    engine.sleep(level=1), timeout=min(timeout, SLEEP_TIMEOUT_S)
+                )
+                gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
+                if gpu is not None and gpu < UNLOAD_GPU_THRESHOLD_MB:
+                    logger.info(f"vLLM sleep 完成，OCR 引擎显存 {gpu} MB")
+                    return int(gpu)
+                logger.warning(f"sleep 后显存仍为 {gpu} MB，降级 shutdown")
+            except Exception as exc:
+                logger.warning(
+                    f"vLLM sleep 卸载失败，降级 shutdown: "
+                    f"{type(exc).__name__}: {exc!r}"
+                )
 
         # 兜底：退出 EngineCore，彻底释放
         await asyncio.wait_for(asyncio.to_thread(self._shutdown), timeout=timeout)

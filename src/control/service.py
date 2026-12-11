@@ -52,7 +52,7 @@ class ControlService:
         backend: ControlBackend,
         waiting_provider: Optional[Callable[[], int]] = None,
         initial_state: str = "unloaded",
-        auto_load: bool = True,
+        auto_load: bool = False,
     ):
         if initial_state not in VALID_STATES:
             raise ValueError(f"invalid control state: {initial_state}")

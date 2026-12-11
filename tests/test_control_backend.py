@@ -94,6 +94,25 @@ def test_unload_without_engine_reports_current_gpu():
     assert calls["shutdown"] == 0
 
 
+def test_unload_skips_sleep_when_engine_already_sleeping():
+    """vLLM 0.21 对已 sleeping 引擎重复 sleep 可能报空异常；已睡且残留低时直接返回。"""
+    engine = FakeEngine(sleeping=True)
+    backend, calls = _backend(engine, gpu=512)
+    gpu = asyncio.run(backend.unload_model(timeout=5))
+    assert engine.sleep_calls == 0
+    assert gpu == 512
+    assert calls["shutdown"] == 0
+
+
+def test_unload_shuts_down_when_already_sleeping_but_residual_high():
+    engine = FakeEngine(sleeping=True)
+    backend, calls = _backend(engine, gpu=4096)
+    gpu = asyncio.run(backend.unload_model(timeout=0.2))
+    assert engine.sleep_calls == 0
+    assert calls["shutdown"] == 1
+    assert gpu == 4096
+
+
 def test_unload_measure_failure_with_process_alive_fails_closed():
     """NVML 查询失败且 EngineCore 仍存在时，不能报告 released。"""
     engine = FakeEngine()

@@ -77,15 +77,28 @@ task_manager = TaskManager()
 
 # OCR 控制面（Aster）：业务口 7860/5555 不变，控制口 7861 只由本机 Agent 调用。
 # 初始状态由 main() 预加载后更新；直接 uvicorn 启动时第一个请求会触发加载。
+def _control_auto_load_enabled() -> bool:
+    """只有显式 1/true/yes/on 才开启自动加载；缺省严格让卡。
+
+    Phase 2 由 Aster 网关拿到租约后调 /control/load；未配置时不能让业务请求绕过租约。
+    """
+    return os.getenv("MINERU_CONTROL_AUTO_LOAD", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+_control_auto_load = _control_auto_load_enabled()
 control_service = ControlService(
     backend=MinerU345Backend(),
     waiting_provider=task_manager.count_waiting,
     initial_state="unloaded" if MINERU_AVAILABLE else "error",
-    # 默认允许首个业务请求自动加载（Aster 契约的 5555 直连兜底）；
-    # 设 MINERU_CONTROL_AUTO_LOAD=0 可改为严格让卡：未加载时业务请求失败，只认 /control/load。
-    auto_load=os.getenv("MINERU_CONTROL_AUTO_LOAD", "1").strip().lower()
-    not in {"0", "false", "no", "off"},
+    auto_load=_control_auto_load,
 )
+if _control_auto_load:
+    logger.warning(
+        "MINERU_CONTROL_AUTO_LOAD 已启用：无租约的业务请求会自动加载模型，"
+        "绕过 Aster 网关租约；仅限阶段一/调试，生产应保持 0"
+    )
 set_control_service(control_service)
 
 

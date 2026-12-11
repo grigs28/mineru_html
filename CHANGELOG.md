@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.10.4] - 2026-12-11
+
+### 🛡️ 控制面 sleep 防护与默认严格让卡
+- `unload` 前检查 `engine.is_sleeping()`：已睡且残留 `gpu_mem_mb < 1GiB` 直接返回，避免对已 sleeping 引擎重复 sleep（vLLM 0.21 会报空消息异常）
+- sleep 异常日志改为带异常类型与 `repr`，便于定位；shutdown 兜底不变
+- `MINERU_CONTROL_AUTO_LOAD` **默认改为 `0`（严格让卡）**：只有显式 `1/true/yes/on` 才允许无租约自动加载，并在启动时输出告警
+- 新增回归测试：已 sleeping 跳过、严格默认模式
+
 ## [0.10.3] - 2026-12-11
 
 ### ✨ 任务状态增加等待/排队字段

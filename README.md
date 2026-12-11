@@ -40,7 +40,7 @@ curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/c
 curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/control/load
 ```
 
-令牌写入 `docker/.env`（0600，不提交）；Aster 侧使用同一个值。默认允许首个业务请求自动加载（Aster 契约兜底）；如需严格让卡，设置 `MINERU_CONTROL_AUTO_LOAD=0`。详细契约见 `/opt/vLLM/ImageHub/docs/OCR-MinerU接入改造要求-2026-12-11.md`。
+令牌写入 `docker/.env`（0600，不提交）；Aster 侧使用同一个值。`MINERU_CONTROL_AUTO_LOAD` 默认 `0`（严格让卡，只认 `/control/load`）；只有显式设为 `1/true/yes/on` 才允许首个业务请求自动加载。详细契约见 `/opt/vLLM/ImageHub/docs/OCR-MinerU接入改造要求-2026-12-11.md`。
 
 ### 前置要求
 - NVIDIA GPU（Volta 架构及以上，≥8GB 显存，推荐 RTX 3090 24GB）
