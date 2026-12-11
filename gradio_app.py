@@ -519,6 +519,15 @@ def _safe_file_parse_output_dir(requested: str) -> Path:
     return candidate
 
 
+def _new_file_parse_output_dir() -> Path:
+    """为每次 /file_parse 创建独立服务端子目录，忽略客户端 output_dir。"""
+    root = _FILE_PARSE_OUTPUT_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    request_dir = root / f"file_parse_{uuid.uuid4().hex}"
+    request_dir.mkdir(parents=True, exist_ok=False)
+    return request_dir
+
+
 @app.post("/file_parse")
 async def parse_files(
     files: List[UploadFile] = File(...),
@@ -543,8 +552,10 @@ async def parse_files(
                 status_code=400,
                 content={"error": f"不支持的解析方法: {parse_method}"},
             )
-        # 输出目录必须位于配置根目录内（默认 ./output），防止任意路径写入
-        out_dir = _safe_file_parse_output_dir(output_dir)
+        # 忽略客户端 output_dir，使用服务端 per-request 子目录，避免跨任务读取
+        if output_dir and output_dir not in ("./output", ""):
+            logger.warning(f"/file_parse 已忽略客户端 output_dir: {output_dir}")
+        out_dir = _new_file_parse_output_dir()
         os.makedirs(out_dir, exist_ok=True)
         
         # 处理上传的文件

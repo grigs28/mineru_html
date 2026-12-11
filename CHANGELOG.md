@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.10.7] - 2026-12-11
+
+### 🛡️ /file_parse 忽略客户端 output_dir
+- 每次请求在 `MINERU_FILE_PARSE_OUTPUT_ROOT` 下创建独立的 `file_parse_<uuid>` 子目录，客户端 `output_dir` 被忽略（仅告警）
+- 读取只在这个 per-request 子目录内进行，避免通过共享根目录跨任务读取（IDOR）
+- 新增回归测试（74 passed）
+
 ## [0.10.6] - 2026-12-11
 
 ### 🛡️ /file_parse 与图片读取安全加固
