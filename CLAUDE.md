@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。默认端口 **7860**。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.9.7）。
+
+**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。
 
 ## 常用命令
 
@@ -14,7 +16,7 @@ MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档�
 python run_gradio.py --enable-sglang-engine --host 0.0.0.0 --port 7860
 
 # 单 GPU 环境（设置显存/设备环境变量）
-bash tests/start_with_sglang.sh
+bash tests/start_with_sglang.sh   # ⚠️ sglang 时代遗留脚本，已失效：会 cd 到 tests/ 再执行 run_gradio.py（文件不在该目录），且传入未知参数 --enable-api；优先直接用上面的 run_gradio.py
 
 # 直接运行（等价，但需注意工作目录与 PYTHONPATH）
 python gradio_app.py --host 0.0.0.0 --port 7860
@@ -39,15 +41,20 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 ```
 `tests/` 下为 pytest 风格的 `test_xxx` 函数；仓库无 pytest 配置文件，也支持直接 `python` 执行。
 
+测试注意：
+- `tests/test_refactoring.py` 会临时覆写 **git 跟踪的** `config/file_list.json`（先备份、测完还原）；进程被中断时会留下脏数据，跑完请检查 `git status config/file_list.json`。
+- `tests/test_js_separation.py` 硬编码绝对路径 `/opt/webapp/mineru_html`，并引用不存在的 `static/index_new.html`，换目录或重构后可能失败。
+- `tests/test_concurrency.py` 会 stub 掉 `sync_task_to_file_list`，不写 `config/file_list.json`。
+
 ### 关键 CLI 参数（`gradio_app.py` 的 click 入口）
-- `--enable-sglang-engine`（默认 True）：启用 VLM SgLang 引擎后端
+- `--enable-sglang-engine`（默认 True）：启用 VLM 引擎的 bool 开关；名称是历史遗留，内部固定走 `vlm-engine`（vllm），不再是 SgLang
 - `--max-convert-pages`（默认 1000）：单 PDF 最大转换页数
 - `--host` / `--port`（默认 `0.0.0.0` / `7860`）
 
 ## 架构总览
 
 ### 入口与命名陷阱
-- **`gradio_app.py`（约 1775 行）是唯一真正的运行入口**，但它用的是 FastAPI + uvicorn，**不是 Gradio**——名字是历史遗留。该文件内 `app = FastAPI(...)`、`@click.command` 的 `main()` 末尾 `uvicorn.run(app, ...)`。
+- **`gradio_app.py`（约 1860 行）是唯一真正的运行入口**，但它用的是 FastAPI + uvicorn，**不是 Gradio**——名字是历史遗留。该文件内 `app = FastAPI(...)`、`@click.command` 的 `main()` 末尾 `uvicorn.run(app, ...)`。
 - `run_gradio.py` 只是把项目根目录插入 `sys.path` 后调用 `gradio_app.main()`，用来规避 `src` 包导入问题。
 - `fast_api.py`、`client.py`、`common.py` 是 **早期/参考实现或 MinerU 源码的本地修改副本**，直接 `from mineru...` 硬依赖 MinerU，**不是运行入口**；`gradio_app.py.sample` 是改造前的原始模板。改功能时不要误改这几个文件。
 - `vlm_sglang_server.py` 是 **sglang 时代的 4 行残留**（`from ..model.vlm_sglang_model.server import main`，该相对包已不存在），v0.7.0 移除 sglang 后端后已废弃，不是运行入口。
@@ -66,15 +73,17 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 
 ### 任务与状态（两层）
 1. **任务状态（内存）**：`TaskManager`（`src/task/manager.py`）单例，持有 `tasks: Dict[task_id, TaskInfo]` 与 `queue_status`。状态机 `PENDING → QUEUED → PROCESSING → COMPLETED | FAILED`；队列 `QueueStatus(IDLE/RUNNING/PAUSED)`。**v0.9.2 起双道并发**：UI/API 各 2（`_worker(lane)` 每道 2 个，`ui_slots`/`api_slots` 各 Semaphore(2)，总并发 4）；任务来源 `TaskInfo.origin`（UI 上传带 `source=ui`，默认 api）；`_pick_next_task(lane)` 按道原子取任务，任一任务完成即取下一个；`/file_parse` 走 api_slots。**任务状态不持久化**，重启即丢失。
+   - **工人标志陷阱（v0.9.6）**：`_workers_started` 为 True 时不会再拉起工人。停止/清空队列必须走 `stop_queue()`（会重置该标志）；若像旧 `clear_all` 那样直接置 `IDLE`，工人退出后标志残留，后续任务永远 `QUEUED` 空转。
 2. **文件列表（持久化）**：`src/file/manager.py` 把文件列表写入 `config/file_list.json`（`threading.Lock` 线程安全），保证刷新页面 / 多客户端共享同一文件列表。该 JSON 是运行时数据，已纳入 git 跟踪。
 
-### 模块拆分（v0.6.0 重构）
+### 模块拆分（v0.6.0 重构，v0.9.1 增补 auth）
 ```
 src/task/   models.py(TaskStatus/QueueStatus/TaskInfo) · manager.py(TaskManager) · processor.py(后台处理)
 src/file/   manager.py(文件列表持久化) · handler.py(文件名清洗/base64/Markdown 内容加载) · pdf_processor.py(parse_pdf/to_pdf)
 src/utils/  vram.py(显存清理与可用性检查，≥1.5GB 才处理) · helpers.py(_ensure_output_dir)
+src/auth.py yz-login ticket 验票 + HMAC 签名会话 Cookie（v0.9.1，标准库实现，无新增依赖）
 ```
-新增任务相关功能优先落到 `src/task/`，文件操作落到 `src/file/`，`gradio_app.py` 只保留路由层。`CHANGELOG.md` 显示该重构把原 2269 行单体拆成了 8 个模块。
+新增任务相关功能优先落到 `src/task/`，文件操作落到 `src/file/`，认证相关落到 `src/auth.py`，`gradio_app.py` 只保留路由层。`CHANGELOG.md` 显示该重构把原 2269 行单体拆成了 8 个模块（auth 为后加）。
 
 ### 前端（纯 HTML/CSS/JS，无构建工具）
 `static/index.html` 引用三个自研 JS 类（v0.6.1 从内联代码分离）：
@@ -87,16 +96,17 @@ src/utils/  vram.py(显存清理与可用性检查，≥1.5GB 才处理) · help
 ## API 路由速查
 路由全部定义在 `gradio_app.py`。主要分组：
 - 文档转换：`POST /file_parse`、`POST /convert_to_pdf`
-- 任务/队列：`POST /api/upload_with_progress`、`GET /api/task/{id}`、`POST /api/queue/start|stop`、`GET /api/queue/status`、`POST /api/start_background_processing`
+- 任务/队列：`POST /api/upload_with_progress`、`GET /api/tasks`、`GET /api/task/{id}`、`GET /api/task/{id}/markdown`、`POST /api/queue/start|stop`、`GET /api/queue/status`、`POST /api/start_background_processing`
 - 文件列表：`GET|POST /api/file_list`、`POST /api/remove_file`、`POST /api/clear_all`
-- 下载：`GET /download_file/{name}`、`GET|POST /download_all`、`POST /download_all_with_progress`、`GET /download_progress/{task_id}`
-- 输出：`GET /list_output_files`、`GET /output/raw/{path}`、`GET /output/find_pdf`
-- 认证（v0.9.1）：`GET /callback`、`GET /logout`、`GET /api/auth/me`（yz-login ticket 回调，**只锁 `GET /` UI 页面，API 全放行**；`src/auth.py` HMAC 签名 Cookie，`SESSION_SECRET`/`YZ_APP_ID` 环境变量）
+- 下载：`GET /download_file/{name}`、`GET /api/download_zip`（同步 ZIP，推荐给 API 调用方）、`GET|POST /download_all`、`POST /download_all_with_progress`、`GET /download_progress/{task_id}`
+- 输出：`GET /list_output_files`、`POST /delete_output_files`、`GET /output/raw/{path}`、`GET /output/find_pdf`
+- 认证（v0.9.1）：`GET /`（带 `?ticket` 时验票，v0.9.3）、`GET /callback`、`GET /logout`、`GET /api/auth/me`（yz-login ticket 回调，**只锁 `GET /` UI 页面，API 全放行**；`src/auth.py` HMAC 签名 Cookie，`SESSION_SECRET`/`YZ_APP_ID` 环境变量，TTL 12h）
 - 元信息：`GET /api/version`、`GET /api/backend_options`、`GET /CHANGELOG.md`
-完整参数与示例见 `docs/API调用说明.md`（注意：该文档示例里写的是 `192.168.0.71:5555`，实际默认端口是 7860，按部署环境替换）。
+完整参数与示例见 `docs/API调用说明.md`（文档示例的 `192.168.0.71:5555` 是 docker 部署的宿主地址；本地直接运行用 `127.0.0.1:7860`）。
 
 ## 关键约定与陷阱
 - **无 lint / type-check 配置**；代码风格以现有文件为准（中文注释 + loguru 日志）。
+- **依赖分两层**：`requirements.txt` 只列 Web 层（fastapi/uvicorn/python-multipart/loguru/click），mineru 3.x、vllm、torch 由 `mineru-base:3.4` 基础镜像提供；本地无 mineru 时走降级模式。
 - **版本单一来源**：项目版本只在 `CHANGELOG.md` 维护（首条 `## [x.y.z]`）；`gradio_app.py` 的 `_project_version()` 统一读取，FastAPI `version=` 与 `/api/version` 都用它，**不要在代码里硬编码版本号**。`/api/version` 另返回 `mineru_version`（从 `mineru.version.__version__` 读）。前端 `index.html` 版本文本是占位"加载中…"，由 app.js 启动时从 `/api/version` 填充。
 - **docker 构建四坑**：①必须 `DOCKER_BUILDKIT=0`；②容器只有 `python3`（CMD 用 python3）；③apt 步骤用 `|| true` 允许失败（容器内 apt http method DNS 异常，python/pip 正常，vlm-engine 不依赖 libgl/fonts）；④mineru 3.x `pdf_suffixes=['pdf']`（无点），文件类型检查用 `suffix.lower().lstrip(".")`。
 - Dockerfile `COPY` 了 `gradio_app.py`、`src/`、`static/`、`config/`、`CHANGELOG.md`——**新增顶层 `.py` 入口或资源需同步更新 docker/Dockerfile 与 docker/compose.yaml**。
@@ -104,4 +114,5 @@ src/utils/  vram.py(显存清理与可用性检查，≥1.5GB 才处理) · help
 - 显存敏感：单 GPU 互斥（vllm 预分配），启动前必须停其他占显存容器；`MINERU_VIRTUAL_VRAM_SIZE=6000`，容器内存限 16G，`ipc: host` + `shm_size: 32gb`。
 - 任何对外发布/版本变更，参考现有 `RELEASE_vX.Y.Z.md` 与 `CHANGELOG.md` 的格式续写。
 - **`QWEN.md` 内容已过时**（仍描述 v0.7.0 前的多后端 Pipeline/VLM Transformers/VLM SgLang 架构），以本文件（CLAUDE.md）与 CHANGELOG.md 为准；改架构时如保留 QWEN.md 需同步更新。
-- `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效。
+- `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效；`docker/README.md` 里 “`FROM mineru:latest`” 与实际 `FROM mineru-base:3.4` 不一致，以 Dockerfile 为准。
+- `config/file_list.json` 是 git 跟踪的运行时数据：本地跑服务/测试会改写它，提交前先确认 `git diff`，不要把手头的调试文件列表当成代码变更提交。

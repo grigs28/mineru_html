@@ -20,6 +20,8 @@ class MinerUApp {
                 this.isProcessing = false;
                 this.currentProcessingIndex = -1;
                 this.manualViewFile = null; // 用户手动查看的文件名（锁定预览）
+                this.currentPage = 1;       // 文件列表当前页（每页固定 100）
+                this.pageSize = 100;
                 this.loadFromStorage();
                 this.init();
             }
@@ -281,6 +283,12 @@ class MinerUApp {
                 document.getElementById('convertBtn').addEventListener('click', this.startConversion.bind(this));
                 document.getElementById('clearBtn').addEventListener('click', this.clearAll.bind(this));
 
+                // 文件列表分页
+                const prevPageBtn = document.getElementById('prevPageBtn');
+                const nextPageBtn = document.getElementById('nextPageBtn');
+                if (prevPageBtn) prevPageBtn.addEventListener('click', () => this.changePage(-1));
+                if (nextPageBtn) nextPageBtn.addEventListener('click', () => this.changePage(1));
+
                 // 标签页
                 document.querySelectorAll('.tab').forEach(tab => {
                     tab.addEventListener('click', this.switchTab.bind(this));
@@ -336,10 +344,13 @@ class MinerUApp {
                     }
                 });
 
+                if (validFiles.length > 0) {
+                    this.currentPage = 1; // 新上传的文件排在首页，直接回到第一页
+                }
                 this.updateFileList();
                 this.saveToStorage();
                 this.syncFileListToServer();
-                
+
                 // 批量上传后显示第一个文件的预览（若未手动锁定预览）
                 if (validFiles.length > 0 && !this.manualViewFile) {
                     this.showFirstFilePreview();
@@ -371,10 +382,10 @@ class MinerUApp {
                 const fileStatusCards = document.getElementById('fileStatusCards');
                 const cardsContainer = document.getElementById('cardsContainer');
                 const fileCountBadge = document.getElementById('fileCount');
-                
+
                 // 文件状态区域始终显示
                     fileStatusCards.style.display = 'block';
-                
+
                 // 如果有文件，显示文件卡片
                 if (this.uploadedFiles.length > 0 || this.results.size > 0) {
                     cardsContainer.innerHTML = '';
@@ -382,9 +393,15 @@ class MinerUApp {
                     // 按状态排序文件：正在处理、待处理、队列中、失败、已完成
                     const sortedFiles = this.sortFilesByStatus(this.uploadedFiles);
 
-                    // 显示上传的文件（包括已上传和正在处理的）
-                    sortedFiles.forEach((fileData, index) => {
-                        const fileCard = this.createFileCard(fileData, index);
+                    // 分页：只渲染当前页（每页 100），避免上千张卡片全量重建
+                    const pageInfo = MinerUUtils.paginate(
+                        sortedFiles.length, this.currentPage, this.pageSize
+                    );
+                    this.currentPage = pageInfo.page;
+                    const pageFiles = sortedFiles.slice(pageInfo.start, pageInfo.end);
+
+                    pageFiles.forEach((fileData, index) => {
+                        const fileCard = this.createFileCard(fileData, pageInfo.start + index);
                         cardsContainer.appendChild(fileCard);
                     });
 
@@ -392,6 +409,8 @@ class MinerUApp {
                     const completedCount = (this.uploadedFiles || []).filter(f => f && f.status === 'completed').length;
                     const totalCount = this.uploadedFiles.length;
                     if (fileCountBadge) fileCountBadge.textContent = `${completedCount}/${totalCount}`;
+
+                    this.renderPagination(pageInfo, pageFiles.length);
 
                 } else {
                     // 显示空状态
@@ -403,7 +422,48 @@ class MinerUApp {
                         </div>
                     `;
                     if (fileCountBadge) fileCountBadge.textContent = '0';
+                    this.renderPagination(MinerUUtils.paginate(0, 1, this.pageSize), 0);
                 }
+            }
+
+            // 渲染分页控件（总数不超过一页时隐藏）
+            renderPagination(info, shownCount) {
+                const bar = document.getElementById('cardsPagination');
+                if (!bar) return;
+
+                if (info.total <= info.pageSize) {
+                    bar.style.display = 'none';
+                    return;
+                }
+
+                bar.style.display = 'flex';
+
+                const prevBtn = document.getElementById('prevPageBtn');
+                const nextBtn = document.getElementById('nextPageBtn');
+                const infoEl = document.getElementById('pageInfo');
+                const summaryEl = document.getElementById('pageSummary');
+
+                if (prevBtn) prevBtn.disabled = !info.hasPrev;
+                if (nextBtn) nextBtn.disabled = !info.hasNext;
+                if (infoEl) infoEl.textContent = `第 ${info.page} / ${info.totalPages} 页`;
+                if (summaryEl) {
+                    summaryEl.textContent = shownCount > 0
+                        ? `显示 ${info.start + 1}-${info.start + shownCount}，共 ${info.total} 个`
+                        : `共 ${info.total} 个`;
+                }
+            }
+
+            // 翻页（delta = -1 上一页 / +1 下一页）
+            changePage(delta) {
+                const info = MinerUUtils.paginate(
+                    this.uploadedFiles.length, this.currentPage + delta, this.pageSize
+                );
+                if (info.page === this.currentPage) return; // 已到首/末页
+                this.currentPage = info.page;
+                this.updateFileList();
+
+                const panel = document.getElementById('fileStatusCards');
+                if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
             }
 
             createFileCard(fileData, index) {

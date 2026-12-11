@@ -16,6 +16,34 @@ class MinerUUtils {
     }
 
     /**
+     * 计算分页信息（页码越界自动收敛到有效范围）
+     * @param {number} total 总条数
+     * @param {number} page 当前页（从 1 开始）
+     * @param {number} pageSize 每页条数
+     * @returns {{page:number,pageSize:number,totalPages:number,total:number,start:number,end:number,hasPrev:boolean,hasNext:boolean}}
+     */
+    static paginate(total, page = 1, pageSize = 100) {
+        const totalItems = Math.max(0, Number(total) || 0);
+        const size = Math.max(1, Number(pageSize) || 100);
+        const totalPages = Math.max(1, Math.ceil(totalItems / size));
+        let current = Math.floor(Number(page) || 1);
+        if (current < 1) current = 1;
+        if (current > totalPages) current = totalPages;
+        const start = (current - 1) * size;
+        const end = Math.min(start + size, totalItems);
+        return {
+            page: current,
+            pageSize: size,
+            totalPages,
+            total: totalItems,
+            start,
+            end,
+            hasPrev: current > 1,
+            hasNext: current < totalPages
+        };
+    }
+
+    /**
      * 格式化时间
      */
     static formatTime(time) {

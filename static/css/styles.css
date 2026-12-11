@@ -1445,6 +1445,51 @@ body {
     overflow-y: auto;
 }
 
+/* 文件列表分页（每页 100） */
+.cards-pagination {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding-top: 14px;
+    margin-top: 4px;
+    border-top: 1px solid #eef1f6;
+    flex-wrap: wrap;
+}
+
+.cards-pagination .btn-page {
+    padding: 6px 14px;
+    border: 1px solid #d6dbe6;
+    background: #fff;
+    color: #2c3e50;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    transition: all 0.2s ease;
+}
+
+.cards-pagination .btn-page:hover:not(:disabled) {
+    background: #eef3ff;
+    border-color: #4a90e2;
+    color: #1a5fb4;
+}
+
+.cards-pagination .btn-page:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.cards-pagination .page-info {
+    font-size: 13px;
+    font-weight: 600;
+    color: #2c3e50;
+}
+
+.cards-pagination .page-summary {
+    font-size: 12px;
+    color: #8a94a6;
+}
+
 .file-card {
     background: #fff;
     border: 1px solid #e9ecef;
