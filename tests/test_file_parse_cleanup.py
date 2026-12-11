@@ -108,3 +108,26 @@ def test_upload_validation_returns_paths_for_valid_files():
     assert bad_suffix is None
     assert paths is not None
     assert [p.name for p in paths] == ["a.png", "b.pdf"]
+
+
+def test_file_parse_returns_503_when_control_rejects(monkeypatch, tmp_path):
+    """严格让卡下控制面拒绝时，/file_parse 必须返回明确错误而不是假成功。"""
+    from src.control.service import ControlNotReady
+
+    async def reject(**kwargs):
+        raise ControlNotReady()
+
+    monkeypatch.setattr(gradio_app, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(gradio_app, "parse_pdf", reject)
+    monkeypatch.setattr(gradio_app, "_FILE_PARSE_OUTPUT_ROOT", tmp_path.resolve())
+
+    client = TestClient(gradio_app.app)
+    r = client.post(
+        "/file_parse",
+        files={"files": ("test.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        data={"output_dir": str(tmp_path)},
+    )
+
+    assert r.status_code == 503
+    assert r.json() == {"ok": False, "error": "control_unloaded"}
+    assert list(tmp_path.glob("file_parse_*")) == []

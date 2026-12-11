@@ -256,6 +256,25 @@ def test_before_parse_counts_active_and_releases():
     assert svc.health()["active_requests"] == 0
 
 
+def test_before_parse_strict_mode_raises_control_not_ready():
+    """严格让卡：未加载时业务请求必须收到明确的 ControlNotReady。"""
+    from src.control.service import ControlNotReady
+
+    svc = _service(auto_load=False)
+    svc.state = "unloaded"
+    svc.gpu_mem_mb = 0
+    svc.engine_present = False
+
+    async def run():
+        return await svc.before_parse()
+
+    with pytest.raises(ControlNotReady) as excinfo:
+        asyncio.run(run())
+
+    assert excinfo.value.code == "control_unloaded"
+    assert svc.health()["active_requests"] == 0
+
+
 def test_before_parse_auto_loads_when_unloaded():
     backend = FakeBackend()
     backend.engine_present = False

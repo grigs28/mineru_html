@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.10.9] - 2026-12-12
+
+### 🛡️ 严格让卡返回明确失败
+- 控制面新增 `ControlNotReady`：`before_parse` 在未加载/加载失败时抛出
+- `parse_pdf` 不再把控制面拒绝吞成 `None`；`/file_parse` 返回 `503 {"ok":false,"error":"control_unloaded"}`，不再用示例 Markdown 冒充成功
+- 控制口 `redirect_slashes=False`（Aster 契约不返回 3xx）；口子注释端口修正为 5557
+- 新增 3 个回归测试（83 passed）
+
 ## [0.10.8] - 2026-12-12
 
 ### 🛡️ /file_parse 请求目录回收与日志注入防护

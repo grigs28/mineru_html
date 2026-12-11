@@ -86,3 +86,36 @@ def test_parse_pdf_does_not_call_after_when_control_rejects(monkeypatch, tmp_pat
 
     assert result is None
     assert service.calls == ["before"]
+
+
+def test_parse_pdf_propagates_control_not_ready(monkeypatch, tmp_path):
+    """严格模式下控制面拒绝必须抛 ControlNotReady，不能被吞成 None。"""
+    import pytest
+
+    from src.control.service import ControlNotReady
+
+    service = RecordingService(reject=True)
+
+    async def reject_before():
+        service.calls.append("before")
+        raise ControlNotReady()
+
+    service.before_parse = reject_before
+    src = _prepare(monkeypatch, tmp_path, service)
+
+    with pytest.raises(ControlNotReady):
+        asyncio.run(
+            pdf_processor.parse_pdf(
+                doc_path=str(src),
+                output_dir=str(tmp_path / "out"),
+                end_page_id=99999,
+                is_ocr=False,
+                formula_enable=True,
+                table_enable=True,
+                language="ch",
+                backend="vlm-engine",
+                url=None,
+            )
+        )
+
+    assert service.calls == ["before"]

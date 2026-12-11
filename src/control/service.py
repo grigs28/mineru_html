@@ -24,6 +24,17 @@ DEFAULT_LOAD_TIMEOUT_S = 175.0
 VALID_STATES = {"loaded", "unloaded", "loading", "unloading", "error"}
 
 
+class ControlNotReady(RuntimeError):
+    """严格让卡模式下控制面拒绝业务请求（模型未加载/加载失败）。
+
+    ``code`` 直接作为对外错误码返回（如 ``control_unloaded``）。
+    """
+
+    def __init__(self, code: str = "control_unloaded"):
+        super().__init__(code)
+        self.code = code
+
+
 class ControlBackend(Protocol):
     """控制面所需的最小引擎接口。"""
 
@@ -138,10 +149,10 @@ class ControlService:
                 if not self.auto_load:
                     # 严格让卡模式：业务流量不得绕过 Aster 租约把模型重新拉起；
                     # 只有持令牌的 /control/load 才能恢复。
-                    raise RuntimeError("control_unloaded")
+                    raise ControlNotReady("control_unloaded")
                 result = await self.load()
                 if result.status_code != 200:
-                    raise RuntimeError(result.body.get("error", "load_failed"))
+                    raise ControlNotReady(result.body.get("error", "load_failed"))
         except Exception:
             self._end_request()
             raise
