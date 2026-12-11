@@ -17,13 +17,16 @@ COPY config/ /app/config/
 COPY CHANGELOG.md /app/
 
 # Web 层依赖（mineru / vllm / torch / onnxruntime 已在 base 镜像内）
-# 固定精确版本，避免镜像重建时依赖漂移；升级需显式改版本并回归。
+# 版本与 vllm 0.30 基础镜像保持一致：vllm 要求 fastapi>=0.133,<0.137、starlette>=1.0.1，
+# 这里只做精确锁版本，绝不降级基础镜像里的 fastapi/starlette（会破坏 vllm 依赖）。
 RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple \
-        fastapi==0.115.12 \
-        uvicorn==0.34.2 \
-        python-multipart==0.0.20 \
+        fastapi==0.136.3 \
+        starlette==1.6.0 \
+        uvicorn==0.53.0 \
+        python-multipart==0.0.32 \
         loguru==0.7.3 \
-        click==8.3.2
+        click==8.5.0 && \
+    python3 -m pip check
 
 # 输出目录（与历史路径保持一致）
 RUN mkdir -p /sgl-workspace/sglang/output /app/output

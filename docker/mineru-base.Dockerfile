@@ -31,10 +31,9 @@ RUN sed -i 's|http://archive.ubuntu.com|http://mirrors.aliyun.com|g; s|http://se
     echo "WARN: apt 装包失败（容器内 apt DNS 异常），已跳过" ; \
     rm -rf /var/lib/apt/lists/* 2>/dev/null ; true
 
-# 安装 mineru 4.4.4（锁精确版本，避免上游 4.x 快速迭代影响）
-# 注意：阿里云镜像源滞后（只同步到 4.4.3），4.4.4 需回源 pypi.org；
-# --cert 指向系统 CA 包，确保经 TLS 代理的环境也能校验
-RUN python3 -m pip install -U 'mineru[torch]==4.4.4' \
+# 注意：不要加 -U —— 它会把 vllm 0.30 镜像内按 ABI 编译的 torch/torchvision
+# 升级到 PyPI 最新版，导致 vllm 导入失败；mineru 的 torch 约束已由基础镜像满足。
+RUN python3 -m pip install 'mineru[torch]==4.4.4' \
         -i https://pypi.org/simple \
         --extra-index-url https://mirrors.aliyun.com/pypi/simple \
         --cert /etc/ssl/certs/ca-certificates.crt --break-system-packages && \

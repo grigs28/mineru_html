@@ -206,7 +206,12 @@ class MinerU345Backend:
 # ── MinerU 4.x 适配 ─────────────────────────────────────────────────
 
 def _get_async_llm_444():
-    """从 MinerU 4.x RuntimeHandle 中取 vLLM AsyncLLM。"""
+    """从 MinerU 4.x 缓存句柄中取 vLLM AsyncLLM。
+
+    兼容两种句柄：
+    - RuntimeHandle：`_predictor`（MinerUClient）→ `.client.vllm_async_llm`
+    - AsyncVlmPredictor（原生异步）：`_runtime_handle` → RuntimeHandle
+    """
     try:
         from mineru.model.vlm.runtime import ModelSingleton
     except Exception:
@@ -216,14 +221,40 @@ def _get_async_llm_444():
     except Exception:
         return None
     for handle in models:
-        predictor = getattr(handle, "predictor", handle)
-        client = getattr(predictor, "client", None)
-        engine = getattr(client, "vllm_async_llm", None)
-        if engine is None:
-            engine = getattr(predictor, "vllm_async_llm", None)
-        if engine is not None:
-            return engine
+        inner = getattr(handle, "_runtime_handle", None)
+        if inner is not None:
+            handle = inner
+        predictor = getattr(handle, "_predictor", None) or getattr(handle, "predictor", None)
+        if predictor is None:
+            predictor = handle
+        for obj in (getattr(predictor, "client", None), predictor, handle):
+            engine = getattr(obj, "vllm_async_llm", None) if obj is not None else None
+            if engine is not None:
+                return engine
     return None
+
+
+def _ensure_sleep_mode_444() -> None:
+    """让解析路径与预加载使用相同缓存键（都带 enable_sleep_mode=True）。
+
+    MinerU 上游解析入口（client.get_vlm_predictor）只传 max_concurrency，
+    而缓存键由全部 kwargs 的指纹决定；若预加载额外传 enable_sleep_mode，
+    解析会再建一个未开 sleep 的引擎（显存翻倍）。给 ModelSingleton.get_model
+    打幂等补丁，让 vLLM 分支统一注入 enable_sleep_mode=True。
+    """
+    from mineru.model.vlm.runtime import ModelSingleton
+
+    original = ModelSingleton.get_model
+    if getattr(original, "_mineru_sleep_patch", False):
+        return
+
+    def _get_model_with_sleep(self, backend, model_path, server_url, **kwargs):
+        if backend in ("vllm-engine", "vllm-async-engine"):
+            kwargs.setdefault("enable_sleep_mode", True)
+        return original(self, backend, model_path, server_url, **kwargs)
+
+    _get_model_with_sleep._mineru_sleep_patch = True
+    ModelSingleton.get_model = _get_model_with_sleep
 
 
 def _default_preload_444() -> None:
@@ -246,7 +277,16 @@ def _default_preload_444() -> None:
 
         get_vlm_predictor(settings)
         return
-    ModelSingleton().get_model(engine, None, None, enable_sleep_mode=True)
+    _ensure_sleep_mode_444()
+    # 参数必须与解析路径完全一致（client.get_vlm_predictor 只传 max_concurrency），
+    # 否则缓存键不同会再建一个引擎
+    ModelSingleton().get_model(
+        engine,
+        None,
+        None,
+        max_concurrency=settings.max_concurrency,
+        enable_sleep_mode=True,
+    )
 
 
 def _default_shutdown_444() -> None:

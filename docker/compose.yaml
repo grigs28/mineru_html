@@ -16,7 +16,7 @@ services:
       - "127.0.0.1:5557:7861"       # Aster 本机 Agent 控制口，只绑回环
     environment:
       MINERU_MODEL_SOURCE: local
-      # 4.4.4：小模型 ONNX CPU，VLM 用 vLLM；不再使用 3.x 的 MINERU_VIRTUAL_VRAM_SIZE
+      # 4.4.4：小模型 ONNX CPU，VLM 用 vLLM；未设置 MINERU_VIRTUAL_VRAM_SIZE 时按实际 GPU 自动探测
       MINERU_MODEL_SMALL_BACKEND: onnx
       MINERU_MODEL_ONNX_DEVICE: cpu
       MINERU_MODEL_VLM_ENGINE: vllm
@@ -25,8 +25,8 @@ services:
       MINERU_CONTROL_AUTO_LOAD: "0"
       # Aster OCR 控制口令牌（写入 docker/.env，不要提交；docker-start.sh 会自动生成）
       MINERU_CONTROL_TOKEN: ${MINERU_CONTROL_TOKEN:?控制口令牌未设置}
-      # yz-login 统一登录（v0.9.1）：会话签名密钥（生产固定值，防止重启后会话失效）
-      SESSION_SECRET: "mineru-web-sess-71-prod"
+      # yz-login 统一登录（v0.9.1）：会话签名密钥，从 docker/.env 注入，不要写进仓库
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET 未设置}
       YZ_APP_ID: "15"
       TZ: Asia/Shanghai   # 容器时区（默认 UTC，比北京时间慢 8 小时）
     # vllm 要求共享内存 / ipc

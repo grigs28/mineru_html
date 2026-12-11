@@ -1,5 +1,9 @@
-fastapi==0.104.1
-uvicorn==0.24.0
-python-multipart==0.0.6
-loguru==0.7.2
-click==8.1.7
+# 本地/裸机运行所需的最小 Web 层依赖。
+# 版本与 docker/Dockerfile 保持一致（vllm 0.30 基础镜像要求 fastapi>=0.133,<0.137）。
+# MinerU 4.4.4 / vLLM 0.30 / torch 由 docker/mineru-base:4.4 提供，不在此安装。
+fastapi==0.136.3
+starlette==1.6.0
+uvicorn==0.53.0
+python-multipart==0.0.32
+loguru==0.7.3
+click==8.5.0

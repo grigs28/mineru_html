@@ -151,3 +151,84 @@ def test_factory_returns_444_for_mineru_4(monkeypatch):
     monkeypatch.setitem(sys.modules, "mineru", fake_mineru)
     monkeypatch.setitem(sys.modules, "mineru.version", fake_version)
     assert isinstance(create_mineru_backend(), MinerU444Backend)
+
+
+def _install_runtime_module(monkeypatch, singleton_cls):
+    """注入假的 mineru.model.vlm.runtime，供 4.x 引擎探测函数导入。"""
+    for name in ("mineru", "mineru.model", "mineru.model.vlm"):
+        module = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, module)
+    runtime = types.ModuleType("mineru.model.vlm.runtime")
+    runtime.ModelSingleton = singleton_cls
+    monkeypatch.setitem(sys.modules, "mineru.model.vlm.runtime", runtime)
+
+
+def test_get_async_llm_444_reads_native_async_predictor(monkeypatch):
+    """原生异步路径：AsyncVlmPredictor._runtime_handle._predictor.client.vllm_async_llm。"""
+    from src.control import mineru_backend as mb
+
+    engine = object()
+
+    class VlmClient:
+        vllm_async_llm = engine
+
+    class MinerUClient:
+        client = VlmClient()
+
+    class RuntimeHandle:
+        _predictor = MinerUClient()
+
+    class AsyncVlmPredictor:
+        _runtime_handle = RuntimeHandle()
+
+    models = {(1,): AsyncVlmPredictor()}
+
+    class FakeSingleton:
+        def __init__(self):
+            self._models = models
+
+    _install_runtime_module(monkeypatch, FakeSingleton)
+
+    assert mb._get_async_llm_444() is engine
+
+
+def test_preload_444_cache_key_matches_parse_path(monkeypatch):
+    """预加载与解析必须传相同 kwargs，否则会建出第二个引擎。"""
+    from src.control import mineru_backend as mb
+
+    calls = []
+
+    class FakeSingleton:
+        def __init__(self):
+            self._models = {}
+
+        def get_model(self, backend, model_path, server_url, **kwargs):
+            calls.append({"backend": backend, **kwargs})
+            return object()
+
+    _install_runtime_module(monkeypatch, FakeSingleton)
+
+    config = types.ModuleType("mineru.config")
+    settings = types.SimpleNamespace(
+        server_url=None, engine="vllm", max_concurrency=128
+    )
+    config.get_config = lambda: types.SimpleNamespace(
+        model=types.SimpleNamespace(vlm=settings)
+    )
+    monkeypatch.setitem(sys.modules, "mineru.config", config)
+
+    selector = types.ModuleType("mineru.model.vlm.selector")
+    selector.get_vlm_engine = lambda engine, is_async=True: "vllm-async-engine"
+    monkeypatch.setitem(sys.modules, "mineru.model.vlm.selector", selector)
+
+    mb._default_preload_444()
+
+    # 模拟上游 client.get_vlm_predictor 的解析路径调用
+    FakeSingleton().get_model(
+        "vllm-async-engine", None, None, max_concurrency=settings.max_concurrency
+    )
+
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert calls[0]["enable_sleep_mode"] is True
+    assert calls[0]["max_concurrency"] == 128

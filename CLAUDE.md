@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.0.0，基于 MinerU 4.4.4）。
 
-**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
+**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；v1.0.0 Phase 2 起 `docker/compose.yaml` 把宿主 **127.0.0.1:7860** 映射到容器 **7860**，外部统一走 Aster OCR 网关 `0.0.0.0:5555`，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是网关地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
 
 ## 常用命令
 
@@ -27,6 +27,7 @@ python gradio_app.py --host 0.0.0.0 --port 7860
 docker 相关文件集中在 `docker/` 目录（`Dockerfile`、`mineru-base.Dockerfile`、`compose.yaml`、`docker-start.sh`）。
 ```bash
 # 两段构建（必须 DOCKER_BUILDKIT=0：71 环境 buildkit 容器 apt/python DNS 异常，传统 build 走 daemon 网络正常）
+# 出口经 TLS 代理时，base 再加 --build-arg EXTRA_CA_CERT_B64="$(base64 -w0 /path/to/ca.crt)"
 DOCKER_BUILDKIT=0 docker build -t mineru-base:4.4 -f docker/mineru-base.Dockerfile .  # 基础镜像(mineru4.4.4+vllm0.30+模型)
 DOCKER_BUILDKIT=0 docker build -t mineru-web:latest  -f docker/Dockerfile .            # 定制镜像(叠加本仓库代码)
 docker compose -f docker/compose.yaml up -d        # 启动单容器
@@ -71,13 +72,13 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - CLI 参数 `--enable-sglang-engine` 保留作启用预加载的 bool 开关，向后兼容现有脚本/compose。
 
 ### OCR 控制面（v0.10.0，Aster 中心调度）
-- 控制口只发布到宿主 `127.0.0.1:5557 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通；5556 在 71 被 ragflow-server 占用）；业务口 `5555 → 7860` 不变。
+- 控制口只发布到宿主 `127.0.0.1:5557 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通；5556 在 71 被 ragflow-server 占用）；业务口在 Phase 2 只绑宿主 `127.0.0.1:7860`，对外 5555 由 Aster 网关监听。
 - `src/control/service.py` 是状态机：`/control/health` 只读缓存、快速返回；`unload` 前先 drain，`active_requests > 0` 或 `waiting_requests > 0` 返回 `409 busy`；同步 60s 内完成返回 200，否则 202 `unloading`。`active_requests` 在 `parse_pdf()` 统一计数，`waiting_requests` 来自 `TaskManager.count_waiting()`。
 - `src/control/mineru_backend.py`：优先 vLLM `sleep(level=1)`（引擎创建时必须 `enable_sleep_mode=True`，`gradio_app.main()` 已设置）；sleep 后显存仍 ≥1 GiB 自动降级 `shutdown_cached_models()`，EngineCore 退出后再返回。`/control/load` 用 `wake_up()` 或重新 preload，返回 `load_ms`。
 - `src/control/gpu.py`：用 NVML 统计 OCR 引擎自身显存。容器内 `/proc/<pid>/status` 的 `NSpid` 只显示容器 PID，无法映射宿主机 PID，因此用“首次测量时最大的 GPU 进程”作为 EngineCore 指纹：启动/加载时记录、sleep 后继续读残留、shutdown 后归零；NVML 查询失败返回 `None`（fail closed），不会当成 0 MB。
 - 令牌：环境变量 `MINERU_CONTROL_TOKEN`，请求头 `X-Control-Token`；未配置时控制口不启动（fail closed）。`docker/docker-start.sh` 首次在 `docker/.env` 自动生成（0600，不要提交）；Aster 把同一值写入 `/etc/imagehub/agent.env`。
 - `MINERU_CONTROL_AUTO_LOAD`（v0.10.4，**默认 `0` 严格让卡**）：未加载期间业务请求失败，只接受带令牌的 `/control/load`；只有显式设为 `1/true/yes/on` 才保留阶段一的“首个业务请求自动加载”兜底，启动时会告警。
-- 4.x 升级后按同一控制契约复验；4.x 不再使用 `MINERU_VIRTUAL_VRAM_SIZE`，显存按 4.x 默认 6GB 预算与实际配置校准；小模型用 ONNX CPU，卸载后 GPU 只剩 vLLM 的 CUDA 上下文。
+- 4.x 升级后按同一控制契约复验；4.4.4 仍读取 `MINERU_VIRTUAL_VRAM_SIZE`（compose 未设置时按实际 GPU 自动探测）；小模型用 ONNX CPU，卸载后 GPU 只剩 vLLM 的 CUDA 上下文。
 
 ### 任务与状态（两层）
 1. **任务状态（内存）**：`TaskManager`（`src/task/manager.py`）单例，持有 `tasks: Dict[task_id, TaskInfo]` 与 `queue_status`。状态机 `PENDING → QUEUED → PROCESSING → COMPLETED | FAILED`；队列 `QueueStatus(IDLE/RUNNING/PAUSED)`。**v0.9.2 起双道并发**：UI/API 各 2（`_worker(lane)` 每道 2 个，`ui_slots`/`api_slots` 各 Semaphore(2)，总并发 4）；任务来源 `TaskInfo.origin`（UI 上传带 `source=ui`，默认 api）；`_pick_next_task(lane)` 按道原子取任务，任一任务完成即取下一个；`/file_parse` 走 api_slots。**任务状态不持久化**，重启即丢失。

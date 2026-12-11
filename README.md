@@ -56,9 +56,9 @@ mineru_html/
 ├── static/                  # 前端：index.html + js/{app,api,utils}.js + css/
 ├── config/                  # 文件列表持久化（file_list.json）
 ├── docker/                  # docker 化（v0.7.0 起）
-│   ├── Dockerfile           # 定制镜像（FROM mineru-base:3.4）
-│   ├── mineru-base.Dockerfile  # 基础镜像（官方 china 版）
-│   ├── compose.yaml         # 单容器编排（5555:7860, nvidia, ipc/shm）
+│   ├── Dockerfile           # 定制镜像（FROM mineru-base:4.4）
+│   ├── mineru-base.Dockerfile  # 基础镜像（mineru 4.4.4 + vllm 0.30 + 模型）
+│   ├── compose.yaml         # 单容器编排（127.0.0.1:7860 + 5557 控制口, nvidia, ipc/shm）
 │   ├── docker-start.sh      # 部署脚本
 │   └── README.md            # docker 详细说明
 ├── docs/                    # 文档（API调用说明.md 等）
@@ -106,9 +106,10 @@ curl -o result.zip "http://<ip>:5555/api/download_zip?task_id={task_id}"
 ## 🔧 关键约定
 
 - **版本单一来源**：`CHANGELOG.md`（`/api/version` 动态读取，同时返回 `mineru_version`）
-- **后端固定 vlm-engine**：`gradio_app.py` 用官方 `preload_vlm_model()` 预加载
+- **后端固定 vlm-engine**：4.x 走 `mineru.parser.parse_async(tier=standard)` + vLLM；3.4.5 兼容路径仍可用 `preload_vlm_model()`
 - **docker 构建四坑**：`DOCKER_BUILDKIT=0` / 容器内是 `python3` / apt 步骤允许失败跳过 / 文件后缀无点比较（详见 `CLAUDE.md`）
 - **GPU 并发**：双道各 2 槽位（`ui_slots`/`api_slots`），vllm 预分配显存，启动前必须停止其他占显存容器
+- **Phase 2 端口**：5555 由 Aster OCR 网关监听；MinerU 业务口只绑 `127.0.0.1:7860`，控制口 `127.0.0.1:5557`
 
 ## 📝 开发
 
@@ -128,4 +129,4 @@ python -m pytest tests/ -v
 
 ---
 
-**当前版本**：见 CHANGELOG.md（MinerU 3.4.x · vllm 0.21.0）
+**当前版本**：见 CHANGELOG.md（MinerU 4.4.4 · vLLM 0.30.0）

@@ -12,6 +12,14 @@ from src.control import ControlNotReady
 # 尝试导入 MinerU；4.x 走 mineru.parser SDK，3.4.5 走 cli.common
 MINERU4 = False
 MINERU_AVAILABLE = False
+MINERU_IMPORT_ERROR = None
+
+try:
+    import mineru.version as _mineru_version_mod
+
+    _MINERU_INSTALLED_MAJOR = int(str(_mineru_version_mod.__version__).split(".", 1)[0])
+except Exception:
+    _MINERU_INSTALLED_MAJOR = 0
 
 
 def _read_bytes(path):
@@ -27,27 +35,34 @@ try:
     MINERU4 = True
     MINERU_AVAILABLE = True
     read_fn = _read_bytes
-except ImportError:
+except ImportError as _mineru4_import_error:
     MINERU4 = False
-    try:
-        from mineru.cli.common import prepare_env, read_fn, aio_do_parse
-        MINERU_AVAILABLE = True
-    except ImportError:
-        # 如果MinerU模块不可用，创建简单的替代函数
-        MINERU_AVAILABLE = False
+    if _MINERU_INSTALLED_MAJOR >= 4:
+        # 4.x 已安装但 SDK 导入失败：4.x 没有 cli.common，回退只会空跑并伪装成功。
+        # 标记 fail closed，由 parse_pdf 抛错让调用方看到明确失败。
+        MINERU_IMPORT_ERROR = (
+            f"mineru {_MINERU_INSTALLED_MAJOR}.x SDK 导入失败: {_mineru4_import_error}"
+        )
+    else:
+        try:
+            from mineru.cli.common import prepare_env, read_fn, aio_do_parse
+            MINERU_AVAILABLE = True
+        except ImportError:
+            # 如果MinerU模块不可用，创建简单的替代函数
+            MINERU_AVAILABLE = False
 
-        def prepare_env(output_dir, pdf_file_name, parse_method):
-            local_md_dir = str(os.path.join(output_dir, pdf_file_name, parse_method))
-            local_image_dir = os.path.join(str(local_md_dir), "images")
-            os.makedirs(local_image_dir, exist_ok=True)
-            os.makedirs(local_md_dir, exist_ok=True)
-            return local_image_dir, local_md_dir
+            def prepare_env(output_dir, pdf_file_name, parse_method):
+                local_md_dir = str(os.path.join(output_dir, pdf_file_name, parse_method))
+                local_image_dir = os.path.join(str(local_md_dir), "images")
+                os.makedirs(local_image_dir, exist_ok=True)
+                os.makedirs(local_md_dir, exist_ok=True)
+                return local_image_dir, local_md_dir
 
-        read_fn = _read_bytes
+            read_fn = _read_bytes
 
-        async def aio_do_parse(*args, **kwargs):
-            # 简化版本，不进行实际处理
-            pass
+            async def aio_do_parse(*args, **kwargs):
+                # 简化版本，不进行实际处理
+                pass
 
 
 def to_pdf(file_path):
@@ -81,7 +96,7 @@ async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_cal
     if (
         Path(doc_path).suffix.lower() == ".pdf"
         and end_page_id is not None
-        and int(end_page_id) < 99999
+        and 0 <= int(end_page_id) < 99999
     ):
         page_range = f"1-{int(end_page_id) + 1}"
     tier = os.getenv("MINERU_TIER", "standard")
@@ -125,6 +140,10 @@ async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_cal
 
 async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, table_enable, language, backend, url, progress_callback=None):
     """解析PDF文件，采用与sample文件相同的转换方法"""
+    if MINERU_IMPORT_ERROR:
+        # MinerU 已安装但 SDK 导入失败：明确失败，绝不空跑返回“成功”
+        raise RuntimeError(MINERU_IMPORT_ERROR)
+
     os.makedirs(output_dir, exist_ok=True)
 
     # OCR 控制面（Aster）：计数在途请求 + 按需唤醒/加载模型。
