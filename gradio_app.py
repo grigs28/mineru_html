@@ -1675,7 +1675,8 @@ async def get_task_status(task_id: str):
                 status_code=404,
                 content={"error": "任务不存在"}
             )
-        return JSONResponse(content=task.to_dict())
+        queue_position = task_manager.get_queue_position(task_id)
+        return JSONResponse(content=task.to_status_dict(queue_position))
     except Exception as e:
         logger.exception(e)
         return JSONResponse(

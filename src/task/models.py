@@ -54,3 +54,11 @@ class TaskInfo:
             "result_path": self.result_path,
             "error_message": self.error_message
         }
+
+    def to_status_dict(self, queue_position: Optional[int] = None) -> Dict[str, Any]:
+        """任务状态响应（v0.10.3）：补充等待/排队信息，供 5555 调用方展示。"""
+        data = self.to_dict()
+        data["queued"] = self.status == TaskStatus.QUEUED
+        data["waiting"] = self.status in (TaskStatus.PENDING, TaskStatus.QUEUED)
+        data["queue_position"] = queue_position
+        return data

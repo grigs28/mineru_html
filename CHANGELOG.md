@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.10.3] - 2026-12-11
+
+### ✨ 任务状态增加等待/排队字段
+- `GET /api/task/{id}` 新增 `waiting`、`queued`、`queue_position`
+- `PENDING` / `QUEUED` → `waiting=true`；`QUEUED` 附带 1-based FCFS 队列位置，其它状态为 `null`
+- 不改现有字段与接口，供 PaddleOCR UI 阶段二展示 waiting/排队
+- 新增 `tests/test_task_status_fields.py`（62 passed）
+
 ## [0.10.2] - 2026-12-11
 
 ### 🔧 控制口改用 5557

@@ -137,6 +137,17 @@ class TaskManager:
         # 按上传时间排序，确保先进先出
         return sorted(queued_tasks, key=lambda tid: self.tasks[tid].upload_time)
 
+    def get_queue_position(self, task_id: str) -> Optional[int]:
+        """排队位置（从 1 开始，FCFS）；非 QUEUED 返回 None。"""
+        try:
+            queued = self.get_queue_tasks()
+        except Exception:
+            return None
+        try:
+            return queued.index(task_id) + 1
+        except ValueError:
+            return None
+
     def count_waiting(self) -> int:
         """排队中的任务数（供 OCR 控制面 busy 判断，可在控制线程调用）。"""
         try:
