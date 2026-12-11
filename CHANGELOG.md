@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.10.5] - 2026-12-11
+
+### 🛡️ 严格模式启动不预加载 / `/file_parse` 路径限制
+- `main()` 只有在显式 `MINERU_CONTROL_AUTO_LOAD=1` 时才启动预加载
+- 默认严格模式启动状态为 `unloaded`，不占卡；模型加载只由网关拿到租约后经 `/control/load` 触发
+- `/file_parse` 的 `output_dir` 必须位于 `MINERU_FILE_PARSE_OUTPUT_ROOT`（默认 `./output`）内；临时文件名改为服务端生成，修复任意路径写入
+- 新增 `_should_preload_at_startup` / `_safe_file_parse_output_dir` 回归测试（69 passed）
+
 ## [0.10.4] - 2026-12-11
 
 ### 🛡️ 控制面 sleep 防护与默认严格让卡

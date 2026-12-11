@@ -99,6 +99,13 @@ if _control_auto_load:
         "MINERU_CONTROL_AUTO_LOAD 已启用：无租约的业务请求会自动加载模型，"
         "绕过 Aster 网关租约；仅限阶段一/调试，生产应保持 0"
     )
+
+
+def _should_preload_at_startup() -> bool:
+    """只有显式 auto-load 才在启动时预加载；严格模式等 /control/load。"""
+    return bool(MINERU_AVAILABLE and _control_auto_load)
+
+
 set_control_service(control_service)
 
 
@@ -496,6 +503,22 @@ async def auth_me(request: Request):
                                  "display_name": user.get("d"), "is_admin": user.get("admin", 0)})
 
 
+_FILE_PARSE_OUTPUT_ROOT = Path(
+    os.getenv("MINERU_FILE_PARSE_OUTPUT_ROOT", "./output")
+).resolve()
+
+
+def _safe_file_parse_output_dir(requested: str) -> Path:
+    """限制 /file_parse 只能写入配置根目录内，防止任意路径写入。"""
+    root = _FILE_PARSE_OUTPUT_ROOT
+    candidate = Path(requested or root).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="output_dir 不在允许目录内")
+    return candidate
+
+
 @app.post("/file_parse")
 async def parse_files(
     files: List[UploadFile] = File(...),
@@ -514,8 +537,9 @@ async def parse_files(
 ):
     """处理文件转换"""
     try:
-        # 创建输出目录
-        os.makedirs(output_dir, exist_ok=True)
+        # 输出目录必须位于配置根目录内（默认 ./output），防止任意路径写入
+        out_dir = _safe_file_parse_output_dir(output_dir)
+        os.makedirs(out_dir, exist_ok=True)
         
         # 处理上传的文件
         pdf_file_names = []
@@ -530,7 +554,8 @@ async def parse_files(
             # 检查文件类型
             if file_path.suffix.lower().lstrip(".") in pdf_suffixes + image_suffixes:
                 # 创建临时文件以便使用read_fn
-                temp_path = Path(output_dir) / f"temp_{file_path.name}"
+                # 服务端生成临时名，避免用上传文件名拼路径
+                temp_path = out_dir / f"temp_{uuid.uuid4().hex}{file_path.suffix.lower() or '.pdf'}"
                 with open(temp_path, "wb") as f:
                     f.write(content)
                 
@@ -560,7 +585,7 @@ async def parse_files(
             # 使用新的转换方法，与sample文件保持一致
             for i, (pdf_name, pdf_bytes) in enumerate(zip(pdf_file_names, pdf_bytes_list)):
                 # 创建临时文件
-                temp_path = Path(output_dir) / f"temp_{pdf_name}.pdf"
+                temp_path = out_dir / f"temp_{pdf_name}.pdf"
                 with open(temp_path, "wb") as f:
                     f.write(pdf_bytes)
                 
@@ -570,7 +595,7 @@ async def parse_files(
                     async with task_manager.api_slots:
                         result = await parse_pdf(
                             doc_path=str(temp_path),
-                            output_dir=output_dir,
+                            output_dir=str(out_dir),
                             end_page_id=end_page_id,
                             is_ocr=is_ocr,
                             formula_enable=formula_enable,
@@ -600,9 +625,9 @@ async def parse_files(
             for pdf_name in pdf_file_names:
                 safe_pdf_name = sanitize_filename(pdf_name)
                 if backend.startswith("pipeline"):
-                    parse_dir = os.path.join(output_dir, pdf_name, parse_method)
+                    parse_dir = os.path.join(str(out_dir), pdf_name, parse_method)
                 else:
-                    parse_dir = os.path.join(output_dir, pdf_name, "vlm")
+                    parse_dir = os.path.join(str(out_dir), pdf_name, "vlm")
                 
                 if not os.path.exists(parse_dir):
                     # 创建示例markdown文件
@@ -663,7 +688,7 @@ async def parse_files(
                 
                 # 直接搜索所有temp_开头的目录
                 import glob
-                all_temp_dirs = glob.glob(os.path.join(output_dir, "temp_*"))
+                all_temp_dirs = glob.glob(os.path.join(str(out_dir), "temp_*"))
                 logger.info(f"Found all temp directories: {all_temp_dirs}")
                 
                 # 查找包含文件名的目录
@@ -1891,7 +1916,7 @@ def main(ctx, sglang_engine_enable, max_convert_pages, host, port, **kwargs):
     app.state.max_convert_pages = max_convert_pages
     app.state.sglang_engine_enable = sglang_engine_enable
     
-    if sglang_engine_enable and MINERU_AVAILABLE:
+    if sglang_engine_enable and _should_preload_at_startup():
         try:
             print("正在初始化VLM引擎(vllm)...")
             # 用官方 preload_vlm_model 预加载 VLM 引擎（内部 get_vlm_engine 解析底层引擎名，
@@ -1914,7 +1939,9 @@ def main(ctx, sglang_engine_enable, max_convert_pages, host, port, **kwargs):
             control_service.set_state("error", str(e))
             logger.exception(e)
     elif MINERU_AVAILABLE:
+        # 严格让卡：启动不预加载，等待网关拿到租约后 /control/load
         control_service.set_state("unloaded")
+        print("控制面严格模式：启动不预加载，等待 /control/load")
     else:
         control_service.set_state("error", "mineru_unavailable")
     
