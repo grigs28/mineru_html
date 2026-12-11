@@ -1,5 +1,20 @@
 # 更新日志
 
+## [1.0.0] - 2026-12-11
+
+### 🚀 升级 MinerU 4.4.4
+- 基础镜像 `mineru-base:4.4`：mineru **4.4.4** + vllm **0.30.0**（CUDA 13）
+- 小模型 **ONNX CPU**（`MINERU_MODEL_SMALL_BACKEND=onnx`），VLM 用 **vLLM**；默认 `standard` 档
+- 解析改用 4.x SDK：`mineru.parser.parse_async` + `ParseResult.save(FileBasedDataWriter)`，保留原有 markdown/图片目录约定（`markdown.md` 重命名为 `<file_name>.md`）
+- 控制面新增 `MinerU444Backend`：`get_vlm_predictor` / `ModelSingleton` 预加载，sleep/wake 优先，`shutdown_cached_models` 兜底；保留 is_sleeping 守卫与 fail-closed 显存校验
+- `is_sleeping` 探针加超时（0.1–30s）：探针超时/异常时不重复 sleep，直接走 bounded shutdown，避免 unload 被挂住
+- 基础镜像 vLLM 0.30 改用 Docker Hub（daocloud 的 0.30.0 返回 unauthorized）；`/file_parse` 临时文件保留原后缀，4.x 可正确识别图片
+- compose 切到 Phase 2：`127.0.0.1:7860:7860`、`127.0.0.1:5557:7861`、`MINERU_CONTROL_AUTO_LOAD=0`
+- 兼容 3.4.5/4.x 的版本感知导入；本地无 MinerU 时仍可降级启动
+- `/file_parse`：忽略客户端 `output_dir`，每次请求在 `MINERU_FILE_PARSE_OUTPUT_ROOT`（默认 `./output`）下创建独立 `file_parse_<uuid>` 子目录；`parse_method` 白名单；临时文件名服务端 uuid 生成，失败路径也清理；输出路径固定 `vlm` 并做 containment；`parsed_dirs` 再次校验在输出根内；glob 转义；ZIP/JSON 改用 `parse_pdf` 返回的实际输出目录，修复返回示例内容的问题
+- `replace_image_with_base64` 只读取输出目录内的普通文件，拒绝绝对路径与 `../` 穿越，修复任意文件读
+- 新增 4.x 后端/解析/路径/ZIP/图片读取测试（90 passed）
+
 ## [0.10.4] - 2026-12-11
 
 ### 🛡️ 控制面 sleep 防护与默认严格让卡

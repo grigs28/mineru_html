@@ -2,11 +2,11 @@
 
 基于 [Opendatalab MinerU](https://github.com/opendatalab/MinerU) 的 Web 封装，提供 PDF/图片文档转 Markdown 服务。
 
-> **v0.10.x**：固定 **vlm-engine（vllm）** 后端，单容器部署；yz-login 统一登录（只锁 UI，API 全放行）；UI/API 双道并发（各 2 任务）；新增本机回环控制口，接入 Aster 中心调度。
+> **v1.0.x**：升级 **MinerU 4.4.4**（vllm 0.30）；小模型 ONNX CPU + VLM vLLM；单容器部署；yz-login 统一登录；UI/API 双道并发；本机回环控制口接入 Aster 调度。
 
-- 后端：FastAPI + mineru 3.4.x + vllm（VLM 推理）
+- 后端：FastAPI + **mineru 4.4.4** + vllm 0.30（VLM 推理）
 - 前端：纯 HTML/CSS/JS（marked + KaTeX）
-- 默认端口：**5555**（对外）；控制口 **127.0.0.1:5557**（仅本机 Agent，v0.10.x；5556 在 71 被 ragflow-server 占用）
+- 默认端口：**5555**（对外，Phase 2 由 Aster OCR 网关接管）；控制口 **127.0.0.1:5557**（仅本机 Agent）
 
 ## 🚀 快速部署（Docker）
 
@@ -16,8 +16,8 @@
 git clone https://github.com/grigs28/mineru_html.git
 cd mineru_html
 
-# 1) 基础镜像（首次，含 mineru 3.x + vllm + 全部模型，约 20-40 分钟）
-DOCKER_BUILDKIT=0 docker build -t mineru-base:3.4 -f docker/mineru-base.Dockerfile .
+# 1) 基础镜像（首次；mineru 4.4.4 + vllm 0.30 + ONNX 小模型 + VLM 模型，体积大、耗时主要在模型下载）
+DOCKER_BUILDKIT=0 docker build -t mineru-base:4.4 -f docker/mineru-base.Dockerfile .
 
 # 2) 定制镜像（叠加本仓库 FastAPI 后端 + 静态前端）
 DOCKER_BUILDKIT=0 docker build -t mineru-web:latest -f docker/Dockerfile .

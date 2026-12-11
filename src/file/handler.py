@@ -43,21 +43,29 @@ def image_to_base64(image_path: str) -> str:
 
 
 def replace_image_with_base64(markdown_text: str, image_dir_path: str) -> str:
-    """将Markdown中的图片路径替换为base64编码"""
+    """将Markdown中的图片路径替换为base64编码。
+
+    只允许读取 image_dir_path 目录内的普通文件；绝对路径或 ../ 穿越直接保留原文，
+    防止恶意 Markdown 把本机文件读进 API 响应。
+    """
     # 匹配Markdown中的图片标签
     pattern = r'\!\[(?:[^\]]*)\]\(([^)]+)\)'
-    
+    base = Path(image_dir_path).resolve()
+
     def replace(match):
         relative_path = match.group(1)
-        full_path = os.path.join(image_dir_path, relative_path)
-        if os.path.exists(full_path):
-            base64_image = image_to_base64(full_path)
+        candidate = (base / relative_path).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            return match.group(0)
+        if candidate.is_file():
+            base64_image = image_to_base64(str(candidate))
             # 保持原始的alt文本，只替换URL部分
             return match.group(0).replace(f'({relative_path})', f'(data:image/jpeg;base64,{base64_image})')
-        else:
-            # 如果图片文件不存在，返回原始链接
-            return match.group(0)
-    
+        # 如果图片文件不存在，返回原始链接
+        return match.group(0)
+
     # 应用替换
     return re.sub(pattern, replace, markdown_text)
 

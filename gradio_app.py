@@ -44,32 +44,60 @@ from src.utils.vram import cleanup_vram, check_vram_available
 from src.utils.helpers import _ensure_output_dir
 from src.control import ControlService, set_control_service
 from src.control.app import start_control_server, start_control_monitor
-from src.control.mineru_backend import MinerU345Backend
+from src.control.mineru_backend import create_mineru_backend
 
-# 尝试导入MinerU模块，如果失败则使用替代函数
+# 尝试导入 MinerU；兼容 3.4.5 与 4.x
+MINERU_MAJOR = 0
+MINERU_AVAILABLE = False
+
+
+def _read_bytes(path):
+    if not isinstance(path, Path):
+        path = Path(path)
+    with open(str(path), "rb") as input_file:
+        return input_file.read()
+
+
+def _short_sha256(text):
+    import hashlib
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 try:
-    from mineru.cli.common import pdf_suffixes, image_suffixes, read_fn
-    from mineru.utils.cli_parser import arg_parse
-    from mineru.utils.hash_utils import str_sha256
-    MINERU_AVAILABLE = True
-except ImportError:
+    import mineru.version as _mineru_version_mod
+    MINERU_MAJOR = int(str(_mineru_version_mod.__version__).split(".", 1)[0])
+except Exception:
+    MINERU_MAJOR = 0
+
+if MINERU_MAJOR >= 4:
+    try:
+        from mineru.filetypes import PDF_EXTENSIONS, IMAGE_EXTENSIONS
+        from mineru.utils.cli_parser import arg_parse
+        pdf_suffixes = sorted(PDF_EXTENSIONS)
+        image_suffixes = sorted(IMAGE_EXTENSIONS)
+        read_fn = _read_bytes
+        str_sha256 = _short_sha256
+        MINERU_AVAILABLE = True
+    except ImportError:
+        MINERU_AVAILABLE = False
+else:
+    try:
+        from mineru.cli.common import pdf_suffixes, image_suffixes, read_fn
+        from mineru.utils.cli_parser import arg_parse
+        from mineru.utils.hash_utils import str_sha256
+        MINERU_AVAILABLE = True
+    except ImportError:
+        MINERU_AVAILABLE = False
+
+if not MINERU_AVAILABLE:
     # 如果MinerU模块不可用，创建简单的替代函数
-    MINERU_AVAILABLE = False
     pdf_suffixes = ["pdf"]
     image_suffixes = ["png", "jpeg", "jpg", "webp", "gif"]
-    
-    def read_fn(path):
-        if not isinstance(path, Path):
-            path = Path(path)
-        with open(str(path), "rb") as input_file:
-            return input_file.read()
-    
+    read_fn = _read_bytes
+    str_sha256 = _short_sha256
+
     def arg_parse(ctx):
         return {}
-    
-    def str_sha256(text):
-        import hashlib
-        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 # 创建任务管理器实例
@@ -89,7 +117,7 @@ def _control_auto_load_enabled() -> bool:
 
 _control_auto_load = _control_auto_load_enabled()
 control_service = ControlService(
-    backend=MinerU345Backend(),
+    backend=create_mineru_backend(),
     waiting_provider=task_manager.count_waiting,
     initial_state="unloaded" if MINERU_AVAILABLE else "error",
     auto_load=_control_auto_load,
@@ -99,6 +127,13 @@ if _control_auto_load:
         "MINERU_CONTROL_AUTO_LOAD 已启用：无租约的业务请求会自动加载模型，"
         "绕过 Aster 网关租约；仅限阶段一/调试，生产应保持 0"
     )
+
+
+def _should_preload_at_startup() -> bool:
+    """只有显式 auto-load 才在启动时预加载；严格模式等 /control/load。"""
+    return bool(MINERU_AVAILABLE and _control_auto_load)
+
+
 set_control_service(control_service)
 
 
@@ -496,6 +531,51 @@ async def auth_me(request: Request):
                                  "display_name": user.get("d"), "is_admin": user.get("admin", 0)})
 
 
+_FILE_PARSE_OUTPUT_ROOT = Path(
+    os.getenv("MINERU_FILE_PARSE_OUTPUT_ROOT", "./output")
+).resolve()
+
+
+def _safe_file_parse_output_dir(requested: str) -> Path:
+    """限制 /file_parse 只能写入配置根目录内，防止任意路径写入。"""
+    root = _FILE_PARSE_OUTPUT_ROOT
+    candidate = Path(requested or root).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="output_dir 不在允许目录内")
+    return candidate
+
+
+def _new_file_parse_output_dir() -> Path:
+    """为每次 /file_parse 创建独立服务端子目录，忽略客户端 output_dir。"""
+    root = _FILE_PARSE_OUTPUT_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    request_dir = root / f"file_parse_{uuid.uuid4().hex}"
+    request_dir.mkdir(parents=True, exist_ok=False)
+    return request_dir
+
+
+def _safe_path_within(root: Path, *parts: str) -> Path:
+    """拼接后再次确认路径仍在 root 内。"""
+    root = root.resolve()
+    candidate = root.joinpath(*parts).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="路径越界")
+    return candidate
+
+
+def _path_within_root(path: str, root: Path) -> bool:
+    """只读判断 path 是否在 root 内。"""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 @app.post("/file_parse")
 async def parse_files(
     files: List[UploadFile] = File(...),
@@ -514,36 +594,54 @@ async def parse_files(
 ):
     """处理文件转换"""
     try:
-        # 创建输出目录
-        os.makedirs(output_dir, exist_ok=True)
+        # parse_method 只接受已知值，且不作为输出路径
+        if parse_method not in {"auto", "ocr", "txt", "vlm"}:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"不支持的解析方法: {parse_method}"},
+            )
+        # 忽略客户端 output_dir，使用服务端 per-request 子目录，避免跨任务读取
+        if output_dir and output_dir not in ("./output", ""):
+            logger.warning(f"/file_parse 已忽略客户端 output_dir: {output_dir}")
+        out_dir = _new_file_parse_output_dir()
+        os.makedirs(out_dir, exist_ok=True)
         
         # 处理上传的文件
         pdf_file_names = []
         pdf_bytes_list = []
-        
+        suffix_list = []
+
         for file in files:
             content = await file.read()
             # 外部调用方可能 URL 编码文件名（%XX 形态会撑爆 255 字节落盘上限），先还原
             file.filename = decode_filename(file.filename)
             file_path = Path(file.filename)
-            
+
             # 检查文件类型
             if file_path.suffix.lower().lstrip(".") in pdf_suffixes + image_suffixes:
                 # 创建临时文件以便使用read_fn
-                temp_path = Path(output_dir) / f"temp_{file_path.name}"
-                with open(temp_path, "wb") as f:
-                    f.write(content)
-                
+                # 服务端生成临时名，避免用上传文件名拼路径
+                temp_path = out_dir / f"temp_{uuid.uuid4().hex}{file_path.suffix.lower() or '.pdf'}"
+
                 try:
+                    with open(temp_path, "wb") as f:
+                        f.write(content)
                     pdf_bytes = read_fn(temp_path)
                     pdf_bytes_list.append(pdf_bytes)
                     pdf_file_names.append(sanitize_filename(file_path.stem))
-                    os.remove(temp_path)  # 删除临时文件
+                    # 4.x 按路径后缀判断文件类型；图片必须保留原后缀，不能统一写成 .pdf
+                    suffix_list.append(file_path.suffix.lower() or ".pdf")
                 except Exception as e:
                     return JSONResponse(
                         status_code=400,
                         content={"error": f"加载文件失败: {str(e)}"}
                     )
+                finally:
+                    # 无论成功/失败都清理临时文件
+                    try:
+                        os.remove(temp_path)
+                    except FileNotFoundError:
+                        pass
             else:
                 return JSONResponse(
                     status_code=400,
@@ -555,12 +653,14 @@ async def parse_files(
         if len(actual_lang_list) != len(pdf_file_names):
             actual_lang_list = [actual_lang_list[0] if actual_lang_list else "ch"] * len(pdf_file_names)
         
+        parsed_dirs = [None] * len(pdf_file_names)
         # 如果MinerU可用，使用与sample文件相同的转换方法
         if MINERU_AVAILABLE:
             # 使用新的转换方法，与sample文件保持一致
-            for i, (pdf_name, pdf_bytes) in enumerate(zip(pdf_file_names, pdf_bytes_list)):
-                # 创建临时文件
-                temp_path = Path(output_dir) / f"temp_{pdf_name}.pdf"
+            for i, (pdf_name, pdf_bytes, suffix) in enumerate(zip(pdf_file_names, pdf_bytes_list, suffix_list)):
+                # 创建临时文件；保留原后缀，4.x 靠后缀识别 PDF/图片
+                # 服务端生成临时名，避免用上传文件名拼路径
+                temp_path = out_dir / f"temp_{uuid.uuid4().hex}{suffix}"
                 with open(temp_path, "wb") as f:
                     f.write(pdf_bytes)
                 
@@ -570,7 +670,7 @@ async def parse_files(
                     async with task_manager.api_slots:
                         result = await parse_pdf(
                             doc_path=str(temp_path),
-                            output_dir=output_dir,
+                            output_dir=str(out_dir),
                             end_page_id=end_page_id,
                             is_ocr=is_ocr,
                             formula_enable=formula_enable,
@@ -582,6 +682,8 @@ async def parse_files(
                     
                     if result is None:
                         logger.error(f"转换文件失败: {pdf_name}")
+                    else:
+                        parsed_dirs[i] = result[0]
                     
                 finally:
                     # 清理临时文件
@@ -597,13 +699,16 @@ async def parse_files(
         os.close(zip_fd)
         
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for pdf_name in pdf_file_names:
+            for idx, pdf_name in enumerate(pdf_file_names):
                 safe_pdf_name = sanitize_filename(pdf_name)
-                if backend.startswith("pipeline"):
-                    parse_dir = os.path.join(output_dir, pdf_name, parse_method)
-                else:
-                    parse_dir = os.path.join(output_dir, pdf_name, "vlm")
-                
+                # parse_pdf 返回的 local_md_dir 就是实际输出目录（vlm）
+                parse_dir = parsed_dirs[idx] if idx < len(parsed_dirs) else None
+                if parse_dir and not _path_within_root(parse_dir, out_dir):
+                    parse_dir = None
+                if not parse_dir or not os.path.exists(parse_dir):
+                    # 旧目录结构兜底：固定使用 vlm，不使用客户端 parse_method 拼路径
+                    parse_dir = str(_safe_path_within(out_dir, pdf_name, "vlm"))
+
                 if not os.path.exists(parse_dir):
                     # 创建示例markdown文件
                     md_content = f"""# {pdf_name}
@@ -628,19 +733,28 @@ async def parse_files(
 """
                     zf.writestr(f"{safe_pdf_name}/{safe_pdf_name}.md", md_content)
                 else:
-                    # 写入实际的Markdown文件
+                    # 写入实际的Markdown文件（文件名带时间戳，用 glob 找）
                     if return_md:
-                        md_path = os.path.join(parse_dir, f"{pdf_name}.md")
-                        if os.path.exists(md_path):
-                            zf.write(md_path, arcname=os.path.join(safe_pdf_name, f"{safe_pdf_name}.md"))
-                    
-                    # 写入图片
+                        md_files = glob.glob(os.path.join(glob.escape(parse_dir), "*.md"))
+                        if md_files:
+                            zf.write(
+                                md_files[0],
+                                arcname=os.path.join(safe_pdf_name, f"{safe_pdf_name}.md"),
+                            )
+
+                    # 写入图片（jpg/png 等）
                     if return_images:
                         images_dir = os.path.join(parse_dir, "images")
                         if os.path.exists(images_dir):
-                            image_paths = glob.glob(os.path.join(glob.escape(images_dir), "*.jpg"))
+                            image_paths = glob.glob(os.path.join(glob.escape(images_dir), "*"))
                             for image_path in image_paths:
-                                zf.write(image_path, arcname=os.path.join(safe_pdf_name, "images", os.path.basename(image_path)))
+                                if os.path.isfile(image_path):
+                                    zf.write(
+                                        image_path,
+                                        arcname=os.path.join(
+                                            safe_pdf_name, "images", os.path.basename(image_path)
+                                        ),
+                                    )
         
         # 根据参数决定返回格式
         if response_format_zip:
@@ -657,13 +771,26 @@ async def parse_files(
             txt_content = ""
             
             # 尝试读取Markdown文件内容
-            for pdf_name in pdf_file_names:
+            for idx, pdf_name in enumerate(pdf_file_names):
                 # 使用原始文件名进行匹配，因为实际目录名保留了中文字符
                 logger.info(f"Looking for markdown file for: {pdf_name}")
-                
-                # 直接搜索所有temp_开头的目录
-                import glob
-                all_temp_dirs = glob.glob(os.path.join(output_dir, "temp_*"))
+
+                # 优先使用 parse_pdf 返回的实际输出目录
+                result_dir = parsed_dirs[idx] if idx < len(parsed_dirs) else None
+                if result_dir and _path_within_root(result_dir, out_dir) and os.path.exists(result_dir):
+                    md_files = glob.glob(os.path.join(glob.escape(result_dir), "*.md"))
+                    if md_files:
+                        with open(md_files[0], "r", encoding="utf-8") as f:
+                            txt_content = f.read()
+                        md_content = replace_image_with_base64(txt_content, result_dir)
+                        logger.info(
+                            f"Loaded markdown from result dir: {result_dir}, "
+                            f"length: {len(md_content)}"
+                        )
+                        break
+
+                # 兼容旧目录结构：搜索 temp_ 开头的目录
+                all_temp_dirs = glob.glob(os.path.join(str(out_dir), "temp_*"))
                 logger.info(f"Found all temp directories: {all_temp_dirs}")
                 
                 # 查找包含文件名的目录
@@ -685,15 +812,12 @@ async def parse_files(
                     parse_dir = matching_dirs[0]
                     logger.info(f"Using directory: {parse_dir}")
                     
-                    # 构建vlm子目录路径
-                    if backend.startswith("pipeline"):
-                        vlm_dir = os.path.join(parse_dir, parse_method)
-                    else:
-                        vlm_dir = os.path.join(parse_dir, "vlm")
+                    # 构建vlm子目录路径（固定 vlm，不使用客户端 parse_method）
+                    vlm_dir = os.path.join(parse_dir, "vlm")
                     
                     if os.path.exists(vlm_dir):
                         # 查找md文件
-                        md_files = glob.glob(os.path.join(vlm_dir, "*.md"))
+                        md_files = glob.glob(os.path.join(glob.escape(vlm_dir), "*.md"))
                         logger.info(f"Found markdown files in {vlm_dir}: {md_files}")
                         
                         if md_files:
@@ -1891,20 +2015,24 @@ def main(ctx, sglang_engine_enable, max_convert_pages, host, port, **kwargs):
     app.state.max_convert_pages = max_convert_pages
     app.state.sglang_engine_enable = sglang_engine_enable
     
-    if sglang_engine_enable and MINERU_AVAILABLE:
+    if sglang_engine_enable and _should_preload_at_startup():
         try:
-            print("正在初始化VLM引擎(vllm)...")
-            # 用官方 preload_vlm_model 预加载 VLM 引擎（内部 get_vlm_engine 解析底层引擎名，
-            # 如 vllm-async-engine；直接传 "vlm-engine" 给 get_model 会报 Unsupported backend）
-            from mineru.cli.vlm_preload import preload_vlm_model
-            try:
-                # 控制面卸载优先用 vLLM sleep/wake，必须在引擎创建时开启
-                preload_vlm_model(model_kwargs={"enable_sleep_mode": True})
-                print("VLM引擎(vllm)初始化成功（sleep mode）")
-            except Exception as sleep_exc:
-                logger.warning(f"enable_sleep_mode 预加载失败，回退普通预加载: {sleep_exc}")
-                preload_vlm_model()
-                print("VLM引擎(vllm)初始化成功")
+            print("正在初始化VLM引擎...")
+            if MINERU_MAJOR >= 4:
+                # 4.x：通过 control backend 的 get_vlm_predictor / ModelSingleton 预加载
+                asyncio.run(control_service.backend.load_model(timeout=300))
+                print("VLM引擎(vllm)初始化成功（4.x）")
+            else:
+                # 3.4.5：官方 preload_vlm_model（内部 get_vlm_engine 解析底层引擎名）
+                from mineru.cli.vlm_preload import preload_vlm_model
+                try:
+                    # 控制面卸载优先用 vLLM sleep/wake，必须在引擎创建时开启
+                    preload_vlm_model(model_kwargs={"enable_sleep_mode": True})
+                    print("VLM引擎(vllm)初始化成功（sleep mode）")
+                except Exception as sleep_exc:
+                    logger.warning(f"enable_sleep_mode 预加载失败，回退普通预加载: {sleep_exc}")
+                    preload_vlm_model()
+                    print("VLM引擎(vllm)初始化成功")
             control_service.update_cached(
                 gpu_mem_mb=control_service.backend.measure_gpu_mem_mb(auto_track=True),
                 engine_present=True,
@@ -1914,7 +2042,9 @@ def main(ctx, sglang_engine_enable, max_convert_pages, host, port, **kwargs):
             control_service.set_state("error", str(e))
             logger.exception(e)
     elif MINERU_AVAILABLE:
+        # 严格让卡：启动不预加载，等待网关拿到租约后 /control/load
         control_service.set_state("unloaded")
+        print("控制面严格模式：启动不预加载，等待 /control/load")
     else:
         control_service.set_state("error", "mineru_unavailable")
     

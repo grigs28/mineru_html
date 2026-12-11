@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.4）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.0.0，基于 MinerU 4.4.4）。
 
 **端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
 
@@ -23,11 +23,11 @@ python gradio_app.py --host 0.0.0.0 --port 7860
 ```
 启动后访问 `http://localhost:7860`，交互式 API 文档在 `/docs`（Swagger）与 `/redoc`。
 
-### Docker（v0.7.0 起：docker/ 目录化 + 单容器 vlm-engine）
+### Docker（v1.0.0 起：MinerU 4.4.4 单容器）
 docker 相关文件集中在 `docker/` 目录（`Dockerfile`、`mineru-base.Dockerfile`、`compose.yaml`、`docker-start.sh`）。
 ```bash
 # 两段构建（必须 DOCKER_BUILDKIT=0：71 环境 buildkit 容器 apt/python DNS 异常，传统 build 走 daemon 网络正常）
-DOCKER_BUILDKIT=0 docker build -t mineru-base:3.4 -f docker/mineru-base.Dockerfile .  # 基础镜像(mineru3.4+vllm+模型)
+DOCKER_BUILDKIT=0 docker build -t mineru-base:4.4 -f docker/mineru-base.Dockerfile .  # 基础镜像(mineru4.4.4+vllm0.30+模型)
 DOCKER_BUILDKIT=0 docker build -t mineru-web:latest  -f docker/Dockerfile .            # 定制镜像(叠加本仓库代码)
 docker compose -f docker/compose.yaml up -d        # 启动单容器
 docker compose -f docker/compose.yaml logs -f      # 日志
@@ -47,7 +47,7 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - `tests/test_concurrency.py` 会 stub 掉 `sync_task_to_file_list`，不写 `config/file_list.json`。
 
 ### 关键 CLI 参数（`gradio_app.py` 的 click 入口）
-- `--enable-sglang-engine`（默认 True）：启用 VLM 引擎的 bool 开关；名称是历史遗留，内部固定走 `vlm-engine`（vllm），不再是 SgLang
+- `--enable-sglang-engine`（默认 True）：启用 VLM 引擎预加载的 bool 开关；名称是历史遗留，4.x 内部走 `tier=standard` + vLLM，不再是 SgLang
 - `--max-convert-pages`（默认 1000）：单 PDF 最大转换页数
 - `--host` / `--port`（默认 `0.0.0.0` / `7860`）
 
@@ -64,12 +64,11 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 `gradio_app.py` 与 `src/file/pdf_processor.py` 通过 `try/except ImportError` 包裹 `from mineru...` 导入，设全局标志 `MINERU_AVAILABLE`。**无 MinerU 时服务仍能启动**（走简化替代函数），便于在无 GPU/无 MinerU 环境下做前端与路由调试。v0.7.0 起 mineru 3.x 已内置在 `mineru-base` 基础镜像中，**不再从宿主挂载 MinerU CLI**（旧 sglang 时代 `/opt/mineru/web_mineru/cli → 容器 mineru/cli` 的挂载已废弃，compose.yaml 中无此 volume）。
 改 MinerU 相关逻辑时，**两处导入与降级分支都要同步**（入口处 + `pdf_processor.py`）。
 
-### 后端引擎（v0.7.0 起固定 vlm-engine）
-- **固定 `vlm-engine`（底层 vllm-async-engine）**：移除了 pipeline / vlm-sglang-client / vlm-transformers。`backend_options` 端点与前端 `<select>` 只返回 vlm-engine。
-- `main()` 用官方 `mineru.cli.vlm_preload.preload_vlm_model()` 预加载引擎（**不要直接 `get_model("vlm-engine")`**——"vlm-engine" 是 `aio_do_parse` 的高层 backend 名，`get_model` 要底层名 `vllm-async-engine`，否则报 `Unsupported backend`）。
-- `src/task/manager.py` 的 `process_single_task` 调 `parse_pdf` 时 backend 也必须是 `"vlm-engine"`（曾遗漏导致异步队列 `Invalid backend`）。
-- **v0.7.1 起 `parse_pdf` 内部强制 `backend = "vlm-engine"`**（`src/file/pdf_processor.py`），外部传入的 backend 参数仅作向后兼容、不影响实际引擎——API 调用方传 `pipeline` 等旧值也会走 VLM 引擎，不要再在调用侧做 backend 分支逻辑。
-- CLI 参数 `--enable-sglang-engine`（默认 True）保留作启用 VLM 引擎的 bool 开关（内部走 vlm-engine），向后兼容现有脚本/compose。
+### 后端引擎（v1.0.0 起 MinerU 4.4.4）
+- **4.x 解析**：`mineru.parser.parse_async(tier="standard", ocr_mode=...)`；小模型 ONNX CPU，VLM 用 vLLM。`ParseResult.save(FileBasedDataWriter)` 写出 `markdown.md` / `middle_json.json` / `structured_content.json` + 素材，`pdf_processor` 把 `markdown.md` 重命名为 `<file_name>.md` 以兼容原有下载/预览。
+- **控制面 backend**：`create_mineru_backend()` 按 mineru 主版本选择。3.4.5 用 `MinerU345Backend`（`preload_vlm_model` / `vlm-async-engine`）；4.x 用 `MinerU444Backend`（`get_vlm_predictor`/`ModelSingleton` 预加载，sleep/wake 优先，`shutdown_cached_models` 兜底）。
+- **3.4.5 兼容路径**：`gradio_app.py` / `pdf_processor.py` 版本感知导入，旧镜像仍可启动；旧的 `vlm-engine` / `preload_vlm_model` 说明仅适用于 3.x 镜像。
+- CLI 参数 `--enable-sglang-engine` 保留作启用预加载的 bool 开关，向后兼容现有脚本/compose。
 
 ### OCR 控制面（v0.10.0，Aster 中心调度）
 - 控制口只发布到宿主 `127.0.0.1:5557 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通；5556 在 71 被 ragflow-server 占用）；业务口 `5555 → 7860` 不变。
@@ -78,7 +77,7 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - `src/control/gpu.py`：用 NVML 统计 OCR 引擎自身显存。容器内 `/proc/<pid>/status` 的 `NSpid` 只显示容器 PID，无法映射宿主机 PID，因此用“首次测量时最大的 GPU 进程”作为 EngineCore 指纹：启动/加载时记录、sleep 后继续读残留、shutdown 后归零；NVML 查询失败返回 `None`（fail closed），不会当成 0 MB。
 - 令牌：环境变量 `MINERU_CONTROL_TOKEN`，请求头 `X-Control-Token`；未配置时控制口不启动（fail closed）。`docker/docker-start.sh` 首次在 `docker/.env` 自动生成（0600，不要提交）；Aster 把同一值写入 `/etc/imagehub/agent.env`。
 - `MINERU_CONTROL_AUTO_LOAD`（v0.10.4，**默认 `0` 严格让卡**）：未加载期间业务请求失败，只接受带令牌的 `/control/load`；只有显式设为 `1/true/yes/on` 才保留阶段一的“首个业务请求自动加载”兜底，启动时会告警。
-- 4.x 升级后按同一控制契约复验；注意 4.x 的 `gpu_memory_utilization` 预算与 3.4.5 不同，`MINERU_VIRTUAL_VRAM_SIZE` 需重新校准。
+- 4.x 升级后按同一控制契约复验；4.x 不再使用 `MINERU_VIRTUAL_VRAM_SIZE`，显存按 4.x 默认 6GB 预算与实际配置校准；小模型用 ONNX CPU，卸载后 GPU 只剩 vLLM 的 CUDA 上下文。
 
 ### 任务与状态（两层）
 1. **任务状态（内存）**：`TaskManager`（`src/task/manager.py`）单例，持有 `tasks: Dict[task_id, TaskInfo]` 与 `queue_status`。状态机 `PENDING → QUEUED → PROCESSING → COMPLETED | FAILED`；队列 `QueueStatus(IDLE/RUNNING/PAUSED)`。**v0.9.2 起双道并发**：UI/API 各 2（`_worker(lane)` 每道 2 个，`ui_slots`/`api_slots` 各 Semaphore(2)，总并发 4）；任务来源 `TaskInfo.origin`（UI 上传带 `source=ui`，默认 api）；`_pick_next_task(lane)` 按道原子取任务，任一任务完成即取下一个；`/file_parse` 走 api_slots。**任务状态不持久化**，重启即丢失。
@@ -91,7 +90,7 @@ src/task/   models.py(TaskStatus/QueueStatus/TaskInfo) · manager.py(TaskManager
 src/file/   manager.py(文件列表持久化) · handler.py(文件名清洗/base64/Markdown 内容加载) · pdf_processor.py(parse_pdf/to_pdf)
 src/utils/  vram.py(显存清理与可用性检查，≥1.5GB 才处理) · helpers.py(_ensure_output_dir)
 src/auth.py yz-login ticket 验票 + HMAC 签名会话 Cookie（v0.9.1，标准库实现，无新增依赖）
-src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py(3.4.5 sleep/wake + shutdown 兜底) · gpu.py(NSpid+NVML 统计 EngineCore 显存) · app.py(回环控制口，v0.10.0)
+src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py(3.4.5 + 4.x 后端，sleep/wake + shutdown 兜底) · gpu.py(EngineCore 显存指纹) · app.py(回环控制口，v0.10.0 起)
 ```
 新增任务相关功能优先落到 `src/task/`，文件操作落到 `src/file/`，认证相关落到 `src/auth.py`，控制面落到 `src/control/`，`gradio_app.py` 只保留路由层。`CHANGELOG.md` 显示该重构把原 2269 行单体拆成了 9 个模块（auth、control 为后加）。
 
@@ -117,13 +116,13 @@ src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py
 
 ## 关键约定与陷阱
 - **无 lint / type-check 配置**；代码风格以现有文件为准（中文注释 + loguru 日志）。
-- **依赖分两层**：`requirements.txt` 只列 Web 层（fastapi/uvicorn/python-multipart/loguru/click），mineru 3.x、vllm、torch 由 `mineru-base:3.4` 基础镜像提供；本地无 mineru 时走降级模式。
+- **依赖分两层**：`requirements.txt` 只列 Web 层（fastapi/uvicorn/python-multipart/loguru/click），mineru 4.4.4、vllm 0.30、torch 由 `mineru-base:4.4` 基础镜像提供；本地无 mineru 时走降级模式。
 - **版本单一来源**：项目版本只在 `CHANGELOG.md` 维护（首条 `## [x.y.z]`）；`gradio_app.py` 的 `_project_version()` 统一读取，FastAPI `version=` 与 `/api/version` 都用它，**不要在代码里硬编码版本号**。`/api/version` 另返回 `mineru_version`（从 `mineru.version.__version__` 读）。前端 `index.html` 版本文本是占位"加载中…"，由 app.js 启动时从 `/api/version` 填充。
-- **docker 构建四坑**：①必须 `DOCKER_BUILDKIT=0`；②容器只有 `python3`（CMD 用 python3）；③apt 步骤用 `|| true` 允许失败（容器内 apt http method DNS 异常，python/pip 正常，vlm-engine 不依赖 libgl/fonts）；④mineru 3.x `pdf_suffixes=['pdf']`（无点），文件类型检查用 `suffix.lower().lstrip(".")`。
+- **docker 构建四坑**：①必须 `DOCKER_BUILDKIT=0`；②容器只有 `python3`（CMD 用 python3）；③apt 步骤用 `|| true` 允许失败（容器内 apt http method DNS 异常，python/pip 正常，vlm-engine 不依赖 libgl/fonts）；④4.x 文件类型用 `mineru.filetypes` 常量（无点），检查用 `suffix.lower().lstrip(".")`。
 - Dockerfile `COPY` 了 `gradio_app.py`、`src/`、`static/`、`config/`、`CHANGELOG.md`——**新增顶层 `.py` 入口或资源需同步更新 docker/Dockerfile 与 docker/compose.yaml**。
 - 全局用户指令要求：项目有修改时同步更新 `NOTICE` 文件（v0.7.0 起已建，记录 mineru/vllm 等第三方组件）。
-- 显存敏感：单 GPU 互斥（vllm 预分配），启动前必须停其他占显存容器；`MINERU_VIRTUAL_VRAM_SIZE=6000`，容器内存限 16G，`ipc: host` + `shm_size: 32gb`。
+- 显存敏感：单 GPU 互斥（vllm 预分配），启动前必须停其他占显存容器；4.x 小模型 ONNX CPU，VLM vLLM；容器内存限 16G，`ipc: host` + `shm_size: 32gb`。
 - 任何对外发布/版本变更，参考现有 `RELEASE_vX.Y.Z.md` 与 `CHANGELOG.md` 的格式续写。
 - **`QWEN.md` 内容已过时**（仍描述 v0.7.0 前的多后端 Pipeline/VLM Transformers/VLM SgLang 架构），以本文件（CLAUDE.md）与 CHANGELOG.md 为准；改架构时如保留 QWEN.md 需同步更新。
-- `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效；`docker/README.md` 里 “`FROM mineru:latest`” 与实际 `FROM mineru-base:3.4` 不一致，以 Dockerfile 为准。
+- `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效；`docker/README.md` 里 “`FROM mineru:latest`” 与实际 `FROM mineru-base:4.4` 不一致，以 Dockerfile 为准。
 - `config/file_list.json` 是 git 跟踪的运行时数据：本地跑服务/测试会改写它，提交前先确认 `git diff`，不要把手头的调试文件列表当成代码变更提交。
