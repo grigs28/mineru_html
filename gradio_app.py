@@ -537,6 +537,12 @@ async def parse_files(
 ):
     """处理文件转换"""
     try:
+        # parse_method 只接受已知值，且不作为输出路径
+        if parse_method not in {"auto", "ocr", "txt", "vlm"}:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"不支持的解析方法: {parse_method}"},
+            )
         # 输出目录必须位于配置根目录内（默认 ./output），防止任意路径写入
         out_dir = _safe_file_parse_output_dir(output_dir)
         os.makedirs(out_dir, exist_ok=True)
@@ -585,7 +591,8 @@ async def parse_files(
             # 使用新的转换方法，与sample文件保持一致
             for i, (pdf_name, pdf_bytes) in enumerate(zip(pdf_file_names, pdf_bytes_list)):
                 # 创建临时文件
-                temp_path = out_dir / f"temp_{pdf_name}.pdf"
+                # 服务端生成临时名，避免用上传文件名拼路径
+                temp_path = out_dir / f"temp_{uuid.uuid4().hex}.pdf"
                 with open(temp_path, "wb") as f:
                     f.write(pdf_bytes)
                 
@@ -624,10 +631,8 @@ async def parse_files(
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for pdf_name in pdf_file_names:
                 safe_pdf_name = sanitize_filename(pdf_name)
-                if backend.startswith("pipeline"):
-                    parse_dir = os.path.join(str(out_dir), pdf_name, parse_method)
-                else:
-                    parse_dir = os.path.join(str(out_dir), pdf_name, "vlm")
+                # 固定 vlm 目录，不使用客户端 parse_method/backend 拼路径
+                parse_dir = os.path.join(str(out_dir), pdf_name, "vlm")
                 
                 if not os.path.exists(parse_dir):
                     # 创建示例markdown文件
@@ -710,15 +715,12 @@ async def parse_files(
                     parse_dir = matching_dirs[0]
                     logger.info(f"Using directory: {parse_dir}")
                     
-                    # 构建vlm子目录路径
-                    if backend.startswith("pipeline"):
-                        vlm_dir = os.path.join(parse_dir, parse_method)
-                    else:
-                        vlm_dir = os.path.join(parse_dir, "vlm")
+                    # 构建vlm子目录路径（固定 vlm，不使用客户端 parse_method）
+                    vlm_dir = os.path.join(parse_dir, "vlm")
                     
                     if os.path.exists(vlm_dir):
                         # 查找md文件
-                        md_files = glob.glob(os.path.join(vlm_dir, "*.md"))
+                        md_files = glob.glob(os.path.join(glob.escape(vlm_dir), "*.md"))
                         logger.info(f"Found markdown files in {vlm_dir}: {md_files}")
                         
                         if md_files:
