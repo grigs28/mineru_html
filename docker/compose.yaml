@@ -11,7 +11,8 @@ services:
     restart: unless-stopped
     ports:
       - "5555:7860"                 # 对外 5555（宿主）→ 容器内 7860，保持不变
-      - "127.0.0.1:5556:7861"       # Aster 本机 Agent 控制口，只绑回环
+      # 5556 在 71 已被 ragflow-server 占用（0.0.0.0:5556->80），改用空闲的 5557
+      - "127.0.0.1:5557:7861"       # Aster 本机 Agent 控制口，只绑回环
     environment:
       MINERU_MODEL_SOURCE: local
       MINERU_VIRTUAL_VRAM_SIZE: "6000"

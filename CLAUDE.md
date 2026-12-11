@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.1）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v0.10.2）。
 
-**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5556 → 容器 7861`，只给 Aster Agent 调用。
+**端口有两层**：应用默认监听 **7860**（`--port` 默认值）；`docker/compose.yaml` 把宿主 **5555** 映射到容器 **7860**，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是部署后的对外地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
 
 ## 常用命令
 
@@ -72,7 +72,7 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - CLI 参数 `--enable-sglang-engine`（默认 True）保留作启用 VLM 引擎的 bool 开关（内部走 vlm-engine），向后兼容现有脚本/compose。
 
 ### OCR 控制面（v0.10.0，Aster 中心调度）
-- 控制口只发布到宿主 `127.0.0.1:5556 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通）；业务口 `5555 → 7860` 不变。
+- 控制口只发布到宿主 `127.0.0.1:5557 → 容器 7861`（容器内进程监听 `0.0.0.0:7861`，否则 Docker 映射不通；5556 在 71 被 ragflow-server 占用）；业务口 `5555 → 7860` 不变。
 - `src/control/service.py` 是状态机：`/control/health` 只读缓存、快速返回；`unload` 前先 drain，`active_requests > 0` 或 `waiting_requests > 0` 返回 `409 busy`；同步 60s 内完成返回 200，否则 202 `unloading`。`active_requests` 在 `parse_pdf()` 统一计数，`waiting_requests` 来自 `TaskManager.count_waiting()`。
 - `src/control/mineru_backend.py`：优先 vLLM `sleep(level=1)`（引擎创建时必须 `enable_sleep_mode=True`，`gradio_app.main()` 已设置）；sleep 后显存仍 ≥1 GiB 自动降级 `shutdown_cached_models()`，EngineCore 退出后再返回。`/control/load` 用 `wake_up()` 或重新 preload，返回 `load_ms`。
 - `src/control/gpu.py`：用 NVML 统计 OCR 引擎自身显存。容器内 `/proc/<pid>/status` 的 `NSpid` 只显示容器 PID，无法映射宿主机 PID，因此用“首次测量时最大的 GPU 进程”作为 EngineCore 指纹：启动/加载时记录、sleep 后继续读残留、shutdown 后归零；NVML 查询失败返回 `None`（fail closed），不会当成 0 MB。
@@ -111,7 +111,7 @@ src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py
 - 下载：`GET /download_file/{name}`、`GET /api/download_zip`（同步 ZIP，推荐给 API 调用方）、`GET|POST /download_all`、`POST /download_all_with_progress`、`GET /download_progress/{task_id}`
 - 输出：`GET /list_output_files`、`POST /delete_output_files`、`GET /output/raw/{path}`、`GET /output/find_pdf`
 - 认证（v0.9.1）：`GET /`（带 `?ticket` 时验票，v0.9.3）、`GET /callback`、`GET /logout`、`GET /api/auth/me`（yz-login ticket 回调，**只锁 `GET /` UI 页面，API 全放行**；`src/auth.py` HMAC 签名 Cookie，`SESSION_SECRET`/`YZ_APP_ID` 环境变量，TTL 12h）
-- 控制面（v0.10.0，**仅本机回环** `127.0.0.1:5556`）：`GET /control/health`、`POST /control/unload`、`POST /control/load`、`GET /control/status`；统一 `X-Control-Token` 鉴权，busy → 409，unload 同步 200/超时 202
+- 控制面（v0.10.0，**仅本机回环** `127.0.0.1:5557`；原计划 5556 在 71 被 ragflow-server 占用）：`GET /control/health`、`POST /control/unload`、`POST /control/load`、`GET /control/status`；统一 `X-Control-Token` 鉴权，busy → 409，unload 同步 200/超时 202
 - 元信息：`GET /api/version`、`GET /api/backend_options`、`GET /CHANGELOG.md`
 完整参数与示例见 `docs/API调用说明.md`（文档示例的 `192.168.0.71:5555` 是 docker 部署的宿主地址；本地直接运行用 `127.0.0.1:7860`）。
 

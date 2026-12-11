@@ -6,7 +6,7 @@
 
 - 后端：FastAPI + mineru 3.4.x + vllm（VLM 推理）
 - 前端：纯 HTML/CSS/JS（marked + KaTeX）
-- 默认端口：**5555**（对外）；控制口 **127.0.0.1:5556**（仅本机 Agent，v0.10.0）
+- 默认端口：**5555**（对外）；控制口 **127.0.0.1:5557**（仅本机 Agent，v0.10.x；5556 在 71 被 ragflow-server 占用）
 
 ## 🚀 快速部署（Docker）
 
@@ -35,9 +35,9 @@ docker compose -f docker/compose.yaml up -d
 仅绑定本机回环，不对外：
 
 ```bash
-curl -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/health
-curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/unload
-curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5556/control/load
+curl -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/control/health
+curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/control/unload
+curl -X POST -H "X-Control-Token: $MINERU_CONTROL_TOKEN" http://127.0.0.1:5557/control/load
 ```
 
 令牌写入 `docker/.env`（0600，不提交）；Aster 侧使用同一个值。默认允许首个业务请求自动加载（Aster 契约兜底）；如需严格让卡，设置 `MINERU_CONTROL_AUTO_LOAD=0`。详细契约见 `/opt/vLLM/ImageHub/docs/OCR-MinerU接入改造要求-2026-12-11.md`。
