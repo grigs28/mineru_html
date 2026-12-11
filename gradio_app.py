@@ -3,6 +3,7 @@
 import base64
 import os
 import re
+import shutil
 import time
 import zipfile
 import glob
@@ -528,6 +529,25 @@ def _new_file_parse_output_dir() -> Path:
     return request_dir
 
 
+def _safe_log_value(value: object, limit: int = 200) -> str:
+    """客户端可控值转成单行 repr，避免换行/控制字符注入日志。"""
+    return repr(str(value)[:limit])
+
+
+def _validated_upload_paths(files) -> tuple[Optional[List[Path]], Optional[str]]:
+    """只按文件名校验后缀，不读取上传内容；返回 (路径列表, 非法后缀)。"""
+    paths = []
+    for file in files:
+        # 外部调用方可能 URL 编码文件名（%XX 形态会撑爆 255 字节落盘上限），先还原
+        file.filename = decode_filename(file.filename or "")
+        file_path = Path(file.filename)
+        suffix = file_path.suffix.lower()
+        if suffix.lstrip(".") not in pdf_suffixes + image_suffixes:
+            return None, suffix
+        paths.append(file_path)
+    return paths, None
+
+
 @app.post("/file_parse")
 async def parse_files(
     files: List[UploadFile] = File(...),
@@ -545,6 +565,7 @@ async def parse_files(
     end_page_id: int = Form(99999),
 ):
     """处理文件转换"""
+    out_dir = None
     try:
         # parse_method 只接受已知值，且不作为输出路径
         if parse_method not in {"auto", "ocr", "txt", "vlm"}:
@@ -552,45 +573,56 @@ async def parse_files(
                 status_code=400,
                 content={"error": f"不支持的解析方法: {parse_method}"},
             )
-        # 忽略客户端 output_dir，使用服务端 per-request 子目录，避免跨任务读取
+        # 忽略客户端 output_dir，使用服务端 per-request 子目录，避免跨任务读取；
+        # 日志里用 repr 截断，防止客户端值携带换行/控制字符污染日志
         if output_dir and output_dir not in ("./output", ""):
-            logger.warning(f"/file_parse 已忽略客户端 output_dir: {output_dir}")
+            logger.warning(
+                f"/file_parse 已忽略客户端 output_dir: {_safe_log_value(output_dir)}"
+            )
+
+        # 先读取并校验全部文件；全部通过后才创建本次请求的输出目录，
+        # 避免 400 路径留下空目录
+        # 先按文件名校验全部后缀（不读取内容），全部通过后才创建本次请求的
+        # 输出目录，避免 400 路径留下空目录
+        file_paths, bad_suffix = _validated_upload_paths(files)
+        if bad_suffix is not None:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"不支持的文件类型: {bad_suffix}"}
+            )
+        assert file_paths is not None  # 仅供类型检查收窄
+
         out_dir = _new_file_parse_output_dir()
-        os.makedirs(out_dir, exist_ok=True)
-        
+
         # 处理上传的文件
         pdf_file_names = []
         pdf_bytes_list = []
-        
-        for file in files:
+
+        for file, file_path in zip(files, file_paths):
             content = await file.read()
-            # 外部调用方可能 URL 编码文件名（%XX 形态会撑爆 255 字节落盘上限），先还原
-            file.filename = decode_filename(file.filename)
-            file_path = Path(file.filename)
-            
-            # 检查文件类型
-            if file_path.suffix.lower().lstrip(".") in pdf_suffixes + image_suffixes:
-                # 创建临时文件以便使用read_fn
-                # 服务端生成临时名，避免用上传文件名拼路径
-                temp_path = out_dir / f"temp_{uuid.uuid4().hex}{file_path.suffix.lower() or '.pdf'}"
+            # 创建临时文件以便使用read_fn
+            # 服务端生成临时名，避免用上传文件名拼路径
+            temp_path = out_dir / f"temp_{uuid.uuid4().hex}{file_path.suffix.lower() or '.pdf'}"
+
+            try:
                 with open(temp_path, "wb") as f:
                     f.write(content)
-                
-                try:
-                    pdf_bytes = read_fn(temp_path)
-                    pdf_bytes_list.append(pdf_bytes)
-                    pdf_file_names.append(sanitize_filename(file_path.stem))
-                    os.remove(temp_path)  # 删除临时文件
-                except Exception as e:
-                    return JSONResponse(
-                        status_code=400,
-                        content={"error": f"加载文件失败: {str(e)}"}
-                    )
-            else:
+                # 及时释放原始上传内容，避免整批请求体同时驻留内存
+                del content
+                pdf_bytes = read_fn(temp_path)
+                pdf_bytes_list.append(pdf_bytes)
+                pdf_file_names.append(sanitize_filename(file_path.stem))
+            except Exception as e:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": f"不支持的文件类型: {file_path.suffix}"}
+                    content={"error": f"加载文件失败: {str(e)}"}
                 )
+            finally:
+                # 无论成功/失败都清理临时文件
+                try:
+                    os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
         
         # 设置语言列表
         actual_lang_list = lang_list
@@ -793,6 +825,11 @@ async def parse_files(
             status_code=500,
             content={"error": f"处理文件失败: {str(e)}"}
         )
+    finally:
+        # ZIP/JSON 内容都已生成到独立文件（ZIP 用 zip_path），可安全回收请求目录；
+        # 避免 per-request 目录长期堆积占满磁盘
+        if out_dir is not None:
+            shutil.rmtree(out_dir, ignore_errors=True)
 
 @app.post("/convert_to_pdf")
 async def convert_to_pdf(file: UploadFile = File(...)):
