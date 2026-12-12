@@ -278,10 +278,13 @@ class ControlService:
                 )
 
             load_ms = int(load_ms if load_ms is not None else (time.monotonic() - started) * 1000)
-            # 指纹已由后端在预加载后用差集记录；这里不再用“最大进程”兜底
+            # 指纹已由后端在预加载后用差集记录；这里不再用“最大进程”兜底。
+            # 测量失败时显式写 None（未知），不要用 update_cached 的忽略语义保留旧值。
             gpu = self._safe_measure_gpu(auto_track=False)
-            self.update_cached(gpu_mem_mb=gpu, engine_present=True)
+            engine_present = bool(self.backend.engine_loaded())
             with self._state_lock:
+                self.gpu_mem_mb = gpu
+                self.engine_present = engine_present
                 self.state = "loaded"
                 self.last_load_ms = load_ms
                 self.last_error = None

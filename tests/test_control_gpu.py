@@ -100,7 +100,7 @@ def test_engine_process_present_true_when_child_alive(monkeypatch):
 def test_track_new_engine_pid_excludes_preexisting_processes(monkeypatch):
     """加载期间新出现的 PID 才算引擎；加载前已存在的其它域进程不记录。"""
     gpu.reset_engine_pid()
-    monkeypatch.setattr(gpu, "engine_process_present", lambda: True)
+    monkeypatch.setattr(gpu, "engine_identity_confirmed", lambda: True)
     monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000)])
     before = gpu.snapshot_gpu_pids()
     monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000), (100, 5500)])
@@ -122,9 +122,24 @@ def test_track_new_engine_pid_keeps_none_when_snapshot_failed(monkeypatch):
 def test_track_new_engine_pid_requires_live_engine_child(monkeypatch):
     """本容器没有存活 VLLM 子进程时，不记录任何新 PID。"""
     gpu.reset_engine_pid()
-    monkeypatch.setattr(gpu, "engine_process_present", lambda: False)
+    monkeypatch.setattr(gpu, "engine_identity_confirmed", lambda: False)
     monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000)])
     before = gpu.snapshot_gpu_pids()
     monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000), (100, 5500)])
     gpu.track_new_engine_pid(before)
     assert gpu.measure_engine_gpu_mem_mb() is None
+
+
+def test_engine_identity_confirmed_tristate(monkeypatch):
+    import sys
+    import types
+
+    # 无 psutil：无法判断
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    assert gpu.engine_identity_confirmed() is None
+
+    _install_fake_psutil(monkeypatch, [_Child("VLLM::EngineCore", "running")])
+    assert gpu.engine_identity_confirmed() is True
+
+    _install_fake_psutil(monkeypatch, [_Child("VLLM::EngineCore", "zombie")])
+    assert gpu.engine_identity_confirmed() is False

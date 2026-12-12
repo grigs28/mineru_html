@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.1.2] - 2026-12-12
+
+### 🛡️ 引擎身份三态校验
+- 新增 `engine_identity_confirmed()`：只有明确观察到存活 `VLLM::EngineCore` 才记录指纹；缺 psutil/查询异常（None）不记录，与 unload 的 fail-closed 探针分开
+- `load()` 显存测量失败时显式写 `None`（未知），不再用 `update_cached` 的忽略语义保留旧值；`engine_present` 取后端实际值
+- Web 依赖显式锁定 `psutil==7.2.2`（基础镜像已提供）
+- 新增三态回归测试（114 passed）
+
 ## [1.1.1] - 2026-12-12
 
 ### 🛡️ 引擎指纹身份校验

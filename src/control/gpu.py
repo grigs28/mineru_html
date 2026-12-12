@@ -42,8 +42,9 @@ def track_new_engine_pid(before: Optional[set[int]]) -> None:
         return
     # 身份校验：本容器必须确有存活的 VLLM::EngineCore 子进程。
     # 跨 PID namespace 无法把 NVML 的 host PID 映射回容器 PID，
-    # 因此用“加载期间新出现 + 本容器引擎子进程存在”双重条件收敛误认。
-    if not engine_process_present():
+    # 因此用“加载期间新出现 + 本容器引擎子进程存在”双重条件收敛误认；
+    # 无法判断（None）时不记录，宁缺勿错。
+    if engine_identity_confirmed() is not True:
         return
     procs = _all_gpu_processes()
     if procs is None:
@@ -113,6 +114,33 @@ def engine_process_present() -> bool:
                 return True
         except Exception:
             return True
+    return False
+
+
+def engine_identity_confirmed() -> Optional[bool]:
+    """引擎身份确认（仅用于记录指纹）：
+
+    True = 本进程确有存活的 VLLM::EngineCore 子进程；
+    False = 明确没有；None = 无法判断（缺 psutil / 查询异常）。
+    与 unload 的 fail-closed 探针分开，避免把“未知”当成“有引擎”。
+    """
+    try:
+        import os
+        import psutil
+    except Exception:
+        return None
+    try:
+        children = psutil.Process(os.getpid()).children(recursive=True)
+    except Exception:
+        return None
+    for child in children:
+        try:
+            if child.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if child.name().startswith("VLLM::"):
+                return True
+        except Exception:
+            return None
     return False
 
 

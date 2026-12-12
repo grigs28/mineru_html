@@ -25,7 +25,8 @@ RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple \
         uvicorn==0.53.0 \
         python-multipart==0.0.32 \
         loguru==0.7.3 \
-        click==8.5.0 && \
+        click==8.5.0 \
+        psutil==7.2.2 && \
     python3 -m pip check
 
 # 输出目录（与历史路径保持一致）
