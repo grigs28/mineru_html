@@ -3,12 +3,15 @@
 import asyncio
 import uuid
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 
 from loguru import logger
 
 from .models import TaskStatus, QueueStatus, TaskInfo
+
+
+PENDING_WAIT_GRACE_S = int(os.getenv("MINERU_PENDING_WAIT_GRACE_S", "300"))
 
 
 class TaskManager:
@@ -162,7 +165,22 @@ class TaskManager:
                 tasks = list(self.tasks.values())
             except RuntimeError:
                 return 0
-        return sum(1 for task in tasks if task.status in (TaskStatus.PENDING, TaskStatus.QUEUED))
+        # PENDING 只用于覆盖“刚上传、尚未入队”的短暂窗口；超过宽限期仍
+        # 停留在 PENDING 的多为孤儿任务，不能让它永久阻塞 unload 让卡。
+        grace = timedelta(seconds=PENDING_WAIT_GRACE_S)
+        now = datetime.now()
+        waiting = 0
+        for task in tasks:
+            if task.status == TaskStatus.QUEUED:
+                waiting += 1
+            elif task.status == TaskStatus.PENDING:
+                try:
+                    fresh = (now - task.upload_time) <= grace
+                except Exception:
+                    fresh = False
+                if fresh:
+                    waiting += 1
+        return waiting
     
     def get_next_task(self) -> Optional[str]:
         """获取下一个要处理的任务ID"""

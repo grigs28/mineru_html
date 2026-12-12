@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.10] - 2026-12-12
+
+### 🛡️ PENDING 计数加宽限期
+- `count_waiting()` 只把 **最近 300 秒**内创建的 PENDING 计入 waiting（`MINERU_PENDING_WAIT_GRACE_S` 可调）；超过宽限期的孤儿 PENDING 不再永久阻止 unload
+- QUEUED 仍然无条件计入；解决“上传中途失败留下 PENDING → 永远不让卡”的可用性风险
+- 新增孤儿 PENDING 回归测试（120 passed）；镜像 `mineru-web:1.2.10` 已部署 71
+
 ## [1.2.9] - 2026-12-12
 
 ### 🛡️ 队列有任务不让卡 + 批量打包直封
