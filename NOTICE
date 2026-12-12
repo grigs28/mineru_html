@@ -1,4 +1,4 @@
-MinerU Web 界面（定制版）v1.2.6
+MinerU Web 界面（定制版）v1.2.7
 Copyright (c) 2026 grigs28
 
 本产品基于 Opendatalab MinerU 的 Web 封装，包含以下第三方开源组件：
@@ -30,6 +30,7 @@ Copyright (c) 2026 grigs28
    - JSZip (MIT)             ：ZIP 打包
 
 6. MinerU 独立 UI（mineru_ui/static/vendor/，08:5560）
+   - Alimama DaoLiTi / 阿里妈妈刀隶体（阿里巴巴免费商用字体，取自 BiaoShu 项目）：左栏展示字体
    - PDF.js (Apache-2.0)      ：PDF 渲染（pdfjs-dist 5.x）
    - marked (MIT)             ：Markdown 渲染
    - DOMPurify (Apache-2.0/MPL-2.0)：HTML 清洗
