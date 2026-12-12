@@ -249,7 +249,7 @@ body[data-theme="dark"] .left-pane {
 .badge.processing { background: rgba(76, 141, 255, 0.16); color: var(--primary-deep); }
 .badge.completed { background: rgba(56, 193, 114, 0.16); color: #38c172; }
 .badge.failed { background: rgba(255, 122, 107, 0.16); color: var(--danger); }
-.badge.queued, .badge.pending { background: rgba(242, 138, 0, 0.16); color: #f2a33c; }
+.badge.queued, .badge.pending, .badge.uploaded, .badge.waiting { background: rgba(242, 176, 74, 0.16); color: var(--warning); }
 .progress-bar { height: 3px; background: var(--border-soft); border-radius: 2px; margin-top: 7px; overflow: hidden; }
 .progress-bar > i { display: block; height: 100%; width: 0; border-radius: 2px; background: linear-gradient(90deg, var(--primary), var(--violet)); }
 

@@ -1,22 +1,22 @@
 """MinerU 独立 WebUI（08:5560）。
 
-只做 UI 与代理：任务、解析、租约/加载仍由 71 的 MinerU/Aster 完成；
-本服务不加载模型、不接触控制口令牌。
+前端只与本服务交互；文件先落在 08，提交 71、等待租约/加载、解析全部在
+服务端后台进行，关闭浏览器不影响任务。
 """
 from __future__ import annotations
 
-import io
+import asyncio
 import json
+from contextlib import asynccontextmanager
 import mimetypes
 import os
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
-
-import asyncio
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -31,29 +31,90 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.17")
-# 直接打包各任务原始 ZIP，不再解压重打包；任务数上限仅防无鉴权滥用（可调）
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.18")
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
 
-app = FastAPI(title="MinerU UI", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _ensure_worker()
+    for local_id, meta in STATE.items():
+        if not meta.get("upstream_id") and meta.get("phase") in ("uploaded", "submitting"):
+            meta["phase"] = "uploaded"
+            _save_state()
+            _enqueue(local_id)
+    yield
+
+
+app = FastAPI(title="MinerU UI", version=UI_VERSION, lifespan=_lifespan)
+
+_state_lock = threading.Lock()
+_submit_queue: asyncio.Queue | None = None
+_worker_task: asyncio.Task | None = None
+
+
+def _normalize_entry(local_id: str, meta: dict) -> dict:
+    """兼容旧版：旧记录以 71 task id 为 key，没有 phase/upstream_id。"""
+    meta = dict(meta or {})
+    meta.setdefault("id", local_id)
+    if "upstream_id" not in meta:
+        if meta.get("phase") is None:
+            # 旧版记录：key 就是 71 的 task id，视为已提交
+            meta["upstream_id"] = local_id
+            meta["phase"] = "submitted"
+        else:
+            meta["upstream_id"] = None
+    meta.setdefault("phase", "submitted" if meta.get("upstream_id") else "uploaded")
+    meta.setdefault("error", "")
+    return meta
 
 
 def _load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        raw = {}
+    return {key: _normalize_entry(key, value) for key, value in raw.items()}
 
 
-def _save_state(state: dict) -> None:
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+STATE: dict = _load_state()
 
 
-async def _ensure_queue(client: httpx.AsyncClient) -> None:
+def _save_state() -> None:
+    with _state_lock:
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(STATE_FILE)
+
+
+def _rel_output_path(result_path: str) -> str:
+    rel = str(result_path or "")
+    for prefix in ("./output/", "/app/output/", "output/"):
+        if rel.startswith(prefix):
+            rel = rel[len(prefix):]
+            break
+    return rel.strip("/")
+
+
+def _upstream_id(local_id: str) -> str | None:
+    meta = STATE.get(local_id) or {}
+    return meta.get("upstream_id") or None
+
+
+def _phase_status(meta: dict) -> tuple[str, str, str]:
+    """本地阶段 → (status, 文案, 提示)。"""
+    phase = meta.get("phase") or "uploaded"
+    if phase == "uploaded":
+        return "uploaded", "待提交", "文件已上传到 08，后台即将提交 71"
+    if phase == "submitting":
+        return "waiting", "等待 GPU 租约", "后台正在等待 Aster 租约/模型加载，可关闭浏览器"
+    if phase == "error":
+        return "failed", "提交失败", meta.get("error") or "提交 71 失败"
+    return "queued", "已提交", "已提交到 MinerU，等待解析"
+
+
+async def _ensure_queue_running(client: httpx.AsyncClient) -> None:
     try:
         r = await client.get(f"{MINERU_API}/api/queue/status")
         if r.status_code == 200 and r.json().get("queue_status") != "running":
@@ -62,17 +123,69 @@ async def _ensure_queue(client: httpx.AsyncClient) -> None:
         pass
 
 
-def _task_meta(task_id: str) -> dict:
-    state = _load_state()
-    return state.get(task_id, {})
+async def _submit_one(local_id: str) -> None:
+    meta = STATE.get(local_id)
+    if not meta or meta.get("upstream_id"):
+        return
+    meta["phase"] = "submitting"
+    meta["error"] = ""
+    _save_state()
+    source = Path(meta.get("source", ""))
+    if not source.is_file():
+        meta["phase"] = "error"
+        meta["error"] = "源文件不存在"
+        _save_state()
+        return
+    try:
+        content = source.read_bytes()
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            await _ensure_queue_running(client)
+            resp = await client.post(
+                f"{MINERU_API}/api/upload_with_progress",
+                files={"files": (meta.get("filename") or local_id, content, "application/octet-stream")},
+                data={"source": "api"},
+            )
+        if resp.status_code == 200:
+            task_ids = resp.json().get("task_ids") or []
+            if task_ids:
+                meta["upstream_id"] = task_ids[0]
+                meta["phase"] = "submitted"
+                meta["submitted_at"] = time.time()
+            else:
+                meta["phase"] = "error"
+                meta["error"] = "MinerU 未返回任务 id"
+        else:
+            meta["phase"] = "error"
+            meta["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+    except Exception as exc:
+        meta["phase"] = "error"
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+    _save_state()
 
 
-def _rel_output_path(result_path: str) -> str:
-    p = str(result_path or "")
-    for prefix in ("./output/", "/app/output/", "output/"):
-        if p.startswith(prefix):
-            return p[len(prefix):].strip("/")
-    return p.strip("/")
+async def _submit_worker() -> None:
+    assert _submit_queue is not None
+    while True:
+        local_id = await _submit_queue.get()
+        try:
+            await _submit_one(local_id)
+        finally:
+            _submit_queue.task_done()
+
+
+def _ensure_worker() -> None:
+    """在事件循环内启动后台提交 worker（单并发，避免同时抢租约）。"""
+    global _submit_queue, _worker_task
+    if _submit_queue is None:
+        _submit_queue = asyncio.Queue()
+    if _worker_task is None or _worker_task.done():
+        _worker_task = asyncio.create_task(_submit_worker())
+
+
+def _enqueue(local_id: str) -> None:
+    _ensure_worker()
+    if _submit_queue is not None:
+        _submit_queue.put_nowait(local_id)
 
 
 @app.get("/health")
@@ -82,86 +195,100 @@ async def health():
 
 @app.get("/api/version")
 async def version():
-    # 不向前端暴露内网引擎地址与精确版本（避免信息泄露）
     return {"ui_version": UI_VERSION, "engine": "MinerU"}
 
 
 @app.post("/api/upload")
 async def upload(files: list[UploadFile] = File(...), source: str = Form("api")):
-    state = _load_state()
     created = []
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        await _ensure_queue(client)
-        for f in files:
-            raw = await f.read()
-            suffix = Path(f.filename or "").suffix.lower()
-            local_id = uuid.uuid4().hex
-            local_path = UPLOAD_DIR / f"{local_id}{suffix}"
-            local_path.write_bytes(raw)
-            try:
-                resp = await client.post(
-                    f"{MINERU_API}/api/upload_with_progress",
-                    files={"files": (f.filename or local_id, raw, f.content_type or "application/octet-stream")},
-                    data={"source": source},
-                )
-            except httpx.HTTPError as exc:
-                local_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=502, detail=f"MinerU 不可达: {exc}")
-            if resp.status_code != 200:
-                local_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
-            data = resp.json()
-            for task_id in data.get("task_ids", []):
-                state[task_id] = {
-                    "id": task_id,
-                    "filename": f.filename,
-                    "size": len(raw),
-                    "source": str(local_path),
-                    "created_at": time.time(),
-                }
-                created.append(task_id)
-    _save_state(state)
-    return {"task_ids": created, "tasks": [state[t] for t in created]}
+    for f in files:
+        raw = await f.read()
+        suffix = Path(f.filename or "").suffix.lower()
+        local_id = uuid.uuid4().hex
+        local_path = UPLOAD_DIR / f"{local_id}{suffix}"
+        local_path.write_bytes(raw)
+        meta = {
+            "id": local_id,
+            "filename": f.filename,
+            "size": len(raw),
+            "source": str(local_path),
+            "created_at": time.time(),
+            "upstream_id": None,
+            "phase": "uploaded",
+            "error": "",
+        }
+        STATE[local_id] = meta
+        _save_state()
+        _enqueue(local_id)
+        created.append(meta)
+    return {"task_ids": [m["id"] for m in created], "tasks": created}
+
+
+async def _merged_task(meta: dict, client: httpx.AsyncClient) -> dict:
+    local_id = meta.get("id")
+    item = {
+        "task_id": local_id,
+        "filename": meta.get("filename"),
+        "size": meta.get("size"),
+        "origin": "api",
+        "created_at": meta.get("created_at"),
+        "source_available": Path(meta.get("source", "")).is_file(),
+    }
+    upstream = meta.get("upstream_id")
+    if not upstream:
+        status, label, hint = _phase_status(meta)
+        item.update({
+            "status": status,
+            "progress": 0,
+            "message": hint,
+            "error_message": meta.get("error") or None,
+            "queued": False,
+            "queue_position": None,
+            "label": label,
+        })
+        return item
+    try:
+        r = await client.get(f"{MINERU_API}/api/task/{upstream}")
+        if r.status_code == 200:
+            data = r.json()
+            data["task_id"] = local_id
+            data["filename"] = meta.get("filename") or data.get("filename")
+            data["size"] = meta.get("size")
+            data["source_available"] = item["source_available"]
+            data["created_at"] = meta.get("created_at")
+            return data
+        item.update({"status": "lost", "progress": 0, "message": "MinerU 上找不到该任务", "queued": False, "queue_position": None})
+        return item
+    except Exception:
+        item.update({"status": "unreachable", "progress": 0, "message": "MinerU 不可达", "queued": False, "queue_position": None})
+        return item
 
 
 @app.get("/api/tasks")
 async def list_tasks():
-    state = _load_state()
     out = []
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-        for task_id, meta in state.items():
-            item = {"task_id": task_id, "filename": meta.get("filename"), "size": meta.get("size")}
-            try:
-                r = await client.get(f"{MINERU_API}/api/task/{task_id}")
-                if r.status_code == 200:
-                    item.update(r.json())
-                else:
-                    item.update({"status": "lost", "progress": 0})
-            except Exception:
-                item.update({"status": "unreachable", "progress": 0})
-            item["source_available"] = Path(meta.get("source", "")).is_file()
-            out.append(item)
+        for meta in list(STATE.values()):
+            out.append(await _merged_task(meta, client))
     return {"tasks": out}
 
 
-async def _status(task_id: str) -> dict:
-    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
-        r = await client.get(f"{MINERU_API}/api/task/{task_id}")
-    if r.status_code == 404:
+async def _merged_status(local_id: str) -> dict:
+    meta = STATE.get(local_id)
+    if not meta:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if r.status_code != 200:
-        raise HTTPException(status_code=502, detail="MinerU 状态查询失败")
-    return r.json()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+        return await _merged_task(meta, client)
 
 
 @app.get("/api/task/{task_id}")
 async def task_status(task_id: str):
-    return await _status(task_id)
+    return await _merged_status(task_id)
 
 
 @app.get("/api/task/{task_id}/source")
 async def task_source(task_id: str):
-    meta = _task_meta(task_id)
+    meta = STATE.get(task_id) or {}
     src = Path(meta.get("source", ""))
     if not src.is_file():
         raise HTTPException(status_code=404, detail="源文件不存在")
@@ -169,10 +296,18 @@ async def task_source(task_id: str):
     return FileResponse(str(src), media_type=mime)
 
 
+def _require_upstream(task_id: str) -> str:
+    upstream = _upstream_id(task_id)
+    if not upstream:
+        raise HTTPException(status_code=409, detail="任务尚未提交到 MinerU")
+    return upstream
+
+
 @app.get("/api/task/{task_id}/markdown")
 async def task_markdown(task_id: str):
+    upstream = _require_upstream(task_id)
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-        r = await client.get(f"{MINERU_API}/api/task/{task_id}/markdown")
+        r = await client.get(f"{MINERU_API}/api/task/{upstream}/markdown")
     return Response(content=r.content, media_type=r.headers.get("content-type", "application/json"), status_code=r.status_code)
 
 
@@ -183,8 +318,9 @@ async def task_asset(task_id: str, path: str = Query(...)):
     ext = Path(path).suffix.lower()
     if ext not in ASSET_EXTS:
         raise HTTPException(status_code=400, detail="不支持的文件类型")
-    data = await _status(task_id)
-    rel = _rel_output_path(data.get("result_path") or "")
+    _require_upstream(task_id)
+    status = await _merged_status(task_id)
+    rel = _rel_output_path(status.get("result_path") or "")
     if not rel:
         raise HTTPException(status_code=404, detail="结果目录不存在")
     target = f"{rel}/{path.lstrip('/')}"
@@ -196,6 +332,25 @@ async def task_asset(task_id: str, path: str = Query(...)):
     return Response(content=r.content, media_type=r.headers.get("content-type", "application/octet-stream"))
 
 
+@app.get("/api/task/{task_id}/download")
+async def task_download(task_id: str):
+    upstream = _require_upstream(task_id)
+    url = f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}"
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        try:
+            r = await client.get(url)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"下载失败: {exc}")
+        if r.status_code != 200:
+            raise HTTPException(status_code=r.status_code, detail="下载失败")
+        content = await r.aread()
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=mineru-{task_id}.zip"},
+    )
+
+
 @app.get("/api/download")
 async def batch_download(task_ids: str = Query(...)):
     """把多个任务的结果 ZIP 直接合并成一个下载包（不拆包）。"""
@@ -205,27 +360,29 @@ async def batch_download(task_ids: str = Query(...)):
     if BATCH_MAX_TASKS > 0 and len(ids) > BATCH_MAX_TASKS:
         raise HTTPException(status_code=400, detail=f"一次最多打包 {BATCH_MAX_TASKS} 个任务")
 
-    state = _load_state()
     used_names: set[str] = set()
     tmp = tempfile.NamedTemporaryFile(prefix="mineru-batch-", suffix=".zip", delete=False)
     tmp_path = tmp.name
     tmp.close()
-
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_STORED) as out:
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-                for tid in ids:
-                    meta = state.get(tid, {})
-                    base = os.path.splitext(meta.get("filename") or tid)[0] or tid
-                    base = "".join(ch for ch in base if ch not in '\\/:*?"<>|').strip() or tid[:8]
+                for local_id in ids:
+                    meta = STATE.get(local_id) or {}
+                    upstream = meta.get("upstream_id")
+                    base = os.path.splitext(meta.get("filename") or local_id)[0] or local_id
+                    base = "".join(ch for ch in base if ch not in '\\/:*?"<>|').strip() or local_id[:8]
                     unique = base
                     suffix = 2
                     while unique in used_names:
                         unique = f"{base}-{suffix}"
                         suffix += 1
                     used_names.add(unique)
+                    if not upstream:
+                        out.writestr(f"{unique}-未提交.txt", "任务尚未提交到 MinerU")
+                        continue
                     try:
-                        r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(tid)}")
+                        r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}")
                     except httpx.HTTPError as exc:
                         out.writestr(f"{unique}-下载失败.txt", f"{exc}")
                         continue
@@ -245,31 +402,26 @@ async def batch_download(task_ids: str = Query(...)):
         raise
 
 
-@app.get("/api/task/{task_id}/download")
-async def task_download(task_id: str):
-    url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id)}"
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        try:
-            r = await client.get(url)
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"下载失败: {exc}")
-        if r.status_code != 200:
-            raise HTTPException(status_code=r.status_code, detail="下载失败")
-        content = await r.aread()
-    return Response(
-        content=content,
-        media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename=mineru-{task_id}.zip"},
-    )
-
-
 @app.delete("/api/task/{task_id}")
 async def task_delete(task_id: str):
-    state = _load_state()
-    meta = state.pop(task_id, None)
-    _save_state(state)
+    meta = STATE.pop(task_id, None)
     if meta and meta.get("source"):
         Path(meta["source"]).unlink(missing_ok=True)
+    _save_state()
+    return {"ok": True}
+
+
+@app.post("/api/task/{task_id}/retry")
+async def task_retry(task_id: str):
+    meta = STATE.get(task_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if meta.get("upstream_id"):
+        raise HTTPException(status_code=400, detail="任务已提交，无需重试")
+    meta["phase"] = "uploaded"
+    meta["error"] = ""
+    _save_state()
+    _enqueue(task_id)
     return {"ok": True}
 
 

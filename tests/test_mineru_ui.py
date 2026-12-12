@@ -28,3 +28,19 @@ def test_batch_download_rejects_empty_and_too_many():
     assert client.get("/api/download", params={"task_ids": ""}).status_code == 400
     too_many = ",".join(f"t{i}" for i in range(201))
     assert client.get("/api/download", params={"task_ids": too_many}).status_code == 400
+
+
+def test_normalize_legacy_and_new_entries():
+    from mineru_ui.app import _normalize_entry, _phase_status
+
+    legacy = _normalize_entry("old-upstream-id", {"filename": "a.pdf"})
+    assert legacy["upstream_id"] == "old-upstream-id"
+    assert legacy["phase"] == "submitted"
+
+    new = _normalize_entry("local-id", {"filename": "b.pdf", "phase": "uploaded"})
+    assert new["upstream_id"] is None
+    assert new["phase"] == "uploaded"
+
+    assert _phase_status({"phase": "uploaded"})[0] == "uploaded"
+    assert _phase_status({"phase": "submitting"})[0] == "waiting"
+    assert _phase_status({"phase": "error", "error": "x"})[0] == "failed"

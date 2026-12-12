@@ -48,3 +48,4 @@ temp/
 
 # Docker
 .dockerignore
+mineru_ui/data/

@@ -79,6 +79,8 @@ const el = {
 }
 
 const STATUS_TEXT = {
+  uploaded: '待提交',
+  waiting: '等待 GPU',
   pending: '等待',
   queued: '排队',
   processing: '解析中',
@@ -146,9 +148,13 @@ function renderTasks() {
     const status = task.status || 'pending'
     const label = STATUS_TEXT[status] || status
     const queueInfo = task.queued && task.queue_position ? ` · 第 ${task.queue_position} 位` : ''
-    const reason = (status === 'lost' || status === 'unreachable')
-      ? '<div class="task-reason">MinerU 上已找不到该任务，可删除</div>'
-      : ''
+    let reason = ''
+    if (status === 'lost' || status === 'unreachable') {
+      reason = '<div class="task-reason">MinerU 上已找不到该任务，可删除</div>'
+    } else if (status === 'uploaded' || status === 'waiting' || status === 'failed') {
+      const hint = task.message || task.error_message || ''
+      if (hint) reason = `<div class="task-reason">${escapeHtml(hint)}</div>`
+    }
     item.innerHTML = DOMPurify.sanitize(`
       <input type="checkbox" class="task-check" ${S.taskSelected.has(task.task_id) ? 'checked' : ''} title="选择任务">
       <div class="task-main">
@@ -288,7 +294,7 @@ function uploadFiles(fileList) {
     let data = null
     try { data = JSON.parse(xhr.responseText || '{}') } catch (e) { data = null }
     if (xhr.status === 200 && data && Array.isArray(data.task_ids)) {
-      showUploadStatus('上传成功', '已加入任务队列，开始解析。', 'done')
+      showUploadStatus('上传完成', '文件已保存在 08，后台会等待 GPU 租约并解析；可以关闭浏览器。', 'done')
       el.uploadBar.style.width = '100%'
       await refreshTasks()
       if (data.task_ids.length) {
