@@ -44,3 +44,21 @@ def test_normalize_legacy_and_new_entries():
     assert _phase_status({"phase": "uploaded"})[0] == "uploaded"
     assert _phase_status({"phase": "submitting"})[0] == "waiting"
     assert _phase_status({"phase": "error", "error": "x"})[0] == "failed"
+
+
+def test_upload_rejects_disallowed_suffix(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "UPLOAD_DIR", tmp_path)
+    client = TestClient(ui.app)
+    r = client.post("/api/upload", files={"files": ("evil.html", b"<script>x</script>", "text/html")})
+    assert r.status_code == 400
+
+
+def test_error_codes_are_sanitized():
+    from mineru_ui.app import ERROR_MESSAGES, _phase_status
+
+    status, _, hint = _phase_status({"phase": "error", "error": "upstream_rejected"})
+    assert status == "failed"
+    assert hint == ERROR_MESSAGES["upstream_rejected"]
+    assert "HTTP" not in hint and "Exception" not in hint

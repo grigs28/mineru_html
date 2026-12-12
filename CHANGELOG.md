@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.16] - 2026-12-12
+
+### 🛡️ 上传与错误信息加固
+- 上传后缀白名单（PDF/图片），其它类型返回 400，避免把任意内容托管在同源
+- 源文件下载固定 `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`，不信任文件名 MIME
+- 提交失败只存稳定错误码（`upstream_rejected/unreachable/...`），上游响应体与异常详情只写服务端日志，不再回传前端
+- 失败任务的源文件保留 7 天（`MINERU_UI_FAILED_RETENTION_DAYS`）后启动时清理；删除任务同步删源文件
+- 修复镜像缺 `loguru` 导致启动崩溃；镜像 `mineru-ui:1.0.22` 已部署 08:5560；测试 123 passed
+
 ## [1.2.15] - 2026-12-12
 
 ### 🎨 深色主题专项优化（frontend-design）

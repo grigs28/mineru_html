@@ -23,6 +23,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
+from loguru import logger
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("MINERU_UI_DATA", str(BASE_DIR / "data"))).resolve()
@@ -31,19 +32,42 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.20")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.22")
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
+UPLOAD_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
+SOURCE_MEDIA = {
+    ".pdf": "application/pdf",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".bmp": "image/bmp", ".webp": "image/webp", ".gif": "image/gif",
+    ".tif": "image/tiff", ".tiff": "image/tiff",
+}
+SOURCE_RETENTION_DAYS = int(os.getenv("MINERU_UI_FAILED_RETENTION_DAYS", "7"))
+ERROR_MESSAGES = {
+    "source_missing": "源文件不存在",
+    "upstream_rejected": "MinerU 拒绝了提交（服务端已记录详情）",
+    "upstream_unreachable": "无法连接 MinerU（服务端已记录详情）",
+    "upstream_invalid_response": "MinerU 返回异常（未返回任务 id）",
+    "submit_failed": "提交失败（服务端已记录详情）",
+}
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _ensure_worker()
-    for local_id, meta in STATE.items():
+    now = time.time()
+    retention = SOURCE_RETENTION_DAYS * 86400
+    for local_id in list(STATE.keys()):
+        meta = STATE[local_id]
         if not meta.get("upstream_id") and meta.get("phase") in ("uploaded", "submitting"):
             meta["phase"] = "uploaded"
             _save_state()
             _enqueue(local_id)
+        elif meta.get("phase") == "error" and now - float(meta.get("created_at") or now) > retention:
+            src = Path(meta.get("source") or "")
+            src.unlink(missing_ok=True)
+            STATE.pop(local_id, None)
+    _save_state()
     yield
 
 
@@ -110,7 +134,8 @@ def _phase_status(meta: dict) -> tuple[str, str, str]:
     if phase == "submitting":
         return "waiting", "等待 GPU 租约", "后台正在等待 Aster 租约/模型加载，可关闭浏览器"
     if phase == "error":
-        return "failed", "提交失败", meta.get("error") or "提交 71 失败"
+        code = meta.get("error") or "submit_failed"
+        return "failed", "提交失败", ERROR_MESSAGES.get(code, ERROR_MESSAGES["submit_failed"])
     return "queued", "已提交", "已提交到 MinerU，等待解析"
 
 
@@ -133,7 +158,7 @@ async def _submit_one(local_id: str) -> None:
     source = Path(meta.get("source", ""))
     if not source.is_file():
         meta["phase"] = "error"
-        meta["error"] = "源文件不存在"
+        meta["error"] = "source_missing"
         _save_state()
         return
     try:
@@ -153,13 +178,16 @@ async def _submit_one(local_id: str) -> None:
                 meta["submitted_at"] = time.time()
             else:
                 meta["phase"] = "error"
-                meta["error"] = "MinerU 未返回任务 id"
+                meta["error"] = "upstream_invalid_response"
+                logger.warning(f"提交 71 未返回 task id: {resp.text[:300]}")
         else:
             meta["phase"] = "error"
-            meta["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            meta["error"] = "upstream_rejected"
+            logger.warning(f"提交 71 被拒绝: HTTP {resp.status_code} {resp.text[:300]}")
     except Exception as exc:
         meta["phase"] = "error"
-        meta["error"] = f"{type(exc).__name__}: {exc}"
+        meta["error"] = "upstream_unreachable"
+        logger.warning(f"提交 71 失败: {type(exc).__name__}: {exc}")
     _save_state()
 
 
@@ -202,8 +230,10 @@ async def version():
 async def upload(files: list[UploadFile] = File(...), source: str = Form("api")):
     created = []
     for f in files:
-        raw = await f.read()
         suffix = Path(f.filename or "").suffix.lower()
+        if suffix not in UPLOAD_EXTS:
+            raise HTTPException(status_code=400, detail=f"不支持的文件类型: {suffix or '未知'}")
+        raw = await f.read()
         local_id = uuid.uuid4().hex
         local_path = UPLOAD_DIR / f"{local_id}{suffix}"
         local_path.write_bytes(raw)
@@ -292,8 +322,16 @@ async def task_source(task_id: str):
     src = Path(meta.get("source", ""))
     if not src.is_file():
         raise HTTPException(status_code=404, detail="源文件不存在")
-    mime = mimetypes.guess_type(str(src))[0] or "application/octet-stream"
-    return FileResponse(str(src), media_type=mime)
+    suffix = src.suffix.lower()
+    mime = SOURCE_MEDIA.get(suffix, "application/octet-stream")
+    return FileResponse(
+        str(src),
+        media_type=mime,
+        headers={
+            "Content-Disposition": f"attachment; filename={quote(src.name)}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _require_upstream(task_id: str) -> str:
