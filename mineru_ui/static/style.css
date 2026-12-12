@@ -781,3 +781,20 @@ body[data-theme="dark"] .btn.ghost:hover {
 .badge.external { background: rgba(143, 131, 245, 0.18); color: #b9b2ff; }
 .task-check-placeholder { width: 15px; height: 15px; flex: 0 0 15px; }
 .task-del-placeholder { width: 26px; height: 26px; flex: 0 0 26px; }
+
+
+/* 系统设置表单 */
+.settings-section {
+  font-size: 11px; color: var(--text-muted); letter-spacing: 0.08em;
+  padding: 12px 0 4px; border-bottom: 1px solid var(--border-soft);
+}
+.set-input {
+  width: 110px; height: 30px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text); font-size: 13px;
+  outline: none; text-align: right;
+}
+.set-input:focus { border-color: var(--primary); }
+.settings-actions {
+  display: flex; align-items: center; gap: 12px; padding-top: 14px;
+}

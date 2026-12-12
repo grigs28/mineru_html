@@ -156,6 +156,22 @@ async def _run_on_main_loop(coro):
     return await asyncio.to_thread(future.result, 190)
 
 
+_RETENTION_BASE = os.getenv("MINERU_RETENTION_DIR", "./config")
+
+
+async def _retention_loop():
+    """每小时按保留策略清理结果、失败源文件与任务记录。"""
+    from src.retention import run_cleanup
+
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await asyncio.to_thread(run_cleanup, "./output", task_manager, _RETENTION_BASE, False)
+        except Exception as exc:
+            logger.warning(f"生命周期清理失败: {exc}")
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def _lifespan(_app):
     """启动回环控制口与显存监控；缺令牌时控制口不启动（fail closed）。"""
@@ -163,7 +179,15 @@ async def _lifespan(_app):
     token = os.getenv("MINERU_CONTROL_TOKEN", "").strip()
     start_control_server(control_service, token=token, runner=_run_on_main_loop)
     start_control_monitor(control_service, control_service.backend)
-    yield
+    retention_task = asyncio.create_task(_retention_loop())
+    try:
+        yield
+    finally:
+        retention_task.cancel()
+        try:
+            await retention_task
+        except asyncio.CancelledError:
+            pass
 
 
 # 创建FastAPI应用
@@ -1840,6 +1864,46 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
             status_code=500,
             content={"error": f"上传文件失败: {str(e)}"}
         )
+
+@app.get("/api/retention")
+async def get_retention():
+    """读取 71 侧保留策略与当前输出占用。"""
+    from src.retention import load_settings, output_stats
+
+    try:
+        return JSONResponse(content={
+            "settings": load_settings(_RETENTION_BASE),
+            "stats": output_stats("./output"),
+        })
+    except Exception as e:
+        logger.exception(e)
+        return JSONResponse(status_code=500, content={"error": f"读取保留策略失败: {str(e)}"})
+
+
+@app.post("/api/retention")
+async def update_retention(request: dict):
+    """更新 71 侧保留策略。"""
+    from src.retention import save_settings
+
+    try:
+        return JSONResponse(content={"ok": True, "settings": save_settings(_RETENTION_BASE, request)})
+    except Exception as e:
+        logger.exception(e)
+        return JSONResponse(status_code=500, content={"error": f"保存保留策略失败: {str(e)}"})
+
+
+@app.post("/api/maintenance/cleanup")
+async def maintenance_cleanup(dry_run: bool = True):
+    """手动触发一次生命周期清理（默认 dry-run）。"""
+    from src.retention import run_cleanup
+
+    try:
+        report = await asyncio.to_thread(run_cleanup, "./output", task_manager, _RETENTION_BASE, dry_run)
+        return JSONResponse(content=report)
+    except Exception as e:
+        logger.exception(e)
+        return JSONResponse(status_code=500, content={"error": f"清理失败: {str(e)}"})
+
 
 @app.get("/api/tasks")
 async def get_tasks():

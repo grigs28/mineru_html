@@ -29,10 +29,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("MINERU_UI_DATA", str(BASE_DIR / "data"))).resolve()
 UPLOAD_DIR = DATA_DIR / "uploads"
 STATE_FILE = DATA_DIR / "tasks.json"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.37")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.38")
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -58,6 +60,7 @@ ERROR_MESSAGES = {
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _ensure_worker()
+    retention_task = asyncio.create_task(_local_retention_loop())
     now = time.time()
     retention = SOURCE_RETENTION_DAYS * 86400
     for local_id in list(STATE.keys()):
@@ -205,6 +208,66 @@ async def _submit_one(local_id: str) -> None:
     _save_state()
 
 
+def _load_local_settings() -> dict:
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        raw = {}
+    try:
+        days = int(raw.get("local_task_days", DEFAULT_LOCAL_SETTINGS["local_task_days"]))
+    except (TypeError, ValueError):
+        days = DEFAULT_LOCAL_SETTINGS["local_task_days"]
+    return {"local_task_days": max(1, min(3650, days))}
+
+
+def _save_local_settings(data: dict) -> dict:
+    current = _load_local_settings()
+    merged = {**current, **(data or {})}
+    try:
+        merged["local_task_days"] = max(1, min(3650, int(merged["local_task_days"])))
+    except (TypeError, ValueError):
+        merged["local_task_days"] = current["local_task_days"]
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(SETTINGS_FILE)
+    return merged
+
+
+async def _prune_local_tasks() -> None:
+    """删除超过本机保留期的本地任务记录与源文件（跳过活跃任务）。"""
+    days = _load_local_settings()["local_task_days"]
+    deadline = time.time() - days * 86400
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+        for local_id, meta in list(STATE.items()):
+            created = float(meta.get("created_at") or 0)
+            if created and created > deadline:
+                continue
+            upstream = meta.get("upstream_id")
+            status = meta.get("phase")
+            if upstream:
+                try:
+                    r = await client.get(f"{MINERU_API}/api/task/{upstream}")
+                    if r.status_code == 200:
+                        status = (r.json().get("status") or "").lower()
+                except Exception:
+                    continue
+            if status in ("pending", "queued", "processing", "uploaded", "submitting", "waiting"):
+                continue
+            STATE.pop(local_id, None)
+            Path(meta.get("source") or "").unlink(missing_ok=True)
+    _save_state()
+
+
+async def _local_retention_loop() -> None:
+    await asyncio.sleep(120)
+    while True:
+        try:
+            await _prune_local_tasks()
+        except Exception as exc:
+            logger.warning(f"本机任务清理失败: {exc}")
+        await asyncio.sleep(3600)
+
+
 async def _submit_worker() -> None:
     assert _submit_queue is not None
     while True:
@@ -233,6 +296,42 @@ def _enqueue(local_id: str) -> None:
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/api/settings")
+async def get_settings():
+    local = _load_local_settings()
+    engine = None
+    error = None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+            r = await client.get(f"{MINERU_API}/api/retention")
+        if r.status_code == 200:
+            engine = r.json()
+        else:
+            error = f"HTTP {r.status_code}"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    return {"local": local, "engine": engine, "engine_error": error}
+
+
+@app.post("/api/settings")
+async def update_settings(request: dict):
+    local = _save_local_settings(request.get("local") or {})
+    engine = None
+    engine_error = None
+    payload = request.get("engine")
+    if payload:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                r = await client.post(f"{MINERU_API}/api/retention", json=payload)
+            if r.status_code == 200:
+                engine = r.json().get("settings")
+            else:
+                engine_error = f"HTTP {r.status_code}"
+        except Exception as exc:
+            engine_error = f"{type(exc).__name__}: {exc}"
+    return {"ok": True, "local": local, "engine": engine, "engine_error": engine_error}
 
 
 @app.get("/api/version")

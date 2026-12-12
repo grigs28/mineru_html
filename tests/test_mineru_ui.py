@@ -88,3 +88,12 @@ def test_external_task_upstream_and_delete(monkeypatch, tmp_path):
     assert r.status_code == 403
     r = client.post("/api/task/external-task-id/retry")
     assert r.status_code == 403
+
+
+def test_local_settings_clamp(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "SETTINGS_FILE", tmp_path / "settings.json")
+    assert ui._save_local_settings({"local_task_days": 0})["local_task_days"] == 1
+    assert ui._save_local_settings({"local_task_days": "bad"})["local_task_days"] == 1
+    assert ui._save_local_settings({"local_task_days": 45})["local_task_days"] == 45

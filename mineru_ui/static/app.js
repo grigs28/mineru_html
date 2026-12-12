@@ -78,6 +78,14 @@ const el = {
   fileBatchDownload: $('fileBatchDownload'),
   engineUrl: $('engineUrl'),
   uiVersionModal: $('uiVersionModal'),
+  setOutputDays: $('setOutputDays'),
+  setOutputMaxGb: $('setOutputMaxGb'),
+  setFailedDays: $('setFailedDays'),
+  setTaskDays: $('setTaskDays'),
+  setLocalDays: $('setLocalDays'),
+  engineUsage: $('engineUsage'),
+  saveSettings: $('saveSettings'),
+  settingsStatus: $('settingsStatus'),
 }
 
 const STATUS_TEXT = {
@@ -843,7 +851,11 @@ function bindEvents() {
     if (!S.selected) return alert('请先选择任务')
     window.open(`/api/task/${S.selected}/download`, '_blank')
   })
-  el.settingsBtn.addEventListener('click', () => el.settingsModal.classList.remove('hidden'))
+  el.settingsBtn.addEventListener('click', () => {
+    el.settingsModal.classList.remove('hidden')
+    loadSettings()
+  })
+  el.saveSettings.addEventListener('click', saveSettings)
   el.closeSettings.addEventListener('click', () => el.settingsModal.classList.add('hidden'))
   el.settingsModal.addEventListener('click', (e) => {
     if (e.target === el.settingsModal) el.settingsModal.classList.add('hidden')
@@ -1035,6 +1047,54 @@ function renderFileList() {
       }
     })
     el.fileList.appendChild(row)
+  }
+}
+
+async function loadSettings() {
+  if (!el.setOutputDays) return
+  el.settingsStatus.textContent = '加载中…'
+  try {
+    const data = await (await api('/api/settings')).json()
+    const engine = data.engine?.settings || {}
+    el.setOutputDays.value = engine.output_days ?? 30
+    el.setOutputMaxGb.value = engine.output_max_gb ?? 100
+    el.setFailedDays.value = engine.failed_days ?? 7
+    el.setTaskDays.value = engine.task_days ?? 30
+    el.setLocalDays.value = data.local?.local_task_days ?? 30
+    const stats = data.engine?.stats
+    el.engineUsage.textContent = stats
+      ? `${formatSize(stats.bytes)} / ${stats.dirs} 个目录`
+      : '-'
+    el.settingsStatus.textContent = data.engine_error ? `引擎设置读取失败：${data.engine_error}` : ''
+  } catch (e) {
+    el.settingsStatus.textContent = `加载失败：${e.message}`
+  }
+}
+
+async function saveSettings() {
+  el.settingsStatus.textContent = '保存中…'
+  const payload = {
+    local: { local_task_days: Number(el.setLocalDays.value) || 30 },
+    engine: {
+      output_days: Number(el.setOutputDays.value) || 30,
+      output_max_gb: Number(el.setOutputMaxGb.value) || 100,
+      failed_days: Number(el.setFailedDays.value) || 7,
+      task_days: Number(el.setTaskDays.value) || 30,
+    },
+  }
+  try {
+    const res = await api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const data = await res.json()
+    el.settingsStatus.textContent = data.engine_error
+      ? `本机已保存；引擎保存失败：${data.engine_error}`
+      : '已保存'
+    await loadSettings()
+  } catch (e) {
+    el.settingsStatus.textContent = `保存失败：${e.message}`
   }
 }
 

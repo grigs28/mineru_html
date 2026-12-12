@@ -168,10 +168,18 @@
         <button class="icon-btn" id="closeSettings" type="button">×</button>
       </div>
       <div class="modal-body">
-        <div class="kv"><span>解析引擎</span><strong>MinerU 4.4.4 · vLLM 0.30</strong></div>
-        <div class="kv"><span>引擎地址</span><strong id="engineUrl">-</strong></div>
-        <div class="kv"><span>排队策略</span><strong>严格让卡（优先后台租约）</strong></div>
-        <div class="kv"><span>UI 版本</span><strong id="uiVersionModal">-</strong></div>
+        <div class="settings-section">引擎（71）生命周期</div>
+        <div class="kv"><span>结果保留天数</span><input id="setOutputDays" type="number" min="1" max="3650" class="set-input"></div>
+        <div class="kv"><span>结果总量上限（GB）</span><input id="setOutputMaxGb" type="number" min="1" max="100000" class="set-input"></div>
+        <div class="kv"><span>失败文件保留天数</span><input id="setFailedDays" type="number" min="1" max="365" class="set-input"></div>
+        <div class="kv"><span>任务记录保留天数</span><input id="setTaskDays" type="number" min="1" max="3650" class="set-input"></div>
+        <div class="settings-section">本机（08）生命周期</div>
+        <div class="kv"><span>任务记录/源文件保留天数</span><input id="setLocalDays" type="number" min="1" max="3650" class="set-input"></div>
+        <div class="kv"><span>当前引擎结果占用</span><strong id="engineUsage">-</strong></div>
+        <div class="settings-actions">
+          <button class="btn primary" id="saveSettings" type="button">保存</button>
+          <span id="settingsStatus" class="muted"></span>
+        </div>
       </div>
     </div>
   </div>
