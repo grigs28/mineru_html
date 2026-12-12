@@ -129,11 +129,12 @@ class MinerU345Backend:
                 await engine.wake_up()
             return int((time.monotonic() - started) * 1000)
 
-        await asyncio.wait_for(asyncio.to_thread(self._preload), timeout=timeout)
-        # 新引擎的 host PID 无法直接映射，由服务层 auto_track 记录最大 GPU 进程
-        from .gpu import reset_engine_pid
+        from .gpu import snapshot_gpu_pids, track_new_engine_pid
 
-        reset_engine_pid()
+        before = snapshot_gpu_pids()
+        await asyncio.wait_for(asyncio.to_thread(self._preload), timeout=timeout)
+        # 只记录加载期间新出现的 GPU 进程，避免把其它域的进程误认为引擎
+        track_new_engine_pid(before)
         return int((time.monotonic() - started) * 1000)
 
     async def unload_model(self, timeout: float) -> int:
@@ -347,10 +348,12 @@ class MinerU444Backend:
                 await engine.wake_up()
             return int((time.monotonic() - started) * 1000)
 
-        await asyncio.wait_for(asyncio.to_thread(self._preload), timeout=timeout)
-        from .gpu import reset_engine_pid
+        from .gpu import snapshot_gpu_pids, track_new_engine_pid
 
-        reset_engine_pid()
+        before = snapshot_gpu_pids()
+        await asyncio.wait_for(asyncio.to_thread(self._preload), timeout=timeout)
+        # 只记录加载期间新出现的 GPU 进程，避免把其它域的进程误认为引擎
+        track_new_engine_pid(before)
         return int((time.monotonic() - started) * 1000)
 
     async def unload_model(self, timeout: float) -> int:
@@ -403,19 +406,17 @@ class MinerU444Backend:
             await asyncio.sleep(GPU_POLL_INTERVAL_S)
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
 
-        # 显存数字可能来自其它域（如 PaddleOCR）；shutdown 后以本容器内
-        # VLLM::EngineCore 进程是否仍在为准，避免把别人的显存误判为残留。
-        try:
-            present = bool(self._process_present())
-        except Exception:
-            present = True
-        if not present:
-            from .gpu import reset_engine_pid
-
-            reset_engine_pid()
-            return 0
         if gpu is None:
-            raise RuntimeError("gpu_measure_unavailable")
+            # 显存查询失败：只有确认 EngineCore 进程已退出才认为释放；
+            # 否则必须报错（fail closed），不能把故障当成 0 MB。
+            try:
+                present = bool(self._process_present())
+            except Exception:
+                present = True
+            if present:
+                raise RuntimeError("gpu_measure_unavailable")
+            return 0
+        # 数值证据优先：仍有残留时由 service 报错，不使用进程名扫描覆盖
         return int(gpu)
 
 

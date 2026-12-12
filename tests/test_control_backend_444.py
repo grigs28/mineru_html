@@ -129,12 +129,16 @@ def test_unload_without_engine_measure_failure_process_gone_returns_zero_444():
     assert gpu == 0
 
 
-def test_unload_ignores_foreign_gpu_when_engine_gone_444():
-    """容器内已无 VLLM 进程时，显存数字可能来自其它域，不能据此报错。"""
+def test_unload_keeps_numeric_residual_fail_closed_444():
+    """有数值残留时以数值为准（fail closed），由 service 报错。
+
+    避免误判靠加载时的差集指纹（见 test_track_new_engine_pid_*），
+    而不是在等待阶段用进程名扫描覆盖显存数字。
+    """
     backend, calls = _backend(engine=None, gpu=6058, process_present=lambda: False)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert calls["shutdown"] == 1
-    assert gpu == 0
+    assert gpu == 6058
 
 
 def test_load_probe_timeout_raises_444():

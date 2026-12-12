@@ -23,6 +23,37 @@ def reset_engine_pid() -> None:
     _tracked_engine_pid = None
 
 
+def snapshot_gpu_pids() -> Optional[set[int]]:
+    """加载前记录当前 GPU 进程集合，用于识别加载期间新出现的引擎进程。"""
+    procs = _all_gpu_processes()
+    if procs is None:
+        return None
+    return {pid for pid, _ in procs}
+
+
+def track_new_engine_pid(before: Optional[set[int]]) -> None:
+    """记录加载期间新出现的最大 GPU 进程。
+
+    只接受加载前不存在的 PID，避免在其它域（如 PaddleOCR）已占卡时，
+    把别人的进程误记为 MinerU 引擎。加载前查询失败则不记录（宁缺勿错）。
+    """
+    global _tracked_engine_pid
+    if before is None:
+        return
+    procs = _all_gpu_processes()
+    if procs is None:
+        return
+    candidates = [
+        (pid, used_mb)
+        for pid, used_mb in procs
+        if pid not in before and used_mb >= UNLOAD_GPU_THRESHOLD_MB
+    ]
+    if not candidates:
+        return
+    pid, _ = max(candidates, key=lambda item: item[1])
+    _tracked_engine_pid = pid
+
+
 def _all_gpu_processes() -> Optional[list[tuple[int, int]]]:
     """返回所有 GPU 计算进程的 (host_pid, used_mb)。
 

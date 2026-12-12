@@ -95,3 +95,24 @@ def test_engine_process_present_true_when_child_alive(monkeypatch):
     _install_fake_psutil(monkeypatch, [_Child("VLLM::EngineCore", "running")])
 
     assert gpu.engine_process_present() is True
+
+
+def test_track_new_engine_pid_excludes_preexisting_processes(monkeypatch):
+    """加载期间新出现的 PID 才算引擎；加载前已存在的其它域进程不记录。"""
+    gpu.reset_engine_pid()
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000)])
+    before = gpu.snapshot_gpu_pids()
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000), (100, 5500)])
+    gpu.track_new_engine_pid(before)
+    assert gpu.measure_engine_gpu_mem_mb() == 5500
+
+    # 引擎退出后返回 0，不会把其它域的 6000MB 当成残留
+    monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(99, 6000)])
+    assert gpu.measure_engine_gpu_mem_mb() == 0
+
+
+def test_track_new_engine_pid_keeps_none_when_snapshot_failed(monkeypatch):
+    """加载前查询失败时宁可不记录，避免误认其它域进程。"""
+    gpu.reset_engine_pid()
+    gpu.track_new_engine_pid(None)
+    assert gpu.measure_engine_gpu_mem_mb() is None
