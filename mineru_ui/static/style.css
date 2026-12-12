@@ -713,3 +713,20 @@ body[data-theme="dark"] .btn.ghost {
 body[data-theme="dark"] .btn.ghost:hover {
   color: #dbe8ff; border-color: #3a5679; background: #101a28;
 }
+
+
+/* 解析中的进度条：大文档没有可信百分比，改为流动条纹，避免“卡在 90%”的错觉 */
+.task-item.status-processing .progress-bar > i {
+  width: 100% !important;
+  opacity: 0.9;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--primary) 0 18px,
+    rgba(106, 166, 255, 0.28) 18px 36px
+  );
+  animation: task-progress-stripes 0.9s linear infinite;
+}
+@keyframes task-progress-stripes {
+  from { background-position: 0 0; }
+  to { background-position: 36px 0; }
+}
