@@ -189,16 +189,21 @@ class MinerU345Backend:
             await asyncio.sleep(GPU_POLL_INTERVAL_S)
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
 
-        if gpu is None:
-            # 显存查询失败：只有确认 EngineCore 进程已退出才认为释放；
-            # 否则必须报错，不能把故障当成 0 MB（fail closed）。
-            try:
-                present = bool(self._process_present())
-            except Exception:
-                present = True
-            if present:
-                raise RuntimeError("gpu_measure_unavailable")
+        # 显存数字可能来自其它域（如 PaddleOCR）；shutdown 后以本容器内
+        # VLLM::EngineCore 进程是否仍在为准，避免把别人的显存误判为残留。
+        try:
+            present = bool(self._process_present())
+        except Exception:
+            present = True
+        if not present:
+            from .gpu import reset_engine_pid
+
+            reset_engine_pid()
             return 0
+
+        if gpu is None:
+            # 显存查询失败且无法确认引擎进程已退出：fail closed
+            raise RuntimeError("gpu_measure_unavailable")
 
         return int(gpu)
 
@@ -398,14 +403,19 @@ class MinerU444Backend:
             await asyncio.sleep(GPU_POLL_INTERVAL_S)
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
 
-        if gpu is None:
-            try:
-                present = bool(self._process_present())
-            except Exception:
-                present = True
-            if present:
-                raise RuntimeError("gpu_measure_unavailable")
+        # 显存数字可能来自其它域（如 PaddleOCR）；shutdown 后以本容器内
+        # VLLM::EngineCore 进程是否仍在为准，避免把别人的显存误判为残留。
+        try:
+            present = bool(self._process_present())
+        except Exception:
+            present = True
+        if not present:
+            from .gpu import reset_engine_pid
+
+            reset_engine_pid()
             return 0
+        if gpu is None:
+            raise RuntimeError("gpu_measure_unavailable")
         return int(gpu)
 
 

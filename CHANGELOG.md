@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.0.1] - 2026-12-12
+
+### 🛡️ unload 不再误判其它域的显存
+- `_wait_gpu_released`：shutdown 后以本容器 `VLLM::EngineCore` 进程是否仍在为准；进程已退出时返回 0，不把 PaddleOCR 等其它域的显存当成 MinerU 残留
+- `engine_process_present` 忽略已退出的僵尸 VLLM 子进程
+- 3.4.5 与 4.x 后端同步修复；新增/更新回归测试（108 passed）
+
 ## [1.0.0] - 2026-12-11
 
 ### 🚀 升级 MinerU 4.4.4

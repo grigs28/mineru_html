@@ -56,3 +56,42 @@ def test_query_failure_returns_none_and_keeps_tracker(monkeypatch):
     # 指纹没有被错误清除
     monkeypatch.setattr(gpu, "_all_gpu_processes", lambda: [(2, 16000)])
     assert gpu.measure_engine_gpu_mem_mb() == 16000
+
+
+def _install_fake_psutil(monkeypatch, children):
+    import sys
+    import types
+
+    class Proc:
+        def children(self, recursive=True):
+            return children
+
+    fake = types.ModuleType("psutil")
+    fake.STATUS_ZOMBIE = "zombie"
+    fake.Process = lambda pid: Proc()
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+
+
+class _Child:
+    def __init__(self, name, status):
+        self._name = name
+        self._status = status
+
+    def name(self):
+        return self._name
+
+    def status(self):
+        return self._status
+
+
+def test_engine_process_present_ignores_zombie_children(monkeypatch):
+    """已退出但未回收的 VLLM 僵尸进程不算引擎仍在。"""
+    _install_fake_psutil(monkeypatch, [_Child("VLLM::EngineCore", "zombie")])
+
+    assert gpu.engine_process_present() is False
+
+
+def test_engine_process_present_true_when_child_alive(monkeypatch):
+    _install_fake_psutil(monkeypatch, [_Child("VLLM::EngineCore", "running")])
+
+    assert gpu.engine_process_present() is True

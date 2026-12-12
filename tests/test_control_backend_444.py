@@ -92,7 +92,7 @@ def test_unload_uses_sleep_444():
 
 def test_unload_falls_back_to_shutdown_444():
     engine = FakeEngine444()
-    backend, calls = _backend(engine, gpu=4096)
+    backend, calls = _backend(engine, gpu=4096, process_present=lambda: True)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert engine.sleep_calls == 1
     assert calls["shutdown"] == 1
@@ -101,7 +101,7 @@ def test_unload_falls_back_to_shutdown_444():
 
 def test_unload_probe_timeout_falls_back_to_shutdown_444():
     engine = SlowProbeEngine()
-    backend, calls = _backend(engine, gpu=512)
+    backend, calls = _backend(engine, gpu=512, process_present=lambda: True)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert engine.sleep_calls == 0
     assert calls["shutdown"] == 1
@@ -109,7 +109,7 @@ def test_unload_probe_timeout_falls_back_to_shutdown_444():
 
 
 def test_unload_without_engine_high_residual_shuts_down_444():
-    backend, calls = _backend(engine=None, gpu=4096)
+    backend, calls = _backend(engine=None, gpu=4096, process_present=lambda: True)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert calls["shutdown"] == 1
     assert gpu == 4096
@@ -124,6 +124,14 @@ def test_unload_without_engine_measure_failure_process_alive_fails_closed_444():
 
 def test_unload_without_engine_measure_failure_process_gone_returns_zero_444():
     backend, calls = _backend(engine=None, gpu=None, process_present=lambda: False)
+    gpu = asyncio.run(backend.unload_model(timeout=0.2))
+    assert calls["shutdown"] == 1
+    assert gpu == 0
+
+
+def test_unload_ignores_foreign_gpu_when_engine_gone_444():
+    """容器内已无 VLLM 进程时，显存数字可能来自其它域，不能据此报错。"""
+    backend, calls = _backend(engine=None, gpu=6058, process_present=lambda: False)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert calls["shutdown"] == 1
     assert gpu == 0

@@ -70,6 +70,9 @@ def engine_process_present() -> bool:
         return True
     for child in children:
         try:
+            # 已退出但未回收的僵尸进程不算“仍在运行”
+            if child.status() == psutil.STATUS_ZOMBIE:
+                continue
             if child.name().startswith("VLLM::"):
                 return True
         except Exception:

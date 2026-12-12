@@ -71,7 +71,7 @@ def test_unload_uses_sleep_when_gpu_released():
 
 def test_unload_falls_back_to_shutdown_when_sleep_residual_high():
     engine = FakeEngine()
-    backend, calls = _backend(engine, gpu=4096)
+    backend, calls = _backend(engine, gpu=4096, process_present=lambda: True)
     gpu = asyncio.run(backend.unload_model(timeout=1))
     assert engine.sleep_calls == 1
     assert calls["shutdown"] == 1
@@ -106,7 +106,7 @@ def test_unload_skips_sleep_when_engine_already_sleeping():
 
 def test_unload_shuts_down_when_already_sleeping_but_residual_high():
     engine = FakeEngine(sleeping=True)
-    backend, calls = _backend(engine, gpu=4096)
+    backend, calls = _backend(engine, gpu=4096, process_present=lambda: True)
     gpu = asyncio.run(backend.unload_model(timeout=0.2))
     assert engine.sleep_calls == 0
     assert calls["shutdown"] == 1
