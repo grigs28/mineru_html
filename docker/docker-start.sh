@@ -12,6 +12,9 @@ if [ ! -f docker/.env ]; then
 elif ! grep -q '^MINERU_CONTROL_TOKEN=' docker/.env; then
   (umask 077; printf 'MINERU_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
 fi
+if ! grep -q '^MINERU_MAINTENANCE_TOKEN=' docker/.env; then
+  (umask 077; printf 'MINERU_MAINTENANCE_TOKEN=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
+fi
 if ! grep -q '^SESSION_SECRET=' docker/.env; then
   (umask 077; printf 'SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
 fi

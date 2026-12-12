@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
@@ -35,7 +35,9 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.40")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.41")
+MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
+ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
 EXTERNAL_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{32}$")
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
@@ -256,11 +258,16 @@ async def _prune_local_tasks() -> None:
             if upstream:
                 try:
                     r = await client.get(f"{MINERU_API}/api/task/{upstream}")
-                    if r.status_code == 200:
-                        status = (r.json().get("status") or "").lower()
                 except Exception:
                     continue
-            if status in ("pending", "queued", "processing", "uploaded", "submitting", "waiting"):
+                if r.status_code == 404:
+                    status = "lost"
+                elif r.status_code == 200:
+                    status = (r.json().get("status") or "").lower()
+                else:
+                    continue
+            # 只有明确结束（完成/失败/丢失）的才删；未知状态一律视为活跃
+            if status not in ("completed", "failed", "lost"):
                 continue
             STATE.pop(local_id, None)
             Path(meta.get("source") or "").unlink(missing_ok=True)
@@ -307,14 +314,41 @@ async def health():
     return {"ok": True}
 
 
+def _sanitize_engine_settings(payload: dict) -> dict:
+    result = {}
+    for key in ENGINE_KEYS:
+        if key not in (payload or {}):
+            continue
+        try:
+            result[key] = int(payload[key])
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _same_origin(request: Request) -> None:
+    from urllib.parse import urlsplit
+
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    host = request.headers.get("host")
+    if origin and host and urlsplit(origin).netloc != host:
+        raise HTTPException(status_code=403, detail="cross-origin request rejected")
+
+
+def _engine_headers() -> dict:
+    return {"X-Maintenance-Token": MAINTENANCE_TOKEN} if MAINTENANCE_TOKEN else {}
+
+
 @app.get("/api/settings")
 async def get_settings():
     local = _load_local_settings()
     engine = None
     error = None
+    if not MAINTENANCE_TOKEN:
+        return {"local": local, "engine": None, "engine_error": "未配置维护令牌，引擎设置不可用"}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
-            r = await client.get(f"{MINERU_API}/api/retention")
+            r = await client.get(f"{MINERU_API}/api/retention", headers=_engine_headers())
         if r.status_code == 200:
             engine = r.json()
         else:
@@ -325,21 +359,25 @@ async def get_settings():
 
 
 @app.post("/api/settings")
-async def update_settings(request: dict):
+async def update_settings(request: dict, raw_request: Request):
+    _same_origin(raw_request)
     local = _save_local_settings(request.get("local") or {})
     engine = None
     engine_error = None
-    payload = request.get("engine")
+    payload = _sanitize_engine_settings(request.get("engine") or {})
     if payload:
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-                r = await client.post(f"{MINERU_API}/api/retention", json=payload)
-            if r.status_code == 200:
-                engine = r.json().get("settings")
-            else:
-                engine_error = f"HTTP {r.status_code}"
-        except Exception as exc:
-            engine_error = f"{type(exc).__name__}: {exc}"
+        if not MAINTENANCE_TOKEN:
+            engine_error = "未配置维护令牌，引擎设置不可用"
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                    r = await client.post(f"{MINERU_API}/api/retention", json=payload, headers=_engine_headers())
+                if r.status_code == 200:
+                    engine = r.json().get("settings")
+                else:
+                    engine_error = f"HTTP {r.status_code}"
+            except Exception as exc:
+                engine_error = f"{type(exc).__name__}: {exc}"
     return {"ok": True, "local": local, "engine": engine, "engine_error": engine_error}
 
 

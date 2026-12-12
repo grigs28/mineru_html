@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.30] - 2026-12-12
+
+### 🛡️ 生命周期接口鉴权
+- 71 的 `GET/POST /api/retention`、`POST /api/maintenance/cleanup` 必须带 `X-Maintenance-Token`，与 `MINERU_MAINTENANCE_TOKEN` 比对；未配置令牌时 fail closed
+- 08 服务端转发引擎设置时带维护令牌；未配置时引擎设置只读不可用
+- 08 本机清理只删除明确 completed/failed/lost 的任务，未知状态视为活跃；`file_parse_*` 请求目录未超失败保留期不参与容量删除
+- 08 设置写接口增加同源校验与引擎字段白名单
+- compose/docker-start 增加维护令牌（自动生成到 docker/.env）；132 tests；镜像 `mineru-web:1.2.30`、`mineru-ui:1.0.41`
+
 ## [1.2.29] - 2026-12-12
 
 ### ✨ 生命周期清理改为每天一次

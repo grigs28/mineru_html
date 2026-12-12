@@ -111,3 +111,12 @@ def test_external_task_id_validation(monkeypatch):
     for bad in ("../etc", "abc", "a/b", "id?x=1", "%2Fetc"):
         with pytest.raises(HTTPException):
             ui._require_upstream(bad)
+
+
+def test_sanitize_engine_settings_allowlist():
+    from mineru_ui.app import _sanitize_engine_settings
+
+    assert _sanitize_engine_settings({
+        "output_days": "30", "output_max_gb": 50, "task_days": 10,
+        "evil": 1, "output_days_bad": 2,
+    }) == {"output_days": 30, "output_max_gb": 50, "task_days": 10}

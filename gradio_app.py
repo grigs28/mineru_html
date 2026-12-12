@@ -21,7 +21,7 @@ from typing import Dict, Any
 
 import click
 import uvicorn
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -1866,15 +1866,26 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
             content={"error": f"上传文件失败: {str(e)}"}
         )
 
+def _require_maintenance_token(x_maintenance_token: Optional[str] = Header(default=None)) -> None:
+    """生命周期管理接口：必须带 MINERU_MAINTENANCE_TOKEN（未配置则 fail closed）。"""
+    import secrets
+
+    expected = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
+    if not expected or not x_maintenance_token or not secrets.compare_digest(x_maintenance_token, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
 @app.get("/api/retention")
-async def get_retention():
+async def get_retention(x_maintenance_token: Optional[str] = Header(default=None)):
     """读取 71 侧保留策略与当前输出占用。"""
     from src.retention import load_settings, output_stats
 
+    _require_maintenance_token(x_maintenance_token)
     try:
+        stats = await asyncio.to_thread(output_stats, "./output")
         return JSONResponse(content={
             "settings": load_settings(_RETENTION_BASE),
-            "stats": output_stats("./output"),
+            "stats": stats,
         })
     except Exception as e:
         logger.exception(e)
@@ -1882,10 +1893,11 @@ async def get_retention():
 
 
 @app.post("/api/retention")
-async def update_retention(request: dict):
+async def update_retention(request: dict, x_maintenance_token: Optional[str] = Header(default=None)):
     """更新 71 侧保留策略。"""
     from src.retention import save_settings
 
+    _require_maintenance_token(x_maintenance_token)
     try:
         return JSONResponse(content={"ok": True, "settings": save_settings(_RETENTION_BASE, request)})
     except Exception as e:
@@ -1894,10 +1906,11 @@ async def update_retention(request: dict):
 
 
 @app.post("/api/maintenance/cleanup")
-async def maintenance_cleanup(dry_run: bool = True):
+async def maintenance_cleanup(dry_run: bool = True, x_maintenance_token: Optional[str] = Header(default=None)):
     """手动触发一次生命周期清理（默认 dry-run）。"""
     from src.retention import run_cleanup
 
+    _require_maintenance_token(x_maintenance_token)
     try:
         report = await asyncio.to_thread(run_cleanup, "./output", task_manager, _RETENTION_BASE, dry_run)
         return JSONResponse(content=report)

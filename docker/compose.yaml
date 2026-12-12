@@ -25,6 +25,7 @@ services:
       MINERU_CONTROL_AUTO_LOAD: "0"
       # Aster OCR 控制口令牌（写入 docker/.env，不要提交；docker-start.sh 会自动生成）
       MINERU_CONTROL_TOKEN: ${MINERU_CONTROL_TOKEN:?控制口令牌未设置}
+      MINERU_MAINTENANCE_TOKEN: ${MINERU_MAINTENANCE_TOKEN:?维护令牌未设置}
       # yz-login 统一登录（v0.9.1）：会话签名密钥，从 docker/.env 注入，不要写进仓库
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET 未设置}
       YZ_APP_ID: "15"

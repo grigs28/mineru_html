@@ -138,6 +138,18 @@ def plan_output_cleanup(
             continue
         mtime = datetime.fromtimestamp(stat.st_mtime)
         if entry.is_dir():
+            # /file_parse 的 per-request 目录不在 task_manager 里：只清理超过失败保留期的
+            if entry.name.startswith("file_parse_"):
+                if mtime < failed_deadline:
+                    dirs.append({
+                        "name": entry.name,
+                        "path": entry,
+                        "mtime": mtime,
+                        "size": _dir_size(entry),
+                    })
+                else:
+                    skipped.append(entry.name)
+                continue
             if any(entry.name.startswith(prefix) for prefix in active_prefixes):
                 skipped.append(entry.name)
                 continue
