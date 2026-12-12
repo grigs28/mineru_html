@@ -32,7 +32,9 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.35")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.36")
+# Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
+QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
@@ -378,7 +380,10 @@ async def task_asset(task_id: str, path: str = Query(...)):
     if not rel:
         raise HTTPException(status_code=404, detail="结果目录不存在")
     target = f"{rel}/{path.lstrip('/')}"
-    url = f"{MINERU_API}/output/raw/{quote(target, safe='/')}"
+    encoded = quote(target, safe="/")
+    if QUOTE_TWICE:
+        encoded = quote(encoded, safe="/")
+    url = f"{MINERU_API}/output/raw/{encoded}"
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
         r = await client.get(url)
     if r.status_code != 200:
