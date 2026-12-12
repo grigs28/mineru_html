@@ -149,7 +149,11 @@ class TaskManager:
             return None
 
     def count_waiting(self) -> int:
-        """排队中的任务数（供 OCR 控制面 busy 判断，可在控制线程调用）。"""
+        """尚未开始解析的任务数（PENDING + QUEUED），供控制面 busy 判断。
+
+        队列里还有自己的任务时不允许 unload 让卡，否则这些任务会因
+        control_unloaded 失败；因此 PENDING 也必须计入。
+        """
         try:
             tasks = list(self.tasks.values())
         except RuntimeError:
@@ -158,7 +162,7 @@ class TaskManager:
                 tasks = list(self.tasks.values())
             except RuntimeError:
                 return 0
-        return sum(1 for task in tasks if task.status == TaskStatus.QUEUED)
+        return sum(1 for task in tasks if task.status in (TaskStatus.PENDING, TaskStatus.QUEUED))
     
     def get_next_task(self) -> Optional[str]:
         """获取下一个要处理的任务ID"""

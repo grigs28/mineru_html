@@ -9,7 +9,6 @@ import io
 import json
 import mimetypes
 import os
-import shutil
 import tempfile
 import time
 import uuid
@@ -32,9 +31,9 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.14")
-BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "50"))
-BATCH_MAX_BYTES = int(os.getenv("MINERU_UI_BATCH_MAX_BYTES", str(4 * 1024**3)))
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.15")
+# 直接打包各任务原始 ZIP，不再解压重打包；任务数上限仅防无鉴权滥用（可调）
+BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
 
@@ -197,38 +196,23 @@ async def task_asset(task_id: str, path: str = Query(...)):
     return Response(content=r.content, media_type=r.headers.get("content-type", "application/octet-stream"))
 
 
-def _safe_zip_member(name: str) -> str | None:
-    """过滤 zip 成员路径，拒绝绝对路径与 .. 穿越。"""
-    clean = str(name or "").replace("\\", "/").lstrip("/")
-    parts = [p for p in clean.split("/") if p not in ("", ".")]
-    if not parts or any(p == ".." for p in parts):
-        return None
-    return "/".join(parts)
-
-
 @app.get("/api/download")
 async def batch_download(task_ids: str = Query(...)):
-    """把多个已完成任务的结果 ZIP 合并成一个下载包（临时文件 + 流式复制）。"""
+    """把多个任务的结果 ZIP 直接合并成一个下载包（不拆包）。"""
     ids = list(dict.fromkeys(tid.strip() for tid in task_ids.split(",") if tid.strip()))
     if not ids:
         raise HTTPException(status_code=400, detail="未选择任务")
-    if len(ids) > BATCH_MAX_TASKS:
+    if BATCH_MAX_TASKS > 0 and len(ids) > BATCH_MAX_TASKS:
         raise HTTPException(status_code=400, detail=f"一次最多打包 {BATCH_MAX_TASKS} 个任务")
 
     state = _load_state()
     used_names: set[str] = set()
-    total_bytes = 0
     tmp = tempfile.NamedTemporaryFile(prefix="mineru-batch-", suffix=".zip", delete=False)
     tmp_path = tmp.name
     tmp.close()
 
-    def _copy_member(inner: zipfile.ZipFile, info: zipfile.ZipInfo, dst: zipfile.ZipFile, arcname: str) -> int:
-        with inner.open(info) as src, dst.open(arcname, "w") as out:
-            shutil.copyfileobj(src, out, 64 * 1024)
-        return int(info.file_size)
-
     try:
-        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as out:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_STORED) as out:
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
                 for tid in ids:
                     meta = state.get(tid, {})
@@ -243,25 +227,12 @@ async def batch_download(task_ids: str = Query(...)):
                     try:
                         r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(tid)}")
                     except httpx.HTTPError as exc:
-                        out.writestr(f"{unique}/下载失败.txt", f"{exc}")
+                        out.writestr(f"{unique}-下载失败.txt", f"{exc}")
                         continue
                     if r.status_code != 200:
-                        out.writestr(f"{unique}/下载失败.txt", f"HTTP {r.status_code}")
+                        out.writestr(f"{unique}-下载失败.txt", f"HTTP {r.status_code}")
                         continue
-                    try:
-                        with zipfile.ZipFile(io.BytesIO(r.content)) as inner:
-                            for info in inner.infolist():
-                                if info.is_dir():
-                                    continue
-                                member = _safe_zip_member(info.filename)
-                                if member is None:
-                                    continue
-                                total_bytes += int(info.file_size)
-                                if total_bytes > BATCH_MAX_BYTES:
-                                    raise HTTPException(status_code=413, detail="批量包超过大小上限")
-                                await asyncio.to_thread(_copy_member, inner, info, out, f"{unique}/{member}")
-                    except zipfile.BadZipFile:
-                        out.writestr(f"{unique}/{unique}.zip", r.content)
+                    out.writestr(f"{unique}.zip", r.content)
         return FileResponse(
             tmp_path,
             media_type="application/zip",
