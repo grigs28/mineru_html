@@ -29,7 +29,6 @@ const S = {
 const el = {
   backendStatus: $('backendStatus'),
   fileInput: $('fileInput'),
-  dropZone: $('dropZone'),
   taskList: $('taskList'),
   taskCount: $('taskCount'),
   sourceTitle: $('sourceTitle'),
@@ -52,8 +51,9 @@ const el = {
   logoutBtn: $('logoutBtn'),
   sidebarToggle: $('sidebarToggle'),
   appRoot: document.querySelector('.app'),
-  navWorkspace: $('navWorkspace'),
-  navFiles: $('navFiles'),
+  taskUploadBtn: $('taskUploadBtn'),
+  taskFilesBtn: $('taskFilesBtn'),
+  fullscreenBtn: $('fullscreenBtn'),
   fileDrawer: $('fileDrawer'),
   drawerMask: $('drawerMask'),
   fileSearch: $('fileSearch'),
@@ -315,8 +315,8 @@ function uploadFiles(fileList) {
 }
 
 function bindDropTargets() {
-  const targets = [el.leftPane, el.dropZone].filter(Boolean)
-  const setActive = (active) => el.dropZone?.classList.toggle('dragover', active)
+  const targets = [el.leftPane].filter(Boolean)
+  const setActive = (active) => el.leftPane?.classList.toggle('dragover', active)
   for (const target of targets) {
     target.addEventListener('dragover', (e) => {
       e.preventDefault()
@@ -624,7 +624,6 @@ function switchTab(tab) {
 
 function bindEvents() {
   el.fileInput.addEventListener('change', () => uploadFiles(el.fileInput.files))
-  el.dropZone.addEventListener('click', () => el.fileInput.click())
   bindDropTargets()
   el.pdfScroll.addEventListener('scroll', onPdfScroll, { passive: true })
   el.mdView.addEventListener('scroll', onRightScroll, { passive: true })
@@ -666,16 +665,10 @@ function bindEvents() {
   })
   el.taskDeleteSelected.addEventListener('click', deleteSelectedTasks)
   el.taskClearAll.addEventListener('click', clearAllTasks)
-  el.navWorkspace.addEventListener('click', () => {
-    el.navWorkspace.classList.add('active')
-    el.navFiles.classList.remove('active')
-    closeDrawer()
-  })
-  el.navFiles.addEventListener('click', () => {
-    el.navFiles.classList.add('active')
-    el.navWorkspace.classList.remove('active')
-    openDrawer()
-  })
+  el.taskUploadBtn.addEventListener('click', () => el.fileInput.click())
+  el.taskFilesBtn.addEventListener('click', () => openDrawer())
+  el.fullscreenBtn.addEventListener('click', toggleFullscreen)
+  document.addEventListener('fullscreenchange', updateFullscreenButton)
   el.drawerMask.addEventListener('click', closeDrawer)
   el.fileClose.addEventListener('click', closeDrawer)
   el.fileRefresh.addEventListener('click', () => renderFileList())
@@ -755,8 +748,20 @@ function openDrawer() {
 
 function closeDrawer() {
   el.fileDrawer.classList.add('hidden')
-  el.navWorkspace.classList.add('active')
-  el.navFiles.classList.remove('active')
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen?.()
+  } else {
+    document.documentElement.requestFullscreen?.()
+  }
+}
+
+function updateFullscreenButton() {
+  const active = Boolean(document.fullscreenElement)
+  el.fullscreenBtn.title = active ? '退出全屏' : '全屏'
+  el.fullscreenBtn.setAttribute('aria-pressed', active ? 'true' : 'false')
 }
 
 function renderFileList() {

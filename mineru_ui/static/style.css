@@ -577,3 +577,12 @@ body[data-theme="dark"] .pane-head { background: rgba(20, 29, 44, 0.86); }
 }
 .upload-status.error { border-color: rgba(255, 130, 122, 0.5); background: rgba(255, 130, 122, 0.08); }
 .upload-status.done { border-color: rgba(76, 195, 138, 0.5); background: rgba(76, 195, 138, 0.08); }
+
+
+/* 左栏拖拽落点高亮 */
+.left-pane.dragover {
+  outline: 2px dashed var(--primary);
+  outline-offset: -6px;
+  background-image: linear-gradient(rgba(91, 157, 255, 0.08), rgba(91, 157, 255, 0.08));
+}
+#fullscreenBtn svg { width: 17px; height: 17px; }
