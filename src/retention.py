@@ -154,18 +154,22 @@ def plan_output_cleanup(
     dirs.sort(key=lambda item: item["mtime"])
     delete_dirs = [item for item in dirs if item["mtime"] < output_deadline]
     remaining = [item for item in dirs if item not in delete_dirs]
-    total = sum(item["size"] for item in delete_dirs)
+    delete_bytes = sum(item["size"] for item in delete_dirs)
+    kept_bytes = 0
     for item in remaining:
-        if total + item["size"] <= max_bytes:
-            total += item["size"]
+        if kept_bytes + item["size"] <= max_bytes:
+            kept_bytes += item["size"]
             continue
         delete_dirs.append(item)
-        total += item["size"]
+        delete_bytes += item["size"]
+    files_bytes = sum(item["size"] for item in files)
 
     return {
         "dirs": delete_dirs,
         "files": files,
-        "total_bytes": total,
+        "delete_bytes": delete_bytes + files_bytes,
+        "kept_bytes": kept_bytes,
+        "usage_bytes": delete_bytes + files_bytes + kept_bytes,
         "skipped": skipped,
     }
 
@@ -198,7 +202,8 @@ def run_cleanup(output_dir: str | Path, task_manager, base_dir: str | Path, dry_
         "deleted_dirs": deleted_dirs if not dry_run else [item["name"] for item in plan["dirs"]],
         "deleted_files": deleted_files if not dry_run else [item["name"] for item in plan["files"]],
         "skipped_active": plan["skipped"],
-        "released_bytes": released if not dry_run else plan["total_bytes"],
+        "released_bytes": released if not dry_run else plan["delete_bytes"],
+        "usage_bytes": plan["usage_bytes"],
     }
     logger.info(f"[retention] {report}")
     return report

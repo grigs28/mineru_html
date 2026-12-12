@@ -81,12 +81,13 @@ def test_external_task_upstream_and_delete(monkeypatch, tmp_path):
     import mineru_ui.app as ui
 
     monkeypatch.setattr(ui, "STATE", {})
-    assert ui._require_upstream("external-task-id") == "external-task-id"
+    external_id = "c760409e-4608-4ac2-9b9e-4b34f82a816a"
+    assert ui._require_upstream(external_id) == external_id
 
     client = TestClient(ui.app)
-    r = client.delete("/api/task/external-task-id")
+    r = client.delete(f"/api/task/{external_id}")
     assert r.status_code == 403
-    r = client.post("/api/task/external-task-id/retry")
+    r = client.post(f"/api/task/{external_id}/retry")
     assert r.status_code == 403
 
 
@@ -97,3 +98,16 @@ def test_local_settings_clamp(monkeypatch, tmp_path):
     assert ui._save_local_settings({"local_task_days": 0})["local_task_days"] == 1
     assert ui._save_local_settings({"local_task_days": "bad"})["local_task_days"] == 1
     assert ui._save_local_settings({"local_task_days": 45})["local_task_days"] == 45
+
+
+def test_external_task_id_validation(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "STATE", {})
+    good = "c760409e-4608-4ac2-9b9e-4b34f82a816a"
+    assert ui._require_upstream(good) == good
+    for bad in ("../etc", "abc", "a/b", "id?x=1", "%2Fetc"):
+        with pytest.raises(HTTPException):
+            ui._require_upstream(bad)

@@ -10,6 +10,7 @@ import json
 from contextlib import asynccontextmanager
 import mimetypes
 import os
+import re
 import tempfile
 import threading
 import time
@@ -34,7 +35,8 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.38")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.39")
+EXTERNAL_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{32}$")
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -127,6 +129,12 @@ def _save_state() -> None:
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(STATE_FILE)
+
+
+def _public_result_path(data: dict) -> dict:
+    if isinstance(data, dict) and data.get("result_path"):
+        data["result_path"] = _rel_output_path(data["result_path"])
+    return data
 
 
 def _rel_output_path(result_path: str) -> str:
@@ -403,7 +411,7 @@ async def _merged_task(meta: dict, client: httpx.AsyncClient) -> dict:
             data["size"] = meta.get("size")
             data["source_available"] = item["source_available"]
             data["created_at"] = meta.get("created_at")
-            return data
+            return _public_result_path(data)
         item.update({"status": "lost", "progress": 0, "message": "MinerU 上找不到该任务", "queued": False, "queue_position": None})
         return item
     except Exception:
@@ -428,7 +436,7 @@ async def list_tasks():
             tid = task.get("task_id")
             if not tid or tid in known_upstreams:
                 continue
-            item = dict(task)
+            item = _public_result_path(dict(task))
             item["external"] = True
             item["source_available"] = False
             out.append(item)
@@ -438,12 +446,14 @@ async def list_tasks():
 async def _merged_status(local_id: str) -> dict:
     meta = STATE.get(local_id)
     if not meta:
+        if not EXTERNAL_ID_RE.match(local_id or ""):
+            raise HTTPException(status_code=400, detail="非法任务 id")
         # 外部 API 任务：直接只读查询 71
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
-            r = await client.get(f"{MINERU_API}/api/task/{local_id}")
+            r = await client.get(f"{MINERU_API}/api/task/{quote(local_id, safe='')}")
         if r.status_code != 200:
             raise HTTPException(status_code=404, detail="任务不存在")
-        data = r.json()
+        data = _public_result_path(r.json())
         data["task_id"] = local_id
         data["external"] = True
         data["source_available"] = False
@@ -479,7 +489,9 @@ async def task_source(task_id: str):
 
 def _require_upstream(task_id: str) -> str:
     if task_id not in STATE:
-        # 外部 API 任务：task_id 本身就是 71 的任务 id
+        # 外部 API 任务：只接受严格 UUID 形状，避免用任意前缀访问引擎任务/目录
+        if not EXTERNAL_ID_RE.match(task_id or ""):
+            raise HTTPException(status_code=400, detail="非法任务 id")
         return task_id
     upstream = _upstream_id(task_id)
     if not upstream:
@@ -491,7 +503,7 @@ def _require_upstream(task_id: str) -> str:
 async def task_markdown(task_id: str):
     upstream = _require_upstream(task_id)
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-        r = await client.get(f"{MINERU_API}/api/task/{upstream}/markdown")
+        r = await client.get(f"{MINERU_API}/api/task/{quote(upstream, safe='')}/markdown")
     return Response(content=r.content, media_type=r.headers.get("content-type", "application/json"), status_code=r.status_code)
 
 
