@@ -22,6 +22,7 @@ const S = {
   jsonText: '',
   tab: 'md',
   fileSelected: new Set(),
+  taskSelected: new Set(),
   pollTimer: null,
 }
 
@@ -60,6 +61,9 @@ const el = {
   fileUploadBtn: $('fileUploadBtn'),
   fileClose: $('fileClose'),
   fileList: $('fileList'),
+  taskSelectAll: $('taskSelectAll'),
+  taskDeleteSelected: $('taskDeleteSelected'),
+  taskClearAll: $('taskClearAll'),
   fileSelectAll: $('fileSelectAll'),
   fileSelectionInfo: $('fileSelectionInfo'),
   fileBatchDownload: $('fileBatchDownload'),
@@ -73,7 +77,7 @@ const STATUS_TEXT = {
   processing: '解析中',
   completed: '完成',
   failed: '失败',
-  lost: '丢失',
+  lost: '已丢失',
   unreachable: '不可达',
 }
 
@@ -111,6 +115,17 @@ async function refreshTasks() {
 }
 
 function renderTasks() {
+  const ids = new Set(S.tasks.map((t) => t.task_id))
+  for (const id of [...S.taskSelected]) {
+    if (!ids.has(id)) S.taskSelected.delete(id)
+  }
+  const allSelected = S.tasks.length > 0 && S.tasks.every((t) => S.taskSelected.has(t.task_id))
+  const someSelected = S.tasks.some((t) => S.taskSelected.has(t.task_id))
+  if (el.taskSelectAll) {
+    el.taskSelectAll.checked = allSelected
+    el.taskSelectAll.indeterminate = !allSelected && someSelected
+  }
+  if (el.taskDeleteSelected) el.taskDeleteSelected.disabled = S.taskSelected.size === 0
   el.taskCount.textContent = String(S.tasks.length)
   if (!S.tasks.length) {
     el.taskList.innerHTML = '<div class="empty">还没有任务</div>'
@@ -124,17 +139,73 @@ function renderTasks() {
     const status = task.status || 'pending'
     const label = STATUS_TEXT[status] || status
     const queueInfo = task.queued && task.queue_position ? ` · 第 ${task.queue_position} 位` : ''
+    const reason = (status === 'lost' || status === 'unreachable')
+      ? '<div class="task-reason">MinerU 上已找不到该任务，可删除</div>'
+      : ''
     item.innerHTML = DOMPurify.sanitize(`
-      <div class="task-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
-      <div class="task-meta">
-        <span>${formatSize(task.size)}${queueInfo}</span>
-        <span class="badge ${escapeHtml(status)}">${escapeHtml(label)}</span>
+      <input type="checkbox" class="task-check" ${S.taskSelected.has(task.task_id) ? 'checked' : ''} title="选择任务">
+      <div class="task-main">
+        <div class="task-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
+        <div class="task-meta">
+          <span class="task-size">${formatSize(task.size)}${queueInfo}</span>
+          <span class="badge ${escapeHtml(status)}" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+        </div>
+        ${reason}
+        <div class="progress-bar"><i style="width:${Number(task.progress) || 0}%"></i></div>
       </div>
-      <div class="progress-bar"><i style="width:${Number(task.progress) || 0}%"></i></div>
+      <button class="task-del" type="button" title="删除任务">
+        <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
+      </button>
     `)
+    item.querySelector('.task-check').addEventListener('click', (e) => e.stopPropagation())
+    item.querySelector('.task-check').addEventListener('change', (e) => {
+      if (e.target.checked) S.taskSelected.add(task.task_id)
+      else S.taskSelected.delete(task.task_id)
+      renderTasks()
+    })
+    item.querySelector('.task-del').addEventListener('click', async (e) => {
+      e.stopPropagation()
+      if (!confirm(`删除「${task.filename || task.task_id}」？仅移除本 UI 的记录与源文件。`)) return
+      try {
+        await fetch(`/api/task/${task.task_id}`, { method: 'DELETE' })
+        S.taskSelected.delete(task.task_id)
+        await refreshTasks()
+        if (S.selected === task.task_id) {
+          S.selected = null
+          clearPdf('选择左侧任务，或上传文件开始解析')
+        }
+      } catch (err) {
+        alert(`删除失败：${err.message}`)
+      }
+    })
     item.addEventListener('click', () => selectTask(task.task_id))
     el.taskList.appendChild(item)
   }
+}
+
+async function deleteSelectedTasks() {
+  const ids = [...S.taskSelected]
+  if (!ids.length) return
+  if (!confirm(`删除选中的 ${ids.length} 个任务记录？`)) return
+  for (const id of ids) {
+    try { await fetch(`/api/task/${id}`, { method: 'DELETE' }) } catch (e) { /* continue */ }
+  }
+  S.taskSelected.clear()
+  await refreshTasks()
+}
+
+async function clearAllTasks() {
+  const ids = S.tasks.map((t) => t.task_id)
+  if (!ids.length) return
+  if (!confirm(`清空全部 ${ids.length} 个任务记录？仅移除本 UI 的记录与源文件。`)) return
+  for (const id of ids) {
+    try { await fetch(`/api/task/${id}`, { method: 'DELETE' }) } catch (e) { /* continue */ }
+  }
+  S.taskSelected.clear()
+  S.fileSelected.clear()
+  S.selected = null
+  clearPdf('选择左侧任务，或上传文件开始解析')
+  await refreshTasks()
 }
 
 function escapeHtml(value) {
@@ -501,6 +572,13 @@ function bindEvents() {
   el.sidebarToggle.addEventListener('click', () => {
     applySidebar(!el.appRoot.classList.contains('sidebar-collapsed'))
   })
+  el.taskSelectAll.addEventListener('change', () => {
+    if (el.taskSelectAll.checked) S.tasks.forEach((t) => S.taskSelected.add(t.task_id))
+    else S.taskSelected.clear()
+    renderTasks()
+  })
+  el.taskDeleteSelected.addEventListener('click', deleteSelectedTasks)
+  el.taskClearAll.addEventListener('click', clearAllTasks)
   el.navWorkspace.addEventListener('click', () => {
     el.navWorkspace.classList.add('active')
     el.navFiles.classList.remove('active')

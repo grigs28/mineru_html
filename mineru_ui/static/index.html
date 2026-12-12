@@ -43,8 +43,19 @@
           <p class="muted">点击这里选择文件</p>
         </div>
         <div class="list-head">
-          <span>任务队列</span>
-          <span id="taskCount" class="muted">0</span>
+          <label class="queue-select" title="全选 / 取消全选">
+            <input type="checkbox" id="taskSelectAll">
+            <span>任务队列</span>
+          </label>
+          <span id="taskCount" class="queue-count">0</span>
+          <div class="queue-tools">
+            <button class="icon-btn" id="taskDeleteSelected" type="button" title="删除选中任务" disabled>
+              <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
+            </button>
+            <button class="icon-btn" id="taskClearAll" type="button" title="清空全部任务记录">
+              <svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="m7 7 1 13h8l1-13"/></svg>
+            </button>
+          </div>
         </div>
         <div id="taskList" class="task-list"></div>
       </div>
