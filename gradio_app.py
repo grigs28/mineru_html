@@ -1760,11 +1760,15 @@ async def find_pdf(q: str):
 
 # 新增的任务管理API端点
 @app.post("/api/upload_with_progress")
-async def upload_with_progress(files: List[UploadFile] = File(...), source: str = Form("api")):
+async def upload_with_progress(files: List[UploadFile] = File(...), source: str = Form("api"), tier: str = Form("standard")):
     """上传文件并创建后台处理任务，支持进度条
 
     source: 任务来源标记（UI 传 "ui"，外部调用方不传默认 "api"），v0.9.2 双道并发用
+    tier: 解析档位，standard（默认，质量高）/ flash（快速预览）
     """
+    tier = (tier or "standard").strip().lower()
+    if tier not in {"flash", "basic", "standard", "advanced"}:
+        return JSONResponse(status_code=400, content={"error": f"不支持的解析档位: {tier}"})
     try:
         task_ids = []
         
@@ -1797,6 +1801,7 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
                 with open(output_path, "wb") as f:
                     f.write(content)
                 task_manager.tasks[task_id].size = len(content)  # v0.9.5: 记录文件大小
+                task_manager.tasks[task_id].tier = tier
 
                 # 重置任务状态为PENDING并加入队列
                 task_manager.update_task_status(task_id, TaskStatus.PENDING, 10, "文件重新上传完成")
@@ -1813,6 +1818,7 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
                 with open(output_path, "wb") as f:
                     f.write(content)
                 task_manager.tasks[task_id].size = len(content)  # v0.9.5: 记录文件大小
+                task_manager.tasks[task_id].tier = tier
 
                 # 更新任务状态为已上传
                 task_manager.update_task_status(task_id, TaskStatus.PENDING, 10, "文件上传完成")

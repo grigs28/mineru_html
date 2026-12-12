@@ -111,3 +111,36 @@ def test_parse_pdf_fails_closed_when_sdk_import_broken(monkeypatch, tmp_path):
                 url=None,
             )
         )
+
+
+def test_parse_pdf_444_uses_requested_tier(monkeypatch, tmp_path):
+    src = tmp_path / "sample.pdf"
+    src.write_bytes(b"%PDF-1.4 test")
+    calls = {}
+
+    async def fake_parse(path, *, tier, ocr_mode, page_range):
+        calls["tier"] = tier
+        return FakeResult()
+
+    monkeypatch.setattr(pp, "MINERU4", True)
+    monkeypatch.setattr(pp, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(pp, "mineru4_parse_async", fake_parse, raising=False)
+    monkeypatch.setattr(pp, "FileBasedDataWriter", FakeWriter, raising=False)
+    monkeypatch.setattr(control, "get_control_service", lambda: None)
+
+    asyncio.run(
+        pp.parse_pdf(
+            doc_path=str(src),
+            output_dir=str(tmp_path / "out"),
+            end_page_id=99999,
+            is_ocr=False,
+            formula_enable=True,
+            table_enable=True,
+            language="ch",
+            backend="vlm-engine",
+            url=None,
+            tier="flash",
+        )
+    )
+
+    assert calls["tier"] == "flash"

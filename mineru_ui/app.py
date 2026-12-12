@@ -32,7 +32,8 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.33")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.34")
+ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
@@ -179,7 +180,7 @@ async def _submit_one(local_id: str) -> None:
             resp = await client.post(
                 f"{MINERU_API}/api/upload_with_progress",
                 files={"files": (meta.get("filename") or local_id, content, "application/octet-stream")},
-                data={"source": "api"},
+                data={"source": "api", "tier": meta.get("tier") or "standard"},
             )
         if resp.status_code == 200:
             task_ids = resp.json().get("task_ids") or []
@@ -238,7 +239,10 @@ async def version():
 
 
 @app.post("/api/upload")
-async def upload(files: list[UploadFile] = File(...), source: str = Form("api")):
+async def upload(files: list[UploadFile] = File(...), source: str = Form("api"), tier: str = Form("standard")):
+    tier = (tier or "standard").strip().lower()
+    if tier not in ALLOWED_TIERS:
+        raise HTTPException(status_code=400, detail=f"不支持的解析档位: {tier}")
     created = []
     for f in files:
         suffix = Path(f.filename or "").suffix.lower()
@@ -257,6 +261,7 @@ async def upload(files: list[UploadFile] = File(...), source: str = Form("api"))
             "upstream_id": None,
             "phase": "uploaded",
             "error": "",
+            "tier": tier,
         }
         STATE[local_id] = meta
         _save_state()

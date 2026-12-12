@@ -54,6 +54,7 @@ async def process_tasks_background(task_manager: TaskManager, task_ids: List[str
                     language="ch",
                     backend="vlm-engine",
                     url=None,
+                    tier=getattr(task, "tier", None),
                     progress_callback=update_progress
                 )
             

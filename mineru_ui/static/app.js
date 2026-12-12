@@ -53,6 +53,7 @@ const el = {
   appRoot: document.querySelector('.app'),
   uploadToggle: $('uploadToggle'),
   uploadPanel: $('uploadPanel'),
+  tierSelect: $('tierSelect'),
   taskFilesBtn: $('taskFilesBtn'),
   fullscreenBtn: $('fullscreenBtn'),
   fileDrawer: $('fileDrawer'),
@@ -301,6 +302,7 @@ function uploadFiles(fileList) {
   if (!files.length) return
   const form = new FormData()
   for (const f of files) form.append('files', f)
+  form.append('tier', el.tierSelect ? el.tierSelect.value : 'standard')
   showUploadStatus(`正在上传：${files[0].name}`, '正在发送文件…', 'progress')
   el.uploadElapsed.textContent = '0s'
   const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0)

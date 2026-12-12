@@ -84,7 +84,7 @@ def to_pdf(file_path):
     return tmp_file_path
 
 
-async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_callback=None):
+async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_callback=None, tier=None):
     """MinerU 4.x：parse_async + ParseResult.save，保持原有输出目录/文件名约定。"""
     from src.file.handler import safe_stem
 
@@ -99,7 +99,9 @@ async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_cal
         and 0 <= int(end_page_id) < 99999
     ):
         page_range = f"1-{int(end_page_id) + 1}"
-    tier = os.getenv("MINERU_TIER", "standard")
+    tier = (tier or os.getenv("MINERU_TIER", "standard")).strip().lower()
+    if tier not in {"flash", "basic", "standard", "advanced"}:
+        tier = "standard"
 
     async def progress_simulator():
         progress = 20
@@ -138,7 +140,7 @@ async def _parse_pdf_444(doc_path, output_dir, end_page_id, is_ocr, progress_cal
                 pass
 
 
-async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, table_enable, language, backend, url, progress_callback=None):
+async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, table_enable, language, backend, url, tier=None, progress_callback=None):
     """解析PDF文件，采用与sample文件相同的转换方法"""
     if MINERU_IMPORT_ERROR:
         # MinerU 已安装但 SDK 导入失败：明确失败，绝不空跑返回“成功”
@@ -168,7 +170,7 @@ async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, t
     try:
         if MINERU4:
             return await _parse_pdf_444(
-                doc_path, output_dir, end_page_id, is_ocr, progress_callback
+                doc_path, output_dir, end_page_id, is_ocr, progress_callback, tier=tier
             )
 
         from src.file.handler import safe_stem

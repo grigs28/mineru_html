@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.22] - 2026-12-12
+
+### ✨ 左栏解析档位（4.x Tier）
+- 左栏新增「解析档位」下拉：标准（默认）/ 极速预览 flash / 基础 basic（无 VLM）/ 高级 advanced
+- 71 `POST /api/upload_with_progress` 增加 `tier` 参数（白名单校验），任务记录/状态返回 `tier`，后台按任务档位调用 `parse_async(tier=...)`
+- 08 UI 上传时透传档位；旧调用不传仍为 standard
+- 说明：4.4.4 已无独立表格/公式开关，表格公式由档位/VLM 自动处理
+- 镜像 `mineru-ui:1.0.34`、`mineru-web:1.2.22` 部署
+
 ## [1.2.21] - 2026-12-12
 
 ### 🛡️ 块渲染统一走 DOMPurify

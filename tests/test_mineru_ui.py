@@ -62,3 +62,16 @@ def test_error_codes_are_sanitized():
     assert status == "failed"
     assert hint == ERROR_MESSAGES["upstream_rejected"]
     assert "HTTP" not in hint and "Exception" not in hint
+
+
+def test_upload_rejects_unknown_tier(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "UPLOAD_DIR", tmp_path)
+    client = TestClient(ui.app)
+    r = client.post(
+        "/api/upload",
+        files={"files": ("a.pdf", b"%PDF-1.4", "application/pdf")},
+        data={"tier": "weird"},
+    )
+    assert r.status_code == 400

@@ -29,6 +29,15 @@
         <button class="upload-cta" id="uploadToggle" type="button">
           <span class="upload-cta-icon">＋</span> 上传文件
         </button>
+        <label class="tier-row" title="标准：质量高、1–2 秒/页；快速：不走 VLM，适合预览">
+          <span>解析档位</span>
+          <select id="tierSelect" class="tier-select">
+            <option value="standard" selected>标准（默认，质量高）</option>
+            <option value="flash">极速预览（flash）</option>
+            <option value="basic">基础（无 VLM，较快）</option>
+            <option value="advanced">高级（慢，复杂版面）</option>
+          </select>
+        </label>
         <div id="uploadPanel" class="upload-panel hidden">
           <div class="upload-panel-icon">⬆</div>
           <p>拖拽 PDF / 图片到这里</p>
