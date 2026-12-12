@@ -1,6 +1,8 @@
 """parse_pdf 与控制面的接线测试（不加载真实模型）。"""
 import asyncio
 
+import pytest
+
 import src.file.pdf_processor as pdf_processor
 
 
@@ -90,8 +92,6 @@ def test_parse_pdf_does_not_call_after_when_control_rejects(monkeypatch, tmp_pat
 
 def test_parse_pdf_propagates_control_not_ready(monkeypatch, tmp_path):
     """严格模式下控制面拒绝必须抛 ControlNotReady，不能被吞成 None。"""
-    import pytest
-
     from src.control.service import ControlNotReady
 
     service = RecordingService(reject=True)

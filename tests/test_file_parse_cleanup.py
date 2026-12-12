@@ -1,4 +1,6 @@
 """/file_parse 请求目录回收与日志注入防护测试。"""
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 import gradio_app

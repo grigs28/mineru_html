@@ -1,15 +1,19 @@
 #!/bin/bash
-# MinerU Web 单容器部署脚本（在 71 生产机的项目根目录执行）
-# 前置：mineru-base:3.4 已由 docker/mineru-base.Dockerfile 构建（DOCKER_BUILDKIT=0）
+# MinerU Web 单容器部署脚本（开发机/生产机均可；生产约定是开发机构建后 save/load）
+# 前置：mineru-base:4.4 已由 docker/mineru-base.Dockerfile 构建（DOCKER_BUILDKIT=0）
 
 set -e
 cd "$(dirname "$0")/.."
 
-# Aster OCR 控制口令牌：首次启动自动生成到 docker/.env（0600），不要提交
+# docker/.env（0600，不要提交）：控制口令牌 + 会话签名密钥
+# MINERU_CONTROL_TOKEN 必须与 Aster /etc/imagehub/agent.env 中的值一致
 if [ ! -f docker/.env ]; then
   (umask 077; printf 'MINERU_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" > docker/.env)
 elif ! grep -q '^MINERU_CONTROL_TOKEN=' docker/.env; then
   (umask 077; printf 'MINERU_CONTROL_TOKEN=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
+fi
+if ! grep -q '^SESSION_SECRET=' docker/.env; then
+  (umask 077; printf 'SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" >> docker/.env)
 fi
 chmod 600 docker/.env
 
@@ -29,6 +33,7 @@ sleep 15
 docker compose -f docker/compose.yaml ps
 
 echo ""
-echo "🌐 访问: http://<server_ip>:5555"
+echo "🌐 Phase 2：外部入口是 Aster OCR 网关 5555；MinerU 业务口仅 127.0.0.1:7860"
+echo "🔧 控制口: 127.0.0.1:5557（X-Control-Token）"
 echo "📋 日志: docker compose -f docker/compose.yaml logs -f"
 echo "🔍 显存: nvidia-smi -l 1"

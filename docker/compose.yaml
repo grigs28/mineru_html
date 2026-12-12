@@ -1,5 +1,5 @@
-# MinerU Web 单容器部署（in-process vlm-engine / vllm）
-# 前置：需先构建基础镜像 mineru-base:3.4（见 docker/mineru-base.Dockerfile）
+# MinerU Web 单容器部署（MinerU 4.4.4 + vLLM；Phase 2：Aster OCR 网关占 5555）
+# 前置：先构建 mineru-base:4.4（见 docker/mineru-base.Dockerfile）
 services:
   mineru-web:
     build:
@@ -10,17 +10,23 @@ services:
     container_name: mineru-web
     restart: unless-stopped
     ports:
-      - "5555:7860"                 # 对外 5555（宿主）→ 容器内 7860，保持不变
-      # 5556 在 71 已被 ragflow-server 占用（0.0.0.0:5556->80），改用空闲的 5557
+      # Phase 2：5555 由 Aster OCR 网关监听；MinerU 业务口只绑回环，由网关转发
+      - "127.0.0.1:7860:7860"
+      # 5556 在 71 已被 ragflow-server 占用；控制口使用 5557
       - "127.0.0.1:5557:7861"       # Aster 本机 Agent 控制口，只绑回环
     environment:
       MINERU_MODEL_SOURCE: local
-      MINERU_VIRTUAL_VRAM_SIZE: "6000"
+      # 4.4.4：小模型 ONNX CPU，VLM 用 vLLM；未设置 MINERU_VIRTUAL_VRAM_SIZE 时按实际 GPU 自动探测
+      MINERU_MODEL_SMALL_BACKEND: onnx
+      MINERU_MODEL_ONNX_DEVICE: cpu
+      MINERU_MODEL_VLM_ENGINE: vllm
       MINERU_DEVICE_MODE: cuda:0
+      # Phase 2：禁止业务请求自动加载，加载只由网关拿到租约后经 /control/load 触发
+      MINERU_CONTROL_AUTO_LOAD: "0"
       # Aster OCR 控制口令牌（写入 docker/.env，不要提交；docker-start.sh 会自动生成）
       MINERU_CONTROL_TOKEN: ${MINERU_CONTROL_TOKEN:?控制口令牌未设置}
-      # yz-login 统一登录（v0.9.1）：会话签名密钥（生产固定值，防止重启后会话失效）
-      SESSION_SECRET: "mineru-web-sess-71-prod"
+      # yz-login 统一登录（v0.9.1）：会话签名密钥，从 docker/.env 注入，不要写进仓库
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET 未设置}
       YZ_APP_ID: "15"
       TZ: Asia/Shanghai   # 容器时区（默认 UTC，比北京时间慢 8 小时）
     # vllm 要求共享内存 / ipc
@@ -45,6 +51,6 @@ services:
       test: ["CMD-SHELL", "curl -f http://localhost:7860/ || exit 1"]
       interval: 30s
       timeout: 10s
-      # vllm 首次加载模型耗时较长，宽限启动期
-      start_period: 180s
+      # 4.x vllm 首次加载模型耗时较长，宽限启动期
+      start_period: 240s
       retries: 3

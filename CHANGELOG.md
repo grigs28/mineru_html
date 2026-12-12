@@ -1,5 +1,30 @@
 # 更新日志
 
+## [1.0.0] - 2026-12-11
+
+### 🚀 升级 MinerU 4.4.4
+- 基础镜像 `mineru-base:4.4`：mineru **4.4.4** + vllm **0.30.0**（CUDA 13）
+- 小模型 **ONNX CPU**（`MINERU_MODEL_SMALL_BACKEND=onnx`），VLM 用 **vLLM**；默认 `standard` 档
+- 解析改用 4.x SDK：`mineru.parser.parse_async` + `ParseResult.save(FileBasedDataWriter)`，保留原有 markdown/图片目录约定（`markdown.md` 重命名为 `<file_name>.md`）
+- 控制面新增 `MinerU444Backend`：`get_vlm_predictor` / `ModelSingleton` 预加载，sleep/wake 优先，`shutdown_cached_models` 兜底；保留 is_sleeping 守卫与 fail-closed 显存校验
+- 4.x 引擎探测兼容原生异步句柄 `AsyncVlmPredictor._runtime_handle`，sleep/wake 能真正命中 vLLM 引擎
+- 预加载与解析统一缓存键：给 `ModelSingleton.get_model` 打幂等补丁注入 `enable_sleep_mode=True`，并传相同的 `max_concurrency`，避免解析时再建第二个引擎（显存翻倍/OOM）
+- 4.x 已安装但 SDK 导入失败时 fail closed（不再回退 3.x 空跑并伪装成功）；`end_page_id < 0` 按全部页处理
+- `is_sleeping` 探针加超时（0.1–30s）：探针超时/异常时不重复 sleep，直接走 bounded shutdown，避免 unload 被挂住
+- 基础镜像 vLLM 0.30 改用 Docker Hub（daocloud 的 0.30.0 返回 unauthorized）；`/file_parse` 临时文件保留原后缀，4.x 可正确识别图片
+- 基础镜像支持 `--build-arg EXTRA_CA_CERT_B64=<base64 CA>` 注入构建网络 CA（开发机出口经 TLS 代理时用）；pip 安装回源 `pypi.org`（阿里云镜像只同步到 4.4.3，缺 4.4.4）
+- 基础镜像 pip 去掉 `-U`，避免把 vllm 0.30 镜像内按 ABI 编译的 torch/torchvision 升级导致 vllm 导入失败
+- Web 镜像依赖与 vllm 0.30 对齐：fastapi 0.136.3 / starlette 1.6.0 / uvicorn 0.53.0 / python-multipart 0.0.32 / loguru 0.7.3 / click 8.5.0，构建后执行 `pip check`
+- `SESSION_SECRET` 改为从 `docker/.env` 注入（`docker-start.sh` 自动生成并保持 0600），不再明文写在 compose
+- compose 注释修正：4.4.4 仍会读取 `MINERU_VIRTUAL_VRAM_SIZE`，未设置时按实际 GPU 自动探测
+- compose 切到 Phase 2：`127.0.0.1:7860:7860`、`127.0.0.1:5557:7861`、`MINERU_CONTROL_AUTO_LOAD=0`
+- 兼容 3.4.5/4.x 的版本感知导入；本地无 MinerU 时仍可降级启动
+- 严格让卡：控制面未加载/加载失败时，`parse_pdf` 抛出 `ControlNotReady`，`/file_parse` 返回 `503 {"ok":false,"error":"control_unloaded"}`，不再返回示例 Markdown 冒充成功；控制口关闭斜杠重定向（不返回 3xx），注释端口修正为 5557
+- `/file_parse`：忽略客户端 `output_dir`，每次请求在 `MINERU_FILE_PARSE_OUTPUT_ROOT`（默认 `./output`）下创建独立 `file_parse_<uuid>` 子目录；`parse_method` 白名单；临时文件名服务端 uuid 生成，失败路径也清理；输出路径固定 `vlm` 并做 containment；`parsed_dirs` 再次校验在输出根内；glob 转义；ZIP/JSON 改用 `parse_pdf` 返回的实际输出目录，修复返回示例内容的问题
+- `/file_parse`：先按文件名校验 `parse_method` 与全部文件后缀（不预读内容），再创建 per-request 目录；上传内容逐个读取、写临时文件后立即释放，避免整批请求体驻留内存；响应生成后统一 `rmtree` 回收；客户端 `output_dir` 日志改用截断 `repr`，防换行/控制字符日志注入
+- `replace_image_with_base64` 只读取输出目录内的普通文件，拒绝绝对路径与 `../` 穿越，修复任意文件读
+- 新增 4.x 后端/解析/路径/ZIP/图片读取/请求目录回收/严格模式错误传播测试（103 passed）
+
 ## [0.10.9] - 2026-12-12
 
 ### 🛡️ 严格让卡返回明确失败
