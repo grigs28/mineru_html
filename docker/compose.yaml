@@ -48,7 +48,7 @@ services:
               device_ids: ["0"]
               capabilities: [gpu]
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:7860/ || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:7860/api/version || exit 1"]
       interval: 30s
       timeout: 10s
       # 4.x vllm 首次加载模型耗时较长，宽限启动期

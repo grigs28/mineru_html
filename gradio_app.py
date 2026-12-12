@@ -180,6 +180,11 @@ def _project_version() -> str:
         pass
     return "0.0.0"
 
+
+def _headless_enabled() -> bool:
+    """MINERU_HEADLESS=1 时不提供自带 web（UI 在 08），只保留 API 与控制面。"""
+    return os.getenv("MINERU_HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"}
+
 app = FastAPI(title="MinerU Web Interface", version=_project_version(), lifespan=_lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
@@ -188,8 +193,9 @@ static_dir = os.path.join(os.path.dirname(__file__), "static")
 if not os.path.exists(static_dir):
     os.makedirs(static_dir, exist_ok=True)
 
-# 挂载静态文件
-app.mount("/static", StaticFiles(directory=static_dir), name="static")
+# 挂载静态文件（headless 模式只保留 API，不提供自带 web）
+if not _headless_enabled():
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 
 
@@ -467,6 +473,9 @@ async def read_root(request: Request, ticket: str = ""):
     v0.9.3: yz-login 按注册的应用 URL 跳回根路径（/?ticket=xxx），
     根路径也要处理 ticket，转发给回调逻辑验票。
     """
+    if _headless_enabled():
+        # 生产：UI 在 08，本服务只作 API 引擎
+        return JSONResponse(status_code=404, content={"ok": False, "error": "ui_disabled"})
     from src.auth import verify_session_cookie, login_redirect_url, SESSION_COOKIE
     if ticket:
         return await yz_login_callback(ticket)

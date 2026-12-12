@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.1.0] - 2026-12-12
+
+### ✨ Headless 引擎模式（UI 迁到 08）
+- 新增 `MINERU_HEADLESS=1`：不挂载 `static/`、`GET /` 返回 `404 {"ok":false,"error":"ui_disabled"}`；`/api/*`、`/file_parse`、控制口不变
+- 健康检查统一改为 `GET /api/version`（Dockerfile 与 compose），不再依赖 UI 首页
+- 新增 headless 回归测试（112 passed）
+
 ## [1.0.2] - 2026-12-12
 
 ### 🛡️ 引擎指纹改为“加载前后差集”

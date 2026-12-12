@@ -35,7 +35,7 @@ EXPOSE 7860 7861
 
 # start-period 拉长：vllm 首次加载模型耗时较长
 HEALTHCHECK --interval=30s --timeout=10s --start-period=240s --retries=3 \
-    CMD curl -f http://localhost:7860/ || exit 1
+    CMD curl -f http://localhost:7860/api/version || exit 1
 
 # base 镜像 ENTRYPOINT 会注入 MINERU_MODEL_SOURCE=local 后 exec "$@"
 # 启动本仓库 FastAPI 入口；4.x 引擎选择由 MINERU_MODEL_VLM_ENGINE / tier 决定
