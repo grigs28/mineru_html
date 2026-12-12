@@ -157,6 +157,7 @@ async def _run_on_main_loop(coro):
 
 
 _RETENTION_BASE = os.getenv("MINERU_RETENTION_DIR", "./config")
+_RETENTION_INTERVAL_S = int(os.getenv("MINERU_RETENTION_INTERVAL_S", "86400"))
 
 
 async def _retention_loop():
@@ -169,7 +170,7 @@ async def _retention_loop():
             await asyncio.to_thread(run_cleanup, "./output", task_manager, _RETENTION_BASE, False)
         except Exception as exc:
             logger.warning(f"生命周期清理失败: {exc}")
-        await asyncio.sleep(3600)
+        await asyncio.sleep(_RETENTION_INTERVAL_S)
 
 
 @asynccontextmanager

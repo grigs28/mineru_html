@@ -35,7 +35,8 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.39")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.40")
+LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
 EXTERNAL_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{32}$")
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
@@ -273,7 +274,7 @@ async def _local_retention_loop() -> None:
             await _prune_local_tasks()
         except Exception as exc:
             logger.warning(f"本机任务清理失败: {exc}")
-        await asyncio.sleep(3600)
+        await asyncio.sleep(LOCAL_RETENTION_INTERVAL_S)
 
 
 async def _submit_worker() -> None:
