@@ -21,3 +21,10 @@ def test_asset_rejects_traversal_and_bad_ext():
     assert r.status_code == 400
     r = client.get("/api/task/x/asset", params={"path": "evil.exe"})
     assert r.status_code == 400
+
+
+def test_batch_download_rejects_empty_and_too_many():
+    client = TestClient(app)
+    assert client.get("/api/download", params={"task_ids": ""}).status_code == 400
+    too_many = ",".join(f"t{i}" for i in range(51))
+    assert client.get("/api/download", params={"task_ids": too_many}).status_code == 400
