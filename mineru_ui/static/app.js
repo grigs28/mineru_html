@@ -21,6 +21,7 @@ const S = {
   mdFallback: '',
   jsonText: '',
   tab: 'md',
+  fileSelected: new Set(),
   pollTimer: null,
 }
 
@@ -59,6 +60,9 @@ const el = {
   fileUploadBtn: $('fileUploadBtn'),
   fileClose: $('fileClose'),
   fileList: $('fileList'),
+  fileSelectAll: $('fileSelectAll'),
+  fileSelectionInfo: $('fileSelectionInfo'),
+  fileBatchDownload: $('fileBatchDownload'),
   engineUrl: $('engineUrl'),
   uiVersionModal: $('uiVersionModal'),
 }
@@ -512,6 +516,18 @@ function bindEvents() {
   el.fileRefresh.addEventListener('click', () => renderFileList())
   el.fileSearch.addEventListener('input', () => renderFileList())
   el.fileUploadBtn.addEventListener('click', () => el.fileInput.click())
+  el.fileSelectAll.addEventListener('change', () => {
+    const keyword = (el.fileSearch.value || '').trim().toLowerCase()
+    const rows = S.tasks.filter((t) => !keyword || String(t.filename || '').toLowerCase().includes(keyword))
+    if (el.fileSelectAll.checked) rows.forEach((t) => S.fileSelected.add(t.task_id))
+    else rows.forEach((t) => S.fileSelected.delete(t.task_id))
+    renderFileList()
+  })
+  el.fileBatchDownload.addEventListener('click', () => {
+    const ids = [...S.fileSelected]
+    if (!ids.length) return
+    window.open(`/api/download?task_ids=${encodeURIComponent(ids.join(','))}`, '_blank')
+  })
   el.themeToggle.addEventListener('click', () => {
     const dark = document.body.dataset.theme === 'dark'
     applyTheme(dark ? 'light' : 'dark')
@@ -582,6 +598,16 @@ function renderFileList() {
   const keyword = (el.fileSearch.value || '').trim().toLowerCase()
   el.fileList.innerHTML = ''
   const rows = S.tasks.filter((t) => !keyword || String(t.filename || '').toLowerCase().includes(keyword))
+  const existingIds = new Set(S.tasks.map((t) => t.task_id))
+  for (const id of [...S.fileSelected]) {
+    if (!existingIds.has(id)) S.fileSelected.delete(id)
+  }
+  const allSelected = rows.length > 0 && rows.every((t) => S.fileSelected.has(t.task_id))
+  const someSelected = rows.some((t) => S.fileSelected.has(t.task_id))
+  el.fileSelectAll.checked = allSelected
+  el.fileSelectAll.indeterminate = !allSelected && someSelected
+  el.fileSelectionInfo.textContent = `已选 ${S.fileSelected.size}`
+  el.fileBatchDownload.disabled = S.fileSelected.size === 0
   if (!rows.length) {
     el.fileList.innerHTML = '<div class="empty">没有文件</div>'
     return
@@ -592,7 +618,9 @@ function renderFileList() {
     row.className = 'file-row'
     const status = task.status || 'pending'
     const label = STATUS_TEXT[status] || status
+    const checked = S.fileSelected.has(task.task_id)
     row.innerHTML = DOMPurify.sanitize(`
+      <input type="checkbox" class="file-check" ${checked ? 'checked' : ''}>
       <div class="file-row-main">
         <div class="file-row-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
         <div class="file-row-meta">
@@ -607,6 +635,15 @@ function renderFileList() {
         <button class="mini-btn danger" data-action="delete">删除</button>
       </div>
     `)
+    row.querySelector('.file-check').addEventListener('change', (e) => {
+      if (e.target.checked) S.fileSelected.add(task.task_id)
+      else S.fileSelected.delete(task.task_id)
+      const all = rows.every((t) => S.fileSelected.has(t.task_id))
+      el.fileSelectAll.checked = all
+      el.fileSelectAll.indeterminate = !all && S.fileSelected.size > 0
+      el.fileSelectionInfo.textContent = `已选 ${S.fileSelected.size}`
+      el.fileBatchDownload.disabled = S.fileSelected.size === 0
+    })
     row.querySelector('[data-action="open"]').addEventListener('click', () => {
       selectTask(task.task_id)
       closeDrawer()
@@ -619,6 +656,7 @@ function renderFileList() {
       if (!confirm(`删除「${task.filename || task.task_id}」？仅移除本 UI 的记录与源文件。`)) return
       try {
         await fetch(`/api/task/${task.task_id}`, { method: 'DELETE' })
+        S.fileSelected.delete(task.task_id)
         await refreshTasks()
         renderFileList()
         if (S.selected === task.task_id) {

@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import mimetypes
 import os
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -25,7 +27,7 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.11")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.12")
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
 
@@ -186,6 +188,65 @@ async def task_asset(task_id: str, path: str = Query(...)):
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="结果文件不存在")
     return Response(content=r.content, media_type=r.headers.get("content-type", "application/octet-stream"))
+
+
+def _safe_zip_member(name: str) -> str | None:
+    """过滤 zip 成员路径，拒绝绝对路径与 .. 穿越。"""
+    clean = str(name or "").replace("\\", "/").lstrip("/")
+    parts = [p for p in clean.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+@app.get("/api/download")
+async def batch_download(task_ids: str = Query(...)):
+    """把多个已完成任务的结果 ZIP 合并成一个下载包。"""
+    ids = [tid.strip() for tid in task_ids.split(",") if tid.strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="未选择任务")
+    if len(ids) > 50:
+        raise HTTPException(status_code=400, detail="一次最多打包 50 个任务")
+    state = _load_state()
+    used_names: set[str] = set()
+    buf = io.BytesIO()
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
+            for tid in ids:
+                meta = state.get(tid, {})
+                base = os.path.splitext(meta.get("filename") or tid)[0] or tid
+                base = "".join(ch for ch in base if ch not in '\\/:*?"<>|').strip() or tid[:8]
+                unique = base
+                suffix = 2
+                while unique in used_names:
+                    unique = f"{base}-{suffix}"
+                    suffix += 1
+                used_names.add(unique)
+                try:
+                    r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(tid)}")
+                except httpx.HTTPError as exc:
+                    out.writestr(f"{unique}/下载失败.txt", f"{exc}")
+                    continue
+                if r.status_code != 200:
+                    out.writestr(f"{unique}/下载失败.txt", f"HTTP {r.status_code}")
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(r.content)) as inner:
+                        for info in inner.infolist():
+                            if info.is_dir():
+                                continue
+                            member = _safe_zip_member(info.filename)
+                            if member is None:
+                                continue
+                            out.writestr(f"{unique}/{member}", inner.read(info))
+                except zipfile.BadZipFile:
+                    out.writestr(f"{unique}/{unique}.zip", r.content)
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=mineru-batch-{int(time.time())}.zip"},
+    )
 
 
 @app.get("/api/task/{task_id}/download")
