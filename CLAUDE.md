@@ -132,7 +132,7 @@ src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py
 
 ### MinerU 独立 UI（v1.2.0，08:5560）
 - 代码在 `mineru_ui/`（`app.py` + `static/`），不依赖 mineru 包；FastAPI 代理 71 API（默认 `http://192.168.0.71:5555`，经 Aster 网关）
-- 构建：`DOCKER_BUILDKIT=0 docker build -t mineru-ui:1.0.32 --build-arg EXTRA_CA_CERT_B64="$(base64 -w0 /etc/pki/ca-trust/source/anchors/tproxy-ca.crt)" -f mineru_ui/Dockerfile mineru_ui`
-- 运行（08）：`docker run -d --name mineru-ui --restart unless-stopped -p 0.0.0.0:5560:5560 -v /opt/mineru-ui/data:/app/data -e MINERU_API_URL=http://192.168.0.71:5555 mineru-ui:1.0.32`
+- 构建：`DOCKER_BUILDKIT=0 docker build -t mineru-ui:1.0.33 --build-arg EXTRA_CA_CERT_B64="$(base64 -w0 /etc/pki/ca-trust/source/anchors/tproxy-ca.crt)" -f mineru_ui/Dockerfile mineru_ui`
+- 运行（08）：`docker run -d --name mineru-ui --restart unless-stopped -p 0.0.0.0:5560:5560 -v /opt/mineru-ui/data:/app/data -e MINERU_API_URL=http://192.168.0.71:5555 mineru-ui:1.0.33`
 - 数据：`/app/data/tasks.json` + `uploads/`（源文件）；**不带鉴权**，生产需在 08 侧接 SSO/反向代理
 - 功能：三栏（队列/PDF/Markdown+JSON），按 `structured_content.json` 块级联动；上传超时 320s 与网关租约对齐

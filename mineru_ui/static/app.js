@@ -596,20 +596,25 @@ function rewriteRelativeImages(html) {
 function blockHtml(block) {
   const content = typeof block.content === 'string' ? block.content : ''
   const type = block.type || 'text'
+  let raw
   if (type === 'table' && content.trim()) {
-    return DOMPurify.sanitize(rewriteRelativeImages(marked.parse(content)))
-  }
-  if (block.image_source) {
+    raw = marked.parse(content)
+  } else if (block.image_source) {
     const captions = Array.isArray(block.captions)
       ? block.captions.map((c) => marked.parseInline(String(c.content || ''))).join(' ')
       : ''
-    const html = `<figure class="doc-figure" style="${figureStyle(block)}"><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
-    return DOMPurify.sanitize(html)
+    raw = `<figure class="doc-figure" style="${figureStyle(block)}"><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
+  } else if (type === 'doc_title') {
+    raw = `<h1>${marked.parseInline(content)}</h1>`
+  } else if (type === 'paragraph_title') {
+    raw = `<h2>${marked.parseInline(content)}</h2>`
+  } else if (['header', 'footer', 'page_number'].includes(type)) {
+    raw = `<div class="muted-line">${marked.parseInline(content)}</div>`
+  } else {
+    raw = marked.parse(content || '')
   }
-  if (type === 'doc_title') return `<h1>${marked.parseInline(content)}</h1>`
-  if (type === 'paragraph_title') return `<h2>${marked.parseInline(content)}</h2>`
-  if (['header', 'footer', 'page_number'].includes(type)) return `<div class="muted-line">${marked.parseInline(content)}</div>`
-  return DOMPurify.sanitize(rewriteRelativeImages(marked.parse(content || '')))
+  // 所有路径统一清洗（标题/页眉等分支也不能绕过）
+  return DOMPurify.sanitize(rewriteRelativeImages(raw))
 }
 
 function renderMarkdown() {
