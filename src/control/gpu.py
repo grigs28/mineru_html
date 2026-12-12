@@ -40,6 +40,11 @@ def track_new_engine_pid(before: Optional[set[int]]) -> None:
     global _tracked_engine_pid
     if before is None:
         return
+    # 身份校验：本容器必须确有存活的 VLLM::EngineCore 子进程。
+    # 跨 PID namespace 无法把 NVML 的 host PID 映射回容器 PID，
+    # 因此用“加载期间新出现 + 本容器引擎子进程存在”双重条件收敛误认。
+    if not engine_process_present():
+        return
     procs = _all_gpu_processes()
     if procs is None:
         return

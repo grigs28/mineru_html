@@ -278,7 +278,8 @@ class ControlService:
                 )
 
             load_ms = int(load_ms if load_ms is not None else (time.monotonic() - started) * 1000)
-            gpu = self._safe_measure_gpu(auto_track=True)
+            # 指纹已由后端在预加载后用差集记录；这里不再用“最大进程”兜底
+            gpu = self._safe_measure_gpu(auto_track=False)
             self.update_cached(gpu_mem_mb=gpu, engine_present=True)
             with self._state_lock:
                 self.state = "loaded"
