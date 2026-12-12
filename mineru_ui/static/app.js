@@ -144,7 +144,7 @@ function renderTasks() {
   el.taskList.innerHTML = ''
   for (const task of sorted) {
     const item = document.createElement('div')
-    item.className = 'task-item' + (task.task_id === S.selected ? ' active' : '')
+    item.className = 'task-item status-' + String(task.status || 'pending') + (task.task_id === S.selected ? ' active' : '')
     const status = task.status || 'pending'
     const label = STATUS_TEXT[status] || status
     const queueInfo = task.queued && task.queue_position ? ` · 第 ${task.queue_position} 位` : ''
