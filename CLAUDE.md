@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.0.0，基于 MinerU 4.4.4）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.1.0，基于 MinerU 4.4.4；支持 headless 引擎模式）。
 
 **端口有两层**：应用默认监听 **7860**（`--port` 默认值）；v1.0.0 Phase 2 起 `docker/compose.yaml` 把宿主 **127.0.0.1:7860** 映射到容器 **7860**，外部统一走 Aster OCR 网关 `0.0.0.0:5555`，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是网关地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
 
@@ -77,6 +77,7 @@ python tests/test_refactoring.py     # 单独运行某个测试脚本（也可�
 - `src/control/mineru_backend.py`：优先 vLLM `sleep(level=1)`（引擎创建时必须 `enable_sleep_mode=True`，`gradio_app.main()` 已设置）；sleep 后显存仍 ≥1 GiB 自动降级 `shutdown_cached_models()`，EngineCore 退出后再返回。`/control/load` 用 `wake_up()` 或重新 preload，返回 `load_ms`。
 - `src/control/gpu.py`：用 NVML 统计 OCR 引擎自身显存。容器内 `/proc/<pid>/status` 的 `NSpid` 只显示容器 PID，无法映射宿主机 PID，因此用“首次测量时最大的 GPU 进程”作为 EngineCore 指纹：启动/加载时记录、sleep 后继续读残留、shutdown 后归零；NVML 查询失败返回 `None`（fail closed），不会当成 0 MB。
 - 令牌：环境变量 `MINERU_CONTROL_TOKEN`，请求头 `X-Control-Token`；未配置时控制口不启动（fail closed）。`docker/docker-start.sh` 首次在 `docker/.env` 自动生成（0600，不要提交）；Aster 把同一值写入 `/etc/imagehub/agent.env`。
+- `MINERU_HEADLESS`（v1.1.0，默认 `0`）：设为 `1/true/yes/on` 时不挂载 `static/`、`GET /` 返回 `404 {"ok":false,"error":"ui_disabled"}`，只保留 API 与控制口；生产 UI 在 08，健康检查统一打 `/api/version`。
 - `MINERU_CONTROL_AUTO_LOAD`（v0.10.4，**默认 `0` 严格让卡**）：未加载期间业务请求失败，只接受带令牌的 `/control/load`；只有显式设为 `1/true/yes/on` 才保留阶段一的“首个业务请求自动加载”兜底，启动时会告警。**v0.10.5 起严格模式下 `main()` 启动不预加载**，模型只由网关拿到租约后经 `/control/load` 加载。
 - `/file_parse`（v0.10.7）：`output_dir` 表单值被忽略，每次请求在 `MINERU_FILE_PARSE_OUTPUT_ROOT`（默认 `./output`）下创建独立 `file_parse_<uuid>` 子目录；`parse_method` 白名单；临时文件 uuid；图片 base64 读取限制在输出目录内。
 - 4.x 升级后按同一控制契约复验；4.4.4 仍读取 `MINERU_VIRTUAL_VRAM_SIZE`（compose 未设置时按实际 GPU 自动探测）；小模型用 ONNX CPU，卸载后 GPU 只剩 vLLM 的 CUDA 上下文。
