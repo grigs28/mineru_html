@@ -36,7 +36,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.43")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.44")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -145,11 +145,18 @@ def _accepts_gzip(accept_encoding: str) -> bool:
     return False
 
 
-def _maybe_gzip(content: bytes, media_type: str, accept_encoding: str) -> tuple[bytes, dict[str, str]]:
-    """只压缩 JSON/文本类响应；图片、PDF 已是压缩格式，跳过。"""
+_GZIP_MAX_BYTES = int(os.getenv("MINERU_UI_GZIP_MAX_BYTES", str(4 * 1024**2)))
+
+
+async def _maybe_gzip(content: bytes, media_type: str, accept_encoding: str) -> tuple[bytes, dict[str, str]]:
+    """只压缩 JSON/文本类响应；图片、PDF 已是压缩格式，跳过。
+
+    超过上限的中大文件直接不压缩，且压缩放到线程里，避免阻塞事件循环。
+    """
     compressible = media_type.startswith("application/json") or media_type.startswith("text/")
-    if compressible and len(content) >= 1024 and _accepts_gzip(accept_encoding):
-        return gzip.compress(content, compresslevel=5), {"Content-Encoding": "gzip"}
+    if compressible and 1024 <= len(content) <= _GZIP_MAX_BYTES and _accepts_gzip(accept_encoding):
+        packed = await asyncio.to_thread(gzip.compress, content, compresslevel=5)
+        return packed, {"Content-Encoding": "gzip"}
     return content, {}
 
 
@@ -640,7 +647,7 @@ async def task_markdown(task_id: str, request: Request):
         timeout=httpx.Timeout(60.0),
     )
     media_type = r.headers.get("content-type", "application/json")
-    body, extra = _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
+    body, extra = await _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
     headers = {"Vary": "Accept-Encoding", **extra}
     return Response(content=body, media_type=media_type, status_code=r.status_code, headers=headers)
 
@@ -665,7 +672,7 @@ async def task_asset(task_id: str, request: Request, path: str = Query(...)):
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="结果文件不存在")
     media_type = r.headers.get("content-type", "application/octet-stream")
-    body, extra = _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
+    body, extra = await _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
     headers = {**_asset_headers(), **extra}
     return Response(content=body, media_type=media_type, headers=headers)
 

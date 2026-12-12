@@ -136,9 +136,11 @@ def test_prune_local_tasks_skips_unknown_created_at(monkeypatch, tmp_path):
     assert "legacy" in ui.STATE
 
 
-def test_asset_cache_and_gzip_helpers():
+def test_asset_cache_and_gzip_helpers(monkeypatch):
+    import asyncio
     import gzip
-    from mineru_ui.app import _accepts_gzip, _asset_headers, _maybe_gzip
+    import mineru_ui.app as ui
+    from mineru_ui.app import _accepts_gzip, _asset_headers
 
     headers = _asset_headers()
     assert headers["Cache-Control"].startswith("private")
@@ -146,16 +148,26 @@ def test_asset_cache_and_gzip_helpers():
     assert headers["Vary"] == "Accept-Encoding"
 
     body = b'{"pages":[]}' * 200
-    out, gz_headers = _maybe_gzip(body, "application/json", "gzip, br")
-    assert gz_headers.get("Content-Encoding") == "gzip"
-    assert gzip.decompress(out) == body
 
-    small, small_headers = _maybe_gzip(b"{}", "application/json", "gzip")
-    assert "Content-Encoding" not in small_headers
-    assert small == b"{}"
+    async def run():
+        out, gz_headers = await ui._maybe_gzip(body, "application/json", "gzip, br")
+        assert gz_headers.get("Content-Encoding") == "gzip"
+        assert gzip.decompress(out) == body
 
-    plain, plain_headers = _maybe_gzip(body, "image/jpeg", "gzip")
-    assert "Content-Encoding" not in plain_headers
+        small, small_headers = await ui._maybe_gzip(b"{}", "application/json", "gzip")
+        assert "Content-Encoding" not in small_headers
+        assert small == b"{}"
+
+        plain, plain_headers = await ui._maybe_gzip(body, "image/jpeg", "gzip")
+        assert "Content-Encoding" not in plain_headers
+
+        # 超大响应不做压缩，避免占用事件循环/额外内存
+        monkeypatch.setattr(ui, "_GZIP_MAX_BYTES", 64)
+        big, big_headers = await ui._maybe_gzip(b"x" * 1024, "application/json", "gzip")
+        assert "Content-Encoding" not in big_headers
+        assert len(big) == 1024
+
+    asyncio.run(run())
 
     # 明确拒绝 gzip 的客户端不能再收到压缩体
     assert _accepts_gzip("gzip;q=0") is False
