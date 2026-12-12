@@ -122,6 +122,20 @@ def test_sanitize_engine_settings_allowlist():
     }) == {"output_days": 30, "output_max_gb": 50, "task_days": 10}
 
 
+def test_prune_local_tasks_skips_unknown_created_at(monkeypatch, tmp_path):
+    """旧记录缺少 created_at 时不能当作“很旧”直接删掉。"""
+    import asyncio
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "STATE", {
+        "legacy": {"id": "legacy", "phase": "lost", "source": str(tmp_path / "s.pdf")},
+    })
+    monkeypatch.setattr(ui, "_load_local_settings", lambda: {"local_task_days": 30})
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    asyncio.run(ui._prune_local_tasks())
+    assert "legacy" in ui.STATE
+
+
 def test_asset_cache_and_gzip_helpers():
     import gzip
     from mineru_ui.app import _accepts_gzip, _asset_headers, _maybe_gzip

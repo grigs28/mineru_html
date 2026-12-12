@@ -36,7 +36,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.42")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.43")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -343,7 +343,8 @@ async def _prune_local_tasks() -> None:
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
         for local_id, meta in list(STATE.items()):
             created = float(meta.get("created_at") or 0)
-            if created and created > deadline:
+            # 旧记录可能没有 created_at：时间未知时保守保留，避免刚升级就误删
+            if created <= 0 or created > deadline:
                 continue
             upstream = meta.get("upstream_id")
             status = meta.get("phase")
