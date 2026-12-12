@@ -13,17 +13,21 @@
 <body data-theme="dark">
   <div class="app">
     <aside class="left-pane">
-      <div class="brand">
-        <span class="brand-mark">M</span>
-        <div>
-          <div class="brand-name">MinerU 工作台</div>
-          <div class="brand-sub">PDF 解析 · 文档联动</div>
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-mark">M</span>
+          <div class="brand-text">
+            <div class="brand-name">MinerU 工作台</div>
+            <div class="brand-sub">PDF 解析 · 文档联动</div>
+          </div>
         </div>
+        <button class="icon-btn" id="sidebarToggle" type="button" title="折叠 / 展开左栏">☰</button>
       </div>
+      <div class="rail-mark">M</div>
       <div id="dropZone" class="drop-zone">
         <div class="drop-icon">＋</div>
         <p>拖拽 PDF / 图片到这里</p>
-        <p class="muted">或点击右上角「上传 / 新建解析」</p>
+        <p class="muted">点击这里选择文件</p>
       </div>
       <div class="list-head">
         <span>任务队列</span>
@@ -39,6 +43,9 @@
           <span>浅色模式</span>
           <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题"><i></i></button>
         </div>
+        <div class="footer-status">
+          <span id="backendStatus" class="status-pill"><span class="dot"></span>连接中…</span>
+        </div>
         <div class="footer-meta">
           <span id="uiVersion">v-</span>
           <span id="userName">MinerU</span>
@@ -48,15 +55,7 @@
     </aside>
 
     <div class="main">
-      <header class="topbar">
-        <button class="icon-btn" id="sidebarToggle" type="button" title="折叠 / 展开左栏">☰</button>
-        <div class="top-actions">
-          <span id="backendStatus" class="status-pill"><span class="dot"></span>连接中…</span>
-          <button id="uploadBtn" class="btn primary" type="button">上传 / 新建解析</button>
-          <input id="fileInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.tiff,.tif,.gif">
-        </div>
-      </header>
-
+      <input id="fileInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.tiff,.tif,.gif">
       <div class="workspace">
         <section class="mid-pane">
           <div class="pane-head">

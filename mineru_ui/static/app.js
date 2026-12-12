@@ -26,7 +26,6 @@ const S = {
 
 const el = {
   backendStatus: $('backendStatus'),
-  uploadBtn: $('uploadBtn'),
   fileInput: $('fileInput'),
   dropZone: $('dropZone'),
   taskList: $('taskList'),
@@ -143,7 +142,6 @@ async function uploadFiles(fileList) {
   if (!files.length) return
   const form = new FormData()
   for (const f of files) form.append('files', f)
-  el.uploadBtn.disabled = true
   try {
     const res = await api('/api/upload', { method: 'POST', body: form })
     const data = await res.json()
@@ -152,7 +150,6 @@ async function uploadFiles(fileList) {
   } catch (e) {
     alert(`上传失败：${e.message}`)
   } finally {
-    el.uploadBtn.disabled = false
     el.fileInput.value = ''
   }
 }
@@ -442,7 +439,6 @@ function switchTab(tab) {
 }
 
 function bindEvents() {
-  el.uploadBtn.addEventListener('click', () => el.fileInput.click())
   el.fileInput.addEventListener('change', () => uploadFiles(el.fileInput.files))
   el.dropZone.addEventListener('click', () => el.fileInput.click())
   el.dropZone.addEventListener('dragover', (e) => {

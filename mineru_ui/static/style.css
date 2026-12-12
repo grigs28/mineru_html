@@ -68,20 +68,6 @@ body[data-theme="light"] .app {
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
-/* 顶栏：玻璃质感 */
-.topbar {
-  height: 56px;
-  flex: 0 0 56px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 18px;
-  background: var(--surface);
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
-  border-bottom: 1px solid var(--border-soft);
-  backdrop-filter: blur(16px);
-}
-body[data-theme="dark"] .topbar { background: rgba(16, 23, 35, 0.82); }
 
 /* 左栏：BiaoShu 式侧边栏 */
 .left-pane {
@@ -104,7 +90,11 @@ body[data-theme="dark"] .left-pane {
   box-shadow: 24px 0 60px rgba(0, 0, 0, 0.35);
 }
 
-.brand { display: flex; align-items: center; gap: 12px; padding: 2px 6px 14px; flex: 0 0 auto; }
+.sidebar-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 2px 2px 14px; flex: 0 0 auto;
+}
+.brand { display: flex; align-items: center; gap: 12px; padding: 0; min-width: 0; }
 .brand-mark {
   width: 38px; height: 38px; border-radius: 14px;
   display: flex; align-items: center; justify-content: center;
@@ -153,7 +143,23 @@ body[data-theme="dark"] .left-pane {
 .status-pill.bad .dot { background: var(--danger); }
 .top-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 #sidebarToggle { font-size: 15px; }
-.app.sidebar-collapsed .left-pane { display: none; }
+.rail-mark { display: none; }
+.app.sidebar-collapsed .left-pane {
+  width: 56px; min-width: 56px; padding: 14px 8px;
+}
+.app.sidebar-collapsed .brand-text,
+.app.sidebar-collapsed .drop-zone,
+.app.sidebar-collapsed .list-head,
+.app.sidebar-collapsed .task-list,
+.app.sidebar-collapsed .sidebar-footer { display: none; }
+.app.sidebar-collapsed .sidebar-head { flex-direction: column; gap: 12px; padding: 0; }
+.app.sidebar-collapsed .rail-mark {
+  display: flex; align-items: center; justify-content: center;
+  width: 38px; height: 38px; margin: 4px auto 0;
+  border-radius: 13px; color: #fff; font-weight: 700;
+  background: linear-gradient(145deg, var(--primary), var(--violet));
+  box-shadow: 0 10px 24px rgba(33, 116, 253, 0.3);
+}
 
 /* 上传区 */
 .drop-zone {
@@ -230,6 +236,8 @@ body[data-theme="dark"] .left-pane {
 .footer-item.danger { color: var(--danger); }
 .footer-arrow { color: var(--text-muted); }
 .footer-sub { font-size: 11px; color: var(--text-muted); padding: 0 10px 6px; }
+.footer-status { padding: 6px 6px 2px; }
+.footer-status .status-pill { width: 100%; justify-content: center; }
 .footer-meta {
   display: flex; justify-content: space-between;
   font-size: 11px; color: var(--text-muted);
