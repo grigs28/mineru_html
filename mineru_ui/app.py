@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from contextlib import asynccontextmanager
 import mimetypes
@@ -35,7 +36,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.41")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.42")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -62,6 +63,96 @@ ERROR_MESSAGES = {
     "submit_failed": "提交失败（服务端已记录详情）",
 }
 
+# 结果目录按任务缓存在内存里，避免每张图片都先查一次 71 任务状态
+_RESULT_PATH_TTL = float(os.getenv("MINERU_UI_RESULT_PATH_TTL", "600"))
+_result_path_cache: dict[str, tuple[str, float]] = {}
+_result_path_inflight: dict[str, asyncio.Task] = {}
+
+# 上游连接复用：图片/结果文件很多，逐请求建连会让点击文件明显变慢
+_upstream_client: httpx.AsyncClient | None = None
+
+
+def _upstream() -> httpx.AsyncClient:
+    global _upstream_client
+    if _upstream_client is None:
+        _upstream_client = httpx.AsyncClient(
+            timeout=TIMEOUT,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+        )
+    return _upstream_client
+
+
+async def _close_upstream() -> None:
+    global _upstream_client
+    if _upstream_client is not None:
+        await _upstream_client.aclose()
+        _upstream_client = None
+
+
+def _clear_result_path_cache() -> None:
+    _result_path_cache.clear()
+    _result_path_inflight.clear()
+
+
+async def _fetch_result_rel(task_id: str) -> str:
+    status = await _merged_status(task_id)
+    rel = _rel_output_path(status.get("result_path") or "")
+    if rel:
+        _result_path_cache[task_id] = (rel, time.monotonic() + _RESULT_PATH_TTL)
+    return rel
+
+
+async def _result_rel_for(task_id: str) -> str:
+    """带 TTL 的结果目录相对路径；任务结束时结果目录不会变，可安全缓存。"""
+    now = time.monotonic()
+    hit = _result_path_cache.get(task_id)
+    if hit and hit[1] > now:
+        return hit[0]
+    # 同一任务的并发图片请求共享一次状态查询，避免首屏同时打 20 次 71
+    task = _result_path_inflight.get(task_id)
+    if task is None:
+        task = asyncio.create_task(_fetch_result_rel(task_id))
+        _result_path_inflight[task_id] = task
+        task.add_done_callback(lambda _t, key=task_id: _result_path_inflight.pop(key, None))
+    return await task
+
+
+def _asset_headers() -> dict[str, str]:
+    # 同一任务的结果文件不会原地变化（task id 唯一），可让浏览器长期缓存；
+    # 用 private 避免公司代理/共享缓存留存文档内容
+    return {
+        "Cache-Control": "private, max-age=604800, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Vary": "Accept-Encoding",
+    }
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """解析 q 值；显式 gzip;q=0 视为拒绝，不能用子串判断。"""
+    for part in (accept_encoding or "").lower().split(","):
+        token, _, params = part.strip().partition(";")
+        if token.strip() not in ("gzip", "x-gzip"):
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
+def _maybe_gzip(content: bytes, media_type: str, accept_encoding: str) -> tuple[bytes, dict[str, str]]:
+    """只压缩 JSON/文本类响应；图片、PDF 已是压缩格式，跳过。"""
+    compressible = media_type.startswith("application/json") or media_type.startswith("text/")
+    if compressible and len(content) >= 1024 and _accepts_gzip(accept_encoding):
+        return gzip.compress(content, compresslevel=5), {"Content-Encoding": "gzip"}
+    return content, {}
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _ensure_worker()
@@ -80,6 +171,7 @@ async def _lifespan(_app: FastAPI):
             STATE.pop(local_id, None)
     _save_state()
     yield
+    await _close_upstream()
 
 
 app = FastAPI(title="MinerU UI", version=UI_VERSION, lifespan=_lifespan)
@@ -270,6 +362,7 @@ async def _prune_local_tasks() -> None:
             if status not in ("completed", "failed", "lost"):
                 continue
             STATE.pop(local_id, None)
+            _result_path_cache.pop(local_id, None)
             Path(meta.get("source") or "").unlink(missing_ok=True)
     _save_state()
 
@@ -539,23 +632,27 @@ def _require_upstream(task_id: str) -> str:
 
 
 @app.get("/api/task/{task_id}/markdown")
-async def task_markdown(task_id: str):
+async def task_markdown(task_id: str, request: Request):
     upstream = _require_upstream(task_id)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-        r = await client.get(f"{MINERU_API}/api/task/{quote(upstream, safe='')}/markdown")
-    return Response(content=r.content, media_type=r.headers.get("content-type", "application/json"), status_code=r.status_code)
+    r = await _upstream().get(
+        f"{MINERU_API}/api/task/{quote(upstream, safe='')}/markdown",
+        timeout=httpx.Timeout(60.0),
+    )
+    media_type = r.headers.get("content-type", "application/json")
+    body, extra = _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
+    headers = {"Vary": "Accept-Encoding", **extra}
+    return Response(content=body, media_type=media_type, status_code=r.status_code, headers=headers)
 
 
 @app.get("/api/task/{task_id}/asset")
-async def task_asset(task_id: str, path: str = Query(...)):
+async def task_asset(task_id: str, request: Request, path: str = Query(...)):
     if not path or path.startswith("/") or ".." in Path(path).parts:
         raise HTTPException(status_code=400, detail="非法路径")
     ext = Path(path).suffix.lower()
     if ext not in ASSET_EXTS:
         raise HTTPException(status_code=400, detail="不支持的文件类型")
     _require_upstream(task_id)
-    status = await _merged_status(task_id)
-    rel = _rel_output_path(status.get("result_path") or "")
+    rel = await _result_rel_for(task_id)
     if not rel:
         raise HTTPException(status_code=404, detail="结果目录不存在")
     target = f"{rel}/{path.lstrip('/')}"
@@ -563,11 +660,13 @@ async def task_asset(task_id: str, path: str = Query(...)):
     if QUOTE_TWICE:
         encoded = quote(encoded, safe="/")
     url = f"{MINERU_API}/output/raw/{encoded}"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-        r = await client.get(url)
+    r = await _upstream().get(url, timeout=httpx.Timeout(60.0))
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="结果文件不存在")
-    return Response(content=r.content, media_type=r.headers.get("content-type", "application/octet-stream"))
+    media_type = r.headers.get("content-type", "application/octet-stream")
+    body, extra = _maybe_gzip(r.content, media_type, request.headers.get("accept-encoding", ""))
+    headers = {**_asset_headers(), **extra}
+    return Response(content=body, media_type=media_type, headers=headers)
 
 
 @app.get("/api/task/{task_id}/download")
@@ -645,6 +744,7 @@ async def task_delete(task_id: str):
     if task_id not in STATE:
         raise HTTPException(status_code=403, detail="外部 API 任务请在 71/MinerU 侧管理")
     meta = STATE.pop(task_id, None)
+    _result_path_cache.pop(task_id, None)
     if meta and meta.get("source"):
         Path(meta["source"]).unlink(missing_ok=True)
     _save_state()

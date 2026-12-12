@@ -120,3 +120,49 @@ def test_sanitize_engine_settings_allowlist():
         "output_days": "30", "output_max_gb": 50, "task_days": 10,
         "evil": 1, "output_days_bad": 2,
     }) == {"output_days": 30, "output_max_gb": 50, "task_days": 10}
+
+
+def test_asset_cache_and_gzip_helpers():
+    import gzip
+    from mineru_ui.app import _accepts_gzip, _asset_headers, _maybe_gzip
+
+    headers = _asset_headers()
+    assert headers["Cache-Control"].startswith("private")
+    assert "immutable" in headers["Cache-Control"]
+    assert headers["Vary"] == "Accept-Encoding"
+
+    body = b'{"pages":[]}' * 200
+    out, gz_headers = _maybe_gzip(body, "application/json", "gzip, br")
+    assert gz_headers.get("Content-Encoding") == "gzip"
+    assert gzip.decompress(out) == body
+
+    small, small_headers = _maybe_gzip(b"{}", "application/json", "gzip")
+    assert "Content-Encoding" not in small_headers
+    assert small == b"{}"
+
+    plain, plain_headers = _maybe_gzip(body, "image/jpeg", "gzip")
+    assert "Content-Encoding" not in plain_headers
+
+    # 明确拒绝 gzip 的客户端不能再收到压缩体
+    assert _accepts_gzip("gzip;q=0") is False
+    assert _accepts_gzip("br, gzip;q=0.5") is True
+    assert _accepts_gzip("deflate") is False
+
+
+def test_result_path_cache_reuses_upstream_status(monkeypatch):
+    import asyncio
+    import mineru_ui.app as ui
+
+    calls = []
+
+    async def fake_status(task_id):
+        calls.append(task_id)
+        return {"result_path": "./output/task_a/vlm"}
+
+    monkeypatch.setattr(ui, "_merged_status", fake_status)
+    monkeypatch.setattr(ui, "_RESULT_PATH_TTL", 600.0)
+    ui._clear_result_path_cache()
+
+    assert asyncio.run(ui._result_rel_for("task_a")) == "task_a/vlm"
+    assert asyncio.run(ui._result_rel_for("task_a")) == "task_a/vlm"
+    assert calls == ["task_a"]

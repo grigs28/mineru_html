@@ -21,6 +21,11 @@ const S = {
   mdFallback: '',
   jsonText: '',
   tab: 'md',
+  mdDirty: false,
+  jsonDirty: false,
+  mdObserver: null,
+  jsonObserver: null,
+  alignToken: 0,
   fileSelected: new Set(),
   taskSelected: new Set(),
   pollTimer: null,
@@ -412,11 +417,13 @@ async function selectTask(taskId) {
   S.mdFallback = ''
   S.jsonText = ''
   S.lastPage = 1
-  el.mdView.innerHTML = '<div class="empty">加载解析结果…</div>'
-  if (el.jsonPre) el.jsonPre.textContent = ''
+  S.mdDirty = true
+  S.jsonDirty = true
+  setResultMessage('加载解析结果…')
   renderTasks()
   try {
     const task = await (await api(`/api/task/${taskId}`)).json()
+    if (S.selected !== taskId) return
     el.sourceTitle.textContent = task.filename || taskId
     const jobs = []
     if (task.external) {
@@ -424,10 +431,20 @@ async function selectTask(taskId) {
     } else {
       jobs.push(loadPdf(taskId).catch((e) => clearPdf(`PDF 加载失败：${e.message}`)))
     }
-    if (task.status === 'completed') jobs.push(loadResult(taskId).catch(() => {}))
+    if (task.status === 'completed') {
+      jobs.push(loadResult(taskId).catch(() => {}))
+    } else if (task.status === 'lost') {
+      setResultMessage('引擎已重启，任务记录已丢失；结果目录可能仍在磁盘，但当前接口无法定位。需要的话请重新上传解析。')
+    } else if (task.status === 'failed') {
+      setResultMessage(task.error_message || task.message || '任务失败')
+    } else {
+      setResultMessage(`任务${STATUS_TEXT[task.status] || task.status}，完成后会自动加载结果…`)
+    }
     await Promise.allSettled(jobs)
   } catch (e) {
+    if (S.selected !== taskId) return
     clearPdf(`加载失败：${e.message}`)
+    setResultMessage(`加载失败：${e.message}`)
   }
 }
 
@@ -447,10 +464,12 @@ async function loadPdf(taskId) {
     url: `/api/task/${taskId}/source`,
     withCredentials: true,
   }).promise
+  if (S.selected !== taskId) { doc.destroy?.(); return }
   S.pdfDoc = doc
   S.pages = Array.from({ length: doc.numPages }, (_, i) => i + 1)
   el.pdfScroll.innerHTML = ''
   const first = await doc.getPage(1)
+  if (S.pdfDoc !== doc) return
   const base = first.getViewport({ scale: 1 })
   const width = Math.max(240, el.pdfScroll.clientWidth - 24)
   S.fitScale = width / base.width
@@ -532,29 +551,21 @@ function assetUrl(relativePath) {
 }
 
 const RESULT_CACHE = new Map()
-let mdRenderToken = 0
-let jsonRenderToken = 0
-
-function scheduleIdle(fn) {
-  // 用 setTimeout 而不是 requestIdleCallback：后者在持续滚动时可能长期不触发，
-  // 导致右栏“只渲染了前几页”。每块之间让出主线程即可。
-  setTimeout(fn, 0)
-}
-
 
 function applyResult(data) {
   S.structured = data.structured || null
   S.structuredDir = data.dir || ''
   S.mdFallback = data.md || ''
   S.jsonText = data.json || data.md || ''
-  renderMarkdown()
-  renderJson()
+  S.mdDirty = true
+  S.jsonDirty = true
+  ensureActiveTab()
 }
 
 async function loadResult(taskId) {
   S.resultLoadedFor = taskId
   if (RESULT_CACHE.has(taskId)) {
-    applyResult(RESULT_CACHE.get(taskId))
+    if (S.selected === taskId) applyResult(RESULT_CACHE.get(taskId))
     return
   }
   // 1) 先取体积较小的 structured_content，立即渲染
@@ -638,7 +649,7 @@ function blockHtml(block) {
     const captions = Array.isArray(block.captions)
       ? block.captions.map((c) => marked.parseInline(String(c.content || ''))).join(' ')
       : ''
-    raw = `<figure class="doc-figure" style="${figureStyle(block)}"><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
+    raw = `<figure class="doc-figure" style="${figureStyle(block)}"><img loading="lazy" decoding="async" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
   } else if (type === 'doc_title') {
     raw = `<h1>${marked.parseInline(content)}</h1>`
   } else if (type === 'paragraph_title') {
@@ -652,40 +663,74 @@ function blockHtml(block) {
   return DOMPurify.sanitize(rewriteRelativeImages(raw))
 }
 
-function renderMarkdown() {
-  const token = ++mdRenderToken
-  if (S.structured) {
-    const pages = S.structured.pages || []
-    el.mdView.innerHTML = ''
-    let pageIdx = 0
-    let blockIdx = 0
-    let firstChunk = true
-    const appendChunk = () => {
-      if (token !== mdRenderToken) return
-      const parts = []
-      let budget = firstChunk ? 160 : 40
-      firstChunk = false
-      while (pageIdx < pages.length && budget > 0) {
-        const page = pages[pageIdx]
-        const pageNo = Number(page.page_idx) + 1
-        if (blockIdx === 0) {
-          parts.push(`<div class="md-page-head" data-page="${pageNo}">第 ${pageNo} 页</div>`)
-        }
-        const blocks = page.blocks || []
-        while (blockIdx < blocks.length && budget > 0) {
-          parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${blockIdx}">${blockHtml(blocks[blockIdx])}</div>`)
-          blockIdx += 1
-          budget -= 1
-        }
-        if (blockIdx >= blocks.length) {
-          pageIdx += 1
-          blockIdx = 0
-        }
-      }
-      if (parts.length) el.mdView.insertAdjacentHTML('beforeend', parts.join(''))
-      if (pageIdx < pages.length) scheduleIdle(appendChunk)
+const PAGE_FILL_ROOT_MARGIN = '1200px 0px'
+
+function pageHeadHtml(kind, pageNo, blockCount) {
+  if (kind === 'json') {
+    return `<div class="json-page-head" data-page="${pageNo}">第 ${pageNo} 页 · ${blockCount} 块</div>`
+  }
+  return `<div class="md-page-head" data-page="${pageNo}">第 ${pageNo} 页</div>`
+}
+
+function fillPage(section, kind) {
+  if (section.dataset.filled === '1') return
+  const pages = S.structured?.pages || []
+  const page = pages[Number(section.dataset.pageIdx)]
+  if (!page) return
+  const pageNo = Number(page.page_idx) + 1
+  const blocks = page.blocks || []
+  const parts = [pageHeadHtml(kind, pageNo, blocks.length)]
+  for (let idx = 0; idx < blocks.length; idx += 1) {
+    if (kind === 'json') {
+      parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${idx}">${escapeHtml(JSON.stringify(blocks[idx], null, 1))}</pre>`)
+    } else {
+      parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${idx}">${blockHtml(blocks[idx])}</div>`)
     }
-    appendChunk()
+  }
+  section.innerHTML = parts.join('')
+  section.dataset.filled = '1'
+}
+
+function buildPageSections(container, kind) {
+  const pages = S.structured?.pages || []
+  const frag = document.createDocumentFragment()
+  pages.forEach((page, index) => {
+    const pageNo = Number(page.page_idx) + 1
+    const section = document.createElement('div')
+    section.className = 'doc-page'
+    section.dataset.page = String(pageNo)
+    section.dataset.pageIdx = String(index)
+    section.dataset.kind = kind
+    section.innerHTML = pageHeadHtml(kind, pageNo, (page.blocks || []).length)
+    frag.appendChild(section)
+  })
+  container.innerHTML = ''
+  container.appendChild(frag)
+}
+
+// 只为可视区域附近的页填充内容；其余页保留占位高度，避免一次渲染 4000+ 块
+function observePageSections(container, kind) {
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) fillPage(entry.target, kind)
+    }
+  }, { root: container, rootMargin: PAGE_FILL_ROOT_MARGIN })
+  container.querySelectorAll('.doc-page').forEach((section) => observer.observe(section))
+  return observer
+}
+
+function fillNearbyPages(container, kind, count = 2) {
+  const sections = container.querySelectorAll('.doc-page')
+  for (let i = 0; i < Math.min(count, sections.length); i += 1) fillPage(sections[i], kind)
+}
+
+function renderMarkdown() {
+  S.mdDirty = false
+  if (S.mdObserver) { S.mdObserver.disconnect(); S.mdObserver = null }
+  if (S.structured) {
+    buildPageSections(el.mdView, 'md')
+    S.mdObserver = observePageSections(el.mdView, 'md')
+    fillNearbyPages(el.mdView, 'md', 2)
     return
   }
   if (S.mdFallback) {
@@ -696,48 +741,36 @@ function renderMarkdown() {
 }
 
 function renderJson() {
-  const token = ++jsonRenderToken
+  S.jsonDirty = false
+  if (S.jsonObserver) { S.jsonObserver.disconnect(); S.jsonObserver = null }
   if (S.structured) {
-    const pages = S.structured.pages || []
-    el.jsonView.innerHTML = '<div id="jsonPre"></div>'
-    const container = el.jsonView.querySelector('#jsonPre')
-    el.jsonPre = container
-    let pageIdx = 0
-    let blockIdx = 0
-    let firstChunk = true
-    const appendChunk = () => {
-      if (token !== jsonRenderToken) return
-      const parts = []
-      let budget = firstChunk ? 120 : 35
-      firstChunk = false
-      while (pageIdx < pages.length && budget > 0) {
-        const page = pages[pageIdx]
-        const pageNo = Number(page.page_idx) + 1
-        const blocks = page.blocks || []
-        if (blockIdx === 0) {
-          parts.push(`<div class="json-page-head" data-page="${pageNo}">第 ${pageNo} 页 · ${blocks.length} 块</div>`)
-        }
-        while (blockIdx < blocks.length && budget > 0) {
-          parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${blockIdx}">${escapeHtml(JSON.stringify(blocks[blockIdx], null, 1))}</pre>`)
-          blockIdx += 1
-          budget -= 1
-        }
-        if (blockIdx >= blocks.length) {
-          pageIdx += 1
-          blockIdx = 0
-        }
-      }
-      if (parts.length) container.insertAdjacentHTML('beforeend', parts.join(''))
-      if (pageIdx < pages.length) scheduleIdle(appendChunk)
-    }
-    appendChunk()
+    buildPageSections(el.jsonView, 'json')
+    S.jsonObserver = observePageSections(el.jsonView, 'json')
+    fillNearbyPages(el.jsonView, 'json', 2)
+    el.jsonPre = null
     return
   }
   let text = S.jsonText
   try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* keep */ }
-  el.jsonView.innerHTML = `<pre id="jsonPre"></pre>`
+  el.jsonView.innerHTML = '<pre id="jsonPre"></pre>'
   el.jsonPre = document.getElementById('jsonPre')
   el.jsonPre.textContent = text || '没有 JSON 结果'
+}
+
+function ensureActiveTab() {
+  if (S.tab === 'md' && S.mdDirty) renderMarkdown()
+  else if (S.tab === 'json' && S.jsonDirty) renderJson()
+}
+
+function setResultMessage(message) {
+  S.mdDirty = false
+  S.jsonDirty = false
+  if (S.mdObserver) { S.mdObserver.disconnect(); S.mdObserver = null }
+  if (S.jsonObserver) { S.jsonObserver.disconnect(); S.jsonObserver = null }
+  el.mdView.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`
+  el.jsonView.innerHTML = `<pre id="jsonPre"></pre>`
+  el.jsonPre = el.jsonView.querySelector('#jsonPre')
+  if (el.jsonPre) el.jsonPre.textContent = message
 }
 
 function nearestPageFromScroll(container, selector) {
@@ -756,6 +789,20 @@ function nearestPageFromScroll(container, selector) {
   return best
 }
 
+// 右栏按“视口顶部所在页”判断：取顶部不高于视口顶部的最后一个页，
+// 避免长页滚到中部就误判成下一页
+function currentPageFromScroll(container, selector) {
+  const nodes = container.querySelectorAll(selector)
+  if (!nodes.length) return null
+  const top = container.getBoundingClientRect().top + 12
+  let best = null
+  for (const node of nodes) {
+    if (node.getBoundingClientRect().top > top) break
+    best = Number(node.dataset.page)
+  }
+  return best ?? Number(nodes[0].dataset.page)
+}
+
 let pdfRaf = 0
 function onPdfScroll() {
   if (pdfRaf) return
@@ -767,9 +814,33 @@ function onPdfScroll() {
     el.pageInfo.textContent = `${page} / ${S.pages.length}`
     if (Date.now() < S.suppressUntil || !S.structured) return
     S.suppressUntil = Date.now() + 700
-    const target = rightBody().querySelector(`[data-page="${page}"]`)
-    if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' })
+    scrollRightToPage(page)
   })
+}
+
+// 跳到右侧对应页：边填边对齐。上方未填充页会按估算高度参与布局，
+// 填充后高度变化会把目标页推走，因此短时间重复校正几次。
+function alignSectionToTop(container, section, kind) {
+  const token = ++S.alignToken
+  let attempts = 0
+  const align = () => {
+    if (S.alignToken !== token) return
+    fillPage(section, kind)
+    const delta = section.getBoundingClientRect().top - container.getBoundingClientRect().top
+    if (Math.abs(delta) > 2) container.scrollTop += delta
+    attempts += 1
+    if (attempts < 10) setTimeout(align, 80)
+  }
+  align()
+}
+
+function scrollRightToPage(page) {
+  ensureActiveTab()
+  const container = rightBody()
+  const kind = S.tab === 'json' ? 'json' : 'md'
+  const section = container.querySelector(`.doc-page[data-page="${page}"]`)
+  if (!section) return
+  alignSectionToTop(container, section, kind)
 }
 
 function rightBody() {
@@ -782,7 +853,7 @@ function onRightScroll() {
   rightRaf = requestAnimationFrame(() => {
     rightRaf = 0
     if (!S.structured || Date.now() < S.suppressUntil) return
-    const page = nearestPageFromScroll(rightBody(), '[data-page]')
+    const page = currentPageFromScroll(rightBody(), '.doc-page')
     if (!page || page === S.lastPage) return
     S.lastPage = page
     S.suppressUntil = Date.now() + 700
@@ -811,10 +882,9 @@ function switchTab(tab) {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab))
   el.mdView.classList.toggle('hidden', tab !== 'md')
   el.jsonView.classList.toggle('hidden', tab !== 'json')
-  if (S.structured) {
-    const target = rightBody().querySelector(`[data-page="${S.lastPage}"]`)
-    if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' })
-  }
+  ensureActiveTab()
+  const target = rightBody().querySelector(`.doc-page[data-page="${S.lastPage}"]`)
+  if (target) alignSectionToTop(rightBody(), target, tab === 'json' ? 'json' : 'md')
 }
 
 function bindEvents() {
@@ -823,6 +893,12 @@ function bindEvents() {
   el.pdfScroll.addEventListener('scroll', onPdfScroll, { passive: true })
   el.mdView.addEventListener('scroll', onRightScroll, { passive: true })
   el.jsonView.addEventListener('scroll', onRightScroll, { passive: true })
+  // 用户一开始手动滚动就停止跳页对齐，避免被程序反复拽回
+  ;[el.mdView, el.jsonView].forEach((view) => {
+    ;['wheel', 'touchstart'].forEach((evt) => {
+      view.addEventListener(evt, () => { S.alignToken += 1 }, { passive: true })
+    })
+  })
   el.mdView.addEventListener('click', onRightClick)
   el.jsonView.addEventListener('click', onRightClick)
   el.zoomIn.addEventListener('click', () => { S.zoom = Math.min(2.2, S.zoom + 0.15); rerenderVisible() })

@@ -358,6 +358,14 @@ body[data-theme="dark"] .pane-head { background: rgba(20, 29, 44, 0.86); }
 .json-body { padding: 14px 18px; }
 .json-body pre { margin: 0; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; color: var(--text-soft); }
 
+/* 右栏按页懒渲染：未填充的页用估算高度占位，填好后交还真实高度 */
+.doc-page {
+  min-height: 720px;
+}
+.doc-page[data-filled="1"] {
+  min-height: 0;
+}
+
 .md-block {
   position: relative; padding: 7px 9px; border-radius: var(--radius-sm);
   cursor: pointer; transition: background 140ms var(--ease);
