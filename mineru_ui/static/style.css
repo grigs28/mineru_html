@@ -730,3 +730,28 @@ body[data-theme="dark"] .btn.ghost:hover {
   from { background-position: 0 0; }
   to { background-position: 36px 0; }
 }
+
+
+/* 左栏「上传文件」按钮与拖拽面板 */
+.upload-cta {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  width: 100%; margin: 2px 0 10px; padding: 10px 12px;
+  border: 1px solid rgba(106, 166, 255, 0.35);
+  border-radius: var(--radius-md);
+  background: rgba(106, 166, 255, 0.08);
+  color: var(--text); font-size: 14px; font-weight: 600;
+  cursor: pointer; transition: all 150ms var(--ease);
+}
+.upload-cta:hover { border-color: var(--primary); background: rgba(106, 166, 255, 0.16); }
+.upload-cta-icon { color: var(--primary); font-size: 16px; }
+.upload-panel {
+  margin: 0 0 10px; padding: 18px 12px;
+  border: 1.5px dashed var(--border); border-radius: var(--radius-md);
+  text-align: center; color: var(--text-soft); font-size: 13px;
+  cursor: pointer; transition: all 160ms var(--ease);
+}
+.upload-panel:hover, .upload-panel.dragover {
+  border-color: var(--primary); background: rgba(106, 166, 255, 0.08);
+}
+.upload-panel p { margin: 4px 0; }
+.upload-panel-icon { font-size: 20px; color: var(--primary); }

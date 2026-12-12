@@ -26,6 +26,14 @@
       </div>
 
       <div class="sidebar-main">
+        <button class="upload-cta" id="uploadToggle" type="button">
+          <span class="upload-cta-icon">＋</span> 上传文件
+        </button>
+        <div id="uploadPanel" class="upload-panel hidden">
+          <div class="upload-panel-icon">⬆</div>
+          <p>拖拽 PDF / 图片到这里</p>
+          <p class="muted">或点击此区域选择文件</p>
+        </div>
         <div id="uploadStatus" class="upload-status hidden">
           <div class="upload-title" id="uploadTitle">准备上传…</div>
           <div class="upload-hint" id="uploadHint"></div>
@@ -42,9 +50,6 @@
           </label>
           <span id="taskCount" class="queue-count">0</span>
           <div class="queue-tools">
-            <button class="icon-btn" id="taskUploadBtn" type="button" title="上传文件">
-              <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-            </button>
             <button class="icon-btn" id="taskFilesBtn" type="button" title="文件管理">
               <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
             </button>

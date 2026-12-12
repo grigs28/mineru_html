@@ -51,7 +51,8 @@ const el = {
   logoutBtn: $('logoutBtn'),
   sidebarToggle: $('sidebarToggle'),
   appRoot: document.querySelector('.app'),
-  taskUploadBtn: $('taskUploadBtn'),
+  uploadToggle: $('uploadToggle'),
+  uploadPanel: $('uploadPanel'),
   taskFilesBtn: $('taskFilesBtn'),
   fullscreenBtn: $('fullscreenBtn'),
   fileDrawer: $('fileDrawer'),
@@ -325,6 +326,7 @@ function uploadFiles(fileList) {
     let data = null
     try { data = JSON.parse(xhr.responseText || '{}') } catch (e) { data = null }
     if (xhr.status === 200 && data && Array.isArray(data.task_ids)) {
+      el.uploadPanel.classList.add('hidden')
       showUploadStatus('上传完成', '文件已保存在 08，后台会等待 GPU 租约并解析；可以关闭浏览器。', 'done')
       el.uploadBar.style.width = '100%'
       await refreshTasks()
@@ -346,8 +348,11 @@ function uploadFiles(fileList) {
 }
 
 function bindDropTargets() {
-  const targets = [el.leftPane].filter(Boolean)
-  const setActive = (active) => el.leftPane?.classList.toggle('dragover', active)
+  const targets = [el.leftPane, el.uploadPanel].filter(Boolean)
+  const setActive = (active) => {
+    el.leftPane?.classList.toggle('dragover', active)
+    el.uploadPanel?.classList.toggle('dragover', active)
+  }
   for (const target of targets) {
     target.addEventListener('dragover', (e) => {
       e.preventDefault()
@@ -377,14 +382,15 @@ async function selectTask(taskId) {
   S.mdFallback = ''
   S.jsonText = ''
   S.lastPage = 1
-  el.mdView.innerHTML = '<div class="empty">解析完成后在这里查看 Markdown</div>'
-  el.jsonPre.textContent = ''
+  el.mdView.innerHTML = '<div class="empty">加载解析结果…</div>'
+  if (el.jsonPre) el.jsonPre.textContent = ''
   renderTasks()
   try {
     const task = await (await api(`/api/task/${taskId}`)).json()
     el.sourceTitle.textContent = task.filename || taskId
-    await loadPdf(taskId)
-    if (task.status === 'completed') await loadResult(taskId)
+    const jobs = [loadPdf(taskId).catch((e) => clearPdf(`PDF 加载失败：${e.message}`))]
+    if (task.status === 'completed') jobs.push(loadResult(taskId).catch(() => {}))
+    await Promise.allSettled(jobs)
   } catch (e) {
     clearPdf(`加载失败：${e.message}`)
   }
@@ -401,9 +407,11 @@ function clearPdf(message) {
 
 async function loadPdf(taskId) {
   clearPdf('加载 PDF 中…')
-  const res = await api(`/api/task/${taskId}/source`)
-  const data = await res.arrayBuffer()
-  const doc = await pdfjsLib.getDocument({ data }).promise
+  // 直接给 URL，让 pdf.js 按需 Range 读取；不再整份下载进内存
+  const doc = await pdfjsLib.getDocument({
+    url: `/api/task/${taskId}/source`,
+    withCredentials: true,
+  }).promise
   S.pdfDoc = doc
   S.pages = Array.from({ length: doc.numPages }, (_, i) => i + 1)
   el.pdfScroll.innerHTML = ''
@@ -488,33 +496,74 @@ function assetUrl(relativePath) {
   return `/api/task/${S.selected}/asset?path=${encodeURIComponent(prefix + relativePath)}`
 }
 
+const RESULT_CACHE = new Map()
+
+function applyResult(data) {
+  S.structured = data.structured || null
+  S.structuredDir = data.dir || ''
+  S.mdFallback = data.md || ''
+  S.jsonText = data.json || data.md || ''
+  renderMarkdown()
+  renderJson()
+}
+
 async function loadResult(taskId) {
   S.resultLoadedFor = taskId
+  if (RESULT_CACHE.has(taskId)) {
+    applyResult(RESULT_CACHE.get(taskId))
+    return
+  }
+  // 1) 先取体积较小的 structured_content，立即渲染
+  let structured = null
+  let dir = ''
+  for (const [path, baseDir] of [['structured_content.json', ''], ['vlm/structured_content.json', 'vlm']]) {
+    try {
+      const res = await fetch(`/api/task/${taskId}/asset?path=${encodeURIComponent(path)}`)
+      if (res.ok) {
+        const doc = await res.json()
+        if (Array.isArray(doc.pages)) {
+          structured = doc
+          dir = baseDir
+          break
+        }
+      }
+    } catch (e) { /* try next */ }
+  }
+  if (structured) {
+    const data = { structured, dir, md: '', json: '' }
+    RESULT_CACHE.set(taskId, data)
+    if (S.selected === taskId) applyResult(data)
+    return
+  }
+  // 2) 没有 structured 时再回退到 Markdown（大文档可能较慢）
   let md = null
   try {
     md = await (await api(`/api/task/${taskId}/markdown`)).json()
   } catch (e) {
     md = null
   }
-  S.mdFallback = md?.md_content || ''
-  S.jsonText = md?.txt_content || S.mdFallback
-  S.structured = null
-  S.structuredDir = ''
-  for (const [path, dir] of [['structured_content.json', ''], ['vlm/structured_content.json', 'vlm']]) {
-    try {
-      const res = await fetch(`/api/task/${taskId}/asset?path=${encodeURIComponent(path)}`)
-      if (res.ok) {
-        const doc = await res.json()
-        if (Array.isArray(doc.pages)) {
-          S.structured = doc
-          S.structuredDir = dir
-          break
-        }
-      }
-    } catch (e) { /* try next */ }
+  const data = {
+    structured: null,
+    dir: '',
+    md: md?.md_content || '',
+    json: md?.txt_content || md?.md_content || '',
   }
-  renderMarkdown()
-  renderJson()
+  RESULT_CACHE.set(taskId, data)
+  if (S.selected === taskId) applyResult(data)
+}
+
+async function ensureMarkdown() {
+  if (S.mdFallback) return S.mdFallback
+  if (!S.selected) return ''
+  try {
+    const md = await (await api(`/api/task/${S.selected}/markdown`)).json()
+    S.mdFallback = md?.md_content || ''
+    const cached = RESULT_CACHE.get(S.selected)
+    if (cached) cached.md = S.mdFallback
+    return S.mdFallback
+  } catch (e) {
+    return ''
+  }
 }
 
 function blockHtml(block) {
@@ -548,7 +597,7 @@ function renderMarkdown() {
         parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${idx}">${blockHtml(block)}</div>`)
       })
     }
-    el.mdView.innerHTML = DOMPurify.sanitize(parts.join(''))
+    el.mdView.innerHTML = parts.join('')
   } else if (S.mdFallback) {
     el.mdView.innerHTML = DOMPurify.sanitize(marked.parse(S.mdFallback))
   } else {
@@ -566,7 +615,7 @@ function renderJson() {
         parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${idx}">${escapeHtml(JSON.stringify(block, null, 1))}</pre>`)
       })
     }
-    el.jsonView.innerHTML = DOMPurify.sanitize(parts.join(''))
+    el.jsonView.innerHTML = parts.join('')
   } else {
     let text = S.jsonText
     try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* keep */ }
@@ -672,8 +721,14 @@ function bindEvents() {
   })
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)))
   el.copyBtn.addEventListener('click', async () => {
-    if (!S.mdFallback) return alert('没有可复制的 Markdown')
-    await navigator.clipboard.writeText(S.mdFallback)
+    let text = S.mdFallback
+    if (!text) {
+      el.copyBtn.textContent = '加载中…'
+      text = await ensureMarkdown()
+      el.copyBtn.textContent = '复制'
+    }
+    if (!text) return alert('没有可复制的 Markdown')
+    await navigator.clipboard.writeText(text)
     el.copyBtn.textContent = '已复制'
     setTimeout(() => { el.copyBtn.textContent = '复制' }, 1200)
   })
@@ -696,7 +751,8 @@ function bindEvents() {
   })
   el.taskDeleteSelected.addEventListener('click', deleteSelectedTasks)
   el.taskClearAll.addEventListener('click', clearAllTasks)
-  el.taskUploadBtn.addEventListener('click', () => el.fileInput.click())
+  el.uploadToggle.addEventListener('click', () => el.uploadPanel.classList.toggle('hidden'))
+  el.uploadPanel.addEventListener('click', () => el.fileInput.click())
   el.taskFilesBtn.addEventListener('click', () => openDrawer())
   el.fullscreenBtn.addEventListener('click', toggleFullscreen)
   document.addEventListener('fullscreenchange', updateFullscreenButton)
