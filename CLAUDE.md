@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目简介
 
-MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.1.0，基于 MinerU 4.4.4；支持 headless 引擎模式）。
+MinerU Web 界面（Docker 版）—— 基于 **FastAPI** 的 PDF/图片文档转 Markdown 服务，是 Opendatalab [MinerU](https://github.com/opendatalab/MinerU) 的定制 Web 封装，支持 OCR、公式识别（KaTeX）、表格识别、多文件批量队列处理。当前版本见 `CHANGELOG.md`（最新 v1.1.2，基于 MinerU 4.4.4；支持 headless 引擎模式）。
 
 **端口有两层**：应用默认监听 **7860**（`--port` 默认值）；v1.0.0 Phase 2 起 `docker/compose.yaml` 把宿主 **127.0.0.1:7860** 映射到容器 **7860**，外部统一走 Aster OCR 网关 `0.0.0.0:5555`，所以 README 与 `docs/API调用说明.md` 里的示例用 5555 是网关地址，本地直接运行仍是 7860。v0.10.0 起另有一个**仅本机回环**的控制口：宿主 `127.0.0.1:5557 → 容器 7861`，只给 Aster Agent 调用（原计划的 5556 在 71 被 ragflow-server 占用）。
 
