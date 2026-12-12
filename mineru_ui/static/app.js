@@ -50,6 +50,15 @@ const el = {
   logoutBtn: $('logoutBtn'),
   sidebarToggle: $('sidebarToggle'),
   appRoot: document.querySelector('.app'),
+  navWorkspace: $('navWorkspace'),
+  navFiles: $('navFiles'),
+  fileDrawer: $('fileDrawer'),
+  drawerMask: $('drawerMask'),
+  fileSearch: $('fileSearch'),
+  fileRefresh: $('fileRefresh'),
+  fileUploadBtn: $('fileUploadBtn'),
+  fileClose: $('fileClose'),
+  fileList: $('fileList'),
   engineUrl: $('engineUrl'),
   uiVersionModal: $('uiVersionModal'),
 }
@@ -87,6 +96,7 @@ async function refreshTasks() {
     S.tasks = data.tasks || []
     setBackendStatus(true)
     renderTasks()
+    if (!el.fileDrawer.classList.contains('hidden')) renderFileList()
     const selected = S.tasks.find((t) => t.task_id === S.selected)
     if (selected && selected.status === 'completed' && S.resultLoadedFor !== S.selected) {
       await loadResult(S.selected)
@@ -146,7 +156,10 @@ async function uploadFiles(fileList) {
     const res = await api('/api/upload', { method: 'POST', body: form })
     const data = await res.json()
     await refreshTasks()
-    if (data.task_ids && data.task_ids.length) selectTask(data.task_ids[0])
+    if (data.task_ids && data.task_ids.length) {
+      selectTask(data.task_ids[0])
+      closeDrawer()
+    }
   } catch (e) {
     alert(`上传失败：${e.message}`)
   } finally {
@@ -484,6 +497,21 @@ function bindEvents() {
   el.sidebarToggle.addEventListener('click', () => {
     applySidebar(!el.appRoot.classList.contains('sidebar-collapsed'))
   })
+  el.navWorkspace.addEventListener('click', () => {
+    el.navWorkspace.classList.add('active')
+    el.navFiles.classList.remove('active')
+    closeDrawer()
+  })
+  el.navFiles.addEventListener('click', () => {
+    el.navFiles.classList.add('active')
+    el.navWorkspace.classList.remove('active')
+    openDrawer()
+  })
+  el.drawerMask.addEventListener('click', closeDrawer)
+  el.fileClose.addEventListener('click', closeDrawer)
+  el.fileRefresh.addEventListener('click', () => renderFileList())
+  el.fileSearch.addEventListener('input', () => renderFileList())
+  el.fileUploadBtn.addEventListener('click', () => el.fileInput.click())
   el.themeToggle.addEventListener('click', () => {
     const dark = document.body.dataset.theme === 'dark'
     applyTheme(dark ? 'light' : 'dark')
@@ -537,6 +565,72 @@ function applyTheme(theme) {
   el.themeToggle.classList.toggle('on', !dark)
   el.themeToggle.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式')
   try { localStorage.setItem('mineru-ui-theme', theme) } catch (e) { /* ignore */ }
+}
+
+function openDrawer() {
+  el.fileDrawer.classList.remove('hidden')
+  refreshTasks().then(() => renderFileList())
+}
+
+function closeDrawer() {
+  el.fileDrawer.classList.add('hidden')
+  el.navWorkspace.classList.add('active')
+  el.navFiles.classList.remove('active')
+}
+
+function renderFileList() {
+  const keyword = (el.fileSearch.value || '').trim().toLowerCase()
+  el.fileList.innerHTML = ''
+  const rows = S.tasks.filter((t) => !keyword || String(t.filename || '').toLowerCase().includes(keyword))
+  if (!rows.length) {
+    el.fileList.innerHTML = '<div class="empty">没有文件</div>'
+    return
+  }
+  const sorted = [...rows].sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+  for (const task of sorted) {
+    const row = document.createElement('div')
+    row.className = 'file-row'
+    const status = task.status || 'pending'
+    const label = STATUS_TEXT[status] || status
+    row.innerHTML = DOMPurify.sanitize(`
+      <div class="file-row-main">
+        <div class="file-row-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
+        <div class="file-row-meta">
+          <span class="badge ${escapeHtml(status)}">${escapeHtml(label)}</span>
+          <span>${formatSize(task.size)}</span>
+          <span>${Number(task.progress) || 0}%</span>
+        </div>
+      </div>
+      <div class="file-row-actions">
+        <button class="mini-btn" data-action="open">打开</button>
+        <button class="mini-btn" data-action="download">下载</button>
+        <button class="mini-btn danger" data-action="delete">删除</button>
+      </div>
+    `)
+    row.querySelector('[data-action="open"]').addEventListener('click', () => {
+      selectTask(task.task_id)
+      closeDrawer()
+    })
+    row.querySelector('[data-action="download"]').addEventListener('click', () => {
+      if (task.status !== 'completed') return alert('任务尚未完成')
+      window.open(`/api/task/${task.task_id}/download`, '_blank')
+    })
+    row.querySelector('[data-action="delete"]').addEventListener('click', async () => {
+      if (!confirm(`删除「${task.filename || task.task_id}」？仅移除本 UI 的记录与源文件。`)) return
+      try {
+        await fetch(`/api/task/${task.task_id}`, { method: 'DELETE' })
+        await refreshTasks()
+        renderFileList()
+        if (S.selected === task.task_id) {
+          S.selected = null
+          clearPdf('选择左侧任务，或上传文件开始解析')
+        }
+      } catch (e) {
+        alert(`删除失败：${e.message}`)
+      }
+    })
+    el.fileList.appendChild(row)
+  }
 }
 
 async function checkHealth() {
