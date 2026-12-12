@@ -512,7 +512,7 @@ async function loadVersion() {
     const version = `v${data.ui_version || '-'}`
     el.uiVersion.textContent = version
     el.uiVersionModal.textContent = version
-    el.engineUrl.textContent = data.engine_url || '-'
+    el.engineUrl.textContent = '内网 API（已隐藏）'
   } catch (e) { /* keep placeholders */ }
 }
 
@@ -529,16 +529,17 @@ function applySidebar(collapsed) {
 }
 
 function initTheme() {
-  let saved = 'light'
-  try { saved = localStorage.getItem('mineru-ui-theme') || 'light' } catch (e) { saved = 'light' }
+  let saved = 'dark'
+  try { saved = localStorage.getItem('mineru-ui-theme') || 'dark' } catch (e) { saved = 'dark' }
   applyTheme(saved)
 }
 
 function applyTheme(theme) {
   const dark = theme === 'dark'
   document.body.dataset.theme = dark ? 'dark' : 'light'
-  el.themeToggle.classList.toggle('on', dark)
-  el.themeToggle.setAttribute('aria-label', dark ? '切换浅色模式' : '切换深色模式')
+  // 「浅色模式」开关：on 表示浅色
+  el.themeToggle.classList.toggle('on', !dark)
+  el.themeToggle.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式')
   try { localStorage.setItem('mineru-ui-theme', theme) } catch (e) { /* ignore */ }
 }
 
