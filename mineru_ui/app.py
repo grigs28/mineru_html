@@ -32,7 +32,7 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.36")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.37")
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -318,13 +318,37 @@ async def list_tasks():
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
         for meta in list(STATE.values()):
             out.append(await _merged_task(meta, client))
+        # 合并直接调用 71 API 创建、但不在本 UI 记录里的任务（只读）
+        try:
+            r = await client.get(f"{MINERU_API}/api/tasks")
+            remote = r.json() if r.status_code == 200 else []
+        except Exception:
+            remote = []
+        known_upstreams = {m.get("upstream_id") for m in STATE.values() if m.get("upstream_id")}
+        for task in remote or []:
+            tid = task.get("task_id")
+            if not tid or tid in known_upstreams:
+                continue
+            item = dict(task)
+            item["external"] = True
+            item["source_available"] = False
+            out.append(item)
     return {"tasks": out}
 
 
 async def _merged_status(local_id: str) -> dict:
     meta = STATE.get(local_id)
     if not meta:
-        raise HTTPException(status_code=404, detail="任务不存在")
+        # 外部 API 任务：直接只读查询 71
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+            r = await client.get(f"{MINERU_API}/api/task/{local_id}")
+        if r.status_code != 200:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        data = r.json()
+        data["task_id"] = local_id
+        data["external"] = True
+        data["source_available"] = False
+        return data
     async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
         return await _merged_task(meta, client)
 
@@ -336,7 +360,9 @@ async def task_status(task_id: str):
 
 @app.get("/api/task/{task_id}/source")
 async def task_source(task_id: str):
-    meta = STATE.get(task_id) or {}
+    meta = STATE.get(task_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail="外部 API 任务没有本地源文件")
     src = Path(meta.get("source", ""))
     if not src.is_file():
         raise HTTPException(status_code=404, detail="源文件不存在")
@@ -353,6 +379,9 @@ async def task_source(task_id: str):
 
 
 def _require_upstream(task_id: str) -> str:
+    if task_id not in STATE:
+        # 外部 API 任务：task_id 本身就是 71 的任务 id
+        return task_id
     upstream = _upstream_id(task_id)
     if not upstream:
         raise HTTPException(status_code=409, detail="任务尚未提交到 MinerU")
@@ -463,6 +492,8 @@ async def batch_download(task_ids: str = Query(...)):
 
 @app.delete("/api/task/{task_id}")
 async def task_delete(task_id: str):
+    if task_id not in STATE:
+        raise HTTPException(status_code=403, detail="外部 API 任务请在 71/MinerU 侧管理")
     meta = STATE.pop(task_id, None)
     if meta and meta.get("source"):
         Path(meta["source"]).unlink(missing_ok=True)
@@ -474,7 +505,7 @@ async def task_delete(task_id: str):
 async def task_retry(task_id: str):
     meta = STATE.get(task_id)
     if not meta:
-        raise HTTPException(status_code=404, detail="任务不存在")
+        raise HTTPException(status_code=403, detail="外部 API 任务不支持重试")
     if meta.get("upstream_id"):
         raise HTTPException(status_code=400, detail="任务已提交，无需重试")
     meta["phase"] = "uploaded"

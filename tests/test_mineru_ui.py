@@ -75,3 +75,16 @@ def test_upload_rejects_unknown_tier(monkeypatch, tmp_path):
         data={"tier": "weird"},
     )
     assert r.status_code == 400
+
+
+def test_external_task_upstream_and_delete(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "STATE", {})
+    assert ui._require_upstream("external-task-id") == "external-task-id"
+
+    client = TestClient(ui.app)
+    r = client.delete("/api/task/external-task-id")
+    assert r.status_code == 403
+    r = client.post("/api/task/external-task-id/retry")
+    assert r.status_code == 403

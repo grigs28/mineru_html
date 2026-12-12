@@ -776,3 +776,8 @@ body[data-theme="dark"] .btn.ghost:hover {
   outline: none;
 }
 .tier-select:focus { border-color: var(--primary); }
+
+
+.badge.external { background: rgba(143, 131, 245, 0.18); color: #b9b2ff; }
+.task-check-placeholder { width: 15px; height: 15px; flex: 0 0 15px; }
+.task-del-placeholder { width: 26px; height: 26px; flex: 0 0 26px; }
