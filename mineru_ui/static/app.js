@@ -142,7 +142,21 @@ function renderTasks() {
     el.taskList.innerHTML = '<div class="empty">还没有任务</div>'
     return
   }
-  const sorted = [...S.tasks].sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+  const statusRank = (task) => {
+    const status = task.status || 'pending'
+    if (status === 'processing') return 0        // 正在解析置顶
+    if (['waiting', 'uploaded', 'queued', 'pending'].includes(status)) return 1
+    if (status === 'completed') return 2
+    return 3
+  }
+  const sorted = [...S.tasks].sort((a, b) => {
+    const rankDiff = statusRank(a) - statusRank(b)
+    if (rankDiff !== 0) return rankDiff
+    if (a.status === 'queued' && b.status === 'queued') {
+      return (a.queue_position || 9999) - (b.queue_position || 9999)
+    }
+    return (b.created_at || 0) - (a.created_at || 0)
+  })
   el.taskList.innerHTML = ''
   for (const task of sorted) {
     const item = document.createElement('div')

@@ -32,7 +32,7 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.34")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.35")
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
