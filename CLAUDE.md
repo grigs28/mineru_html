@@ -129,3 +129,10 @@ src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py
 - **`QWEN.md` 内容已过时**（仍描述 v0.7.0 前的多后端 Pipeline/VLM Transformers/VLM SgLang 架构），以本文件（CLAUDE.md）与 CHANGELOG.md 为准；改架构时如保留 QWEN.md 需同步更新。
 - `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效；`docker/README.md` 里 “`FROM mineru:latest`” 与实际 `FROM mineru-base:4.4` 不一致，以 Dockerfile 为准。
 - `config/file_list.json` 是 git 跟踪的运行时数据：本地跑服务/测试会改写它，提交前先确认 `git diff`，不要把手头的调试文件列表当成代码变更提交。
+
+### MinerU 独立 UI（v1.2.0，08:5560）
+- 代码在 `mineru_ui/`（`app.py` + `static/`），不依赖 mineru 包；FastAPI 代理 71 API（默认 `http://192.168.0.71:5555`，经 Aster 网关）
+- 构建：`DOCKER_BUILDKIT=0 docker build -t mineru-ui:1.0.0 --build-arg EXTRA_CA_CERT_B64="$(base64 -w0 /etc/pki/ca-trust/source/anchors/tproxy-ca.crt)" -f mineru_ui/Dockerfile mineru_ui`
+- 运行（08）：`docker run -d --name mineru-ui --restart unless-stopped -p 0.0.0.0:5560:5560 -v /opt/mineru-ui/data:/app/data -e MINERU_API_URL=http://192.168.0.71:5555 mineru-ui:1.0.0`
+- 数据：`/app/data/tasks.json` + `uploads/`（源文件）；**不带鉴权**，生产需在 08 侧接 SSO/反向代理
+- 功能：三栏（队列/PDF/Markdown+JSON），按 `structured_content.json` 块级联动；上传超时 320s 与网关租约对齐

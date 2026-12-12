@@ -1,4 +1,4 @@
-MinerU Web 界面（定制版）v1.1.2
+MinerU Web 界面（定制版）v1.2.0
 Copyright (c) 2026 grigs28
 
 本产品基于 Opendatalab MinerU 的 Web 封装，包含以下第三方开源组件：
@@ -29,7 +29,15 @@ Copyright (c) 2026 grigs28
    - KaTeX (MIT)             ：数学公式渲染
    - JSZip (MIT)             ：ZIP 打包
 
-6. 模型（docker 镜像内置）
+6. MinerU 独立 UI（mineru_ui/static/vendor/，08:5560）
+   - PDF.js (Apache-2.0)      ：PDF 渲染（pdfjs-dist 5.x）
+   - marked (MIT)             ：Markdown 渲染
+   - DOMPurify (Apache-2.0/MPL-2.0)：HTML 清洗
+   - KaTeX (MIT)              ：数学公式渲染
+   - highlight.js (BSD-3-Clause)：代码高亮
+   （前端依赖取自 CHEN010325/paddleocr-local，Apache-2.0）
+
+7. 模型（docker 镜像内置）
    - MinerU2.5-Pro-2605-1.2B (OpenDataLab)：VLM 文档解析模型
 ======================================================================
 

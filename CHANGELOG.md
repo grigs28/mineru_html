@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.0] - 2026-12-12
+
+### ✨ 独立 MinerU WebUI（08:5560）
+- 新增 `mineru_ui/`：FastAPI 代理 + 原生三栏界面（左任务队列、中 PDF、右 Markdown/JSON）
+- 直接调用 71 API（经 Aster 网关 5555）：上传、任务轮询、markdown、structured_content、ZIP 下载；不接触控制口
+- PDF 使用 pdf.js 懒渲染；右栏按 `structured_content.json` 块级渲染，滚动/点击与 PDF 双向联动 + bbox 高亮
+- 上传超时与网关租约对齐（read 320s）；已部署为 08:5560 容器 `mineru-ui:1.0.0`
+- 新增 UI 基础测试（3 passed）
+
 ## [1.1.2] - 2026-12-12
 
 ### 🛡️ 引擎身份三态校验

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MinerU 工作台</title>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/static/vendor/highlight/github.min.css">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/vendor/marked/marked.min.js"></script>
+  <script src="/static/vendor/dompurify/purify.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">M</span>
+      <div>
+        <div class="brand-name">MinerU 工作台</div>
+        <div class="brand-sub">PDF 解析 · 文档联动</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="backendStatus" class="status-pill"><span class="dot"></span>连接中…</span>
+      <button id="uploadBtn" class="btn primary" type="button">上传 / 新建解析</button>
+      <input id="fileInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.tiff,.tif,.gif">
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="left-pane">
+      <div id="dropZone" class="drop-zone">
+        <div class="drop-icon">＋</div>
+        <p>拖拽 PDF / 图片到这里</p>
+        <p class="muted">或点击右上角「上传 / 新建解析」</p>
+      </div>
+      <div class="list-head">
+        <span>任务队列</span>
+        <span id="taskCount" class="muted">0</span>
+      </div>
+      <div id="taskList" class="task-list"></div>
+    </aside>
+
+    <section class="mid-pane">
+      <div class="pane-head">
+        <span id="sourceTitle" class="pane-title">源文件</span>
+        <div class="pdf-controls">
+          <span id="pageInfo" class="muted">- / -</span>
+          <button class="icon-btn" id="zoomOut" title="缩小">−</button>
+          <button class="icon-btn" id="zoomIn" title="放大">＋</button>
+          <button class="icon-btn" id="zoomFit" title="适应宽度">↔</button>
+        </div>
+      </div>
+      <div id="pdfScroll" class="pdf-scroll">
+        <div class="empty">选择左侧任务，或上传文件开始解析</div>
+      </div>
+    </section>
+
+    <section class="right-pane">
+      <div class="pane-head right-head">
+        <div class="tabs">
+          <button class="tab active" data-tab="md" type="button">Markdown</button>
+          <button class="tab" data-tab="json" type="button">JSON</button>
+        </div>
+        <div class="right-actions">
+          <button class="btn ghost" id="copyBtn" type="button">复制</button>
+          <button class="btn ghost" id="downloadBtn" type="button">下载 ZIP</button>
+        </div>
+      </div>
+      <div id="mdView" class="tab-body md-body">
+        <div class="empty">解析完成后在这里查看 Markdown</div>
+      </div>
+      <div id="jsonView" class="tab-body json-body hidden">
+        <pre id="jsonPre"></pre>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

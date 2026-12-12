@@ -1,0 +1,494 @@
+import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs'
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/vendor/pdfjs/pdf.worker.min.mjs'
+
+const $ = (id) => document.getElementById(id)
+
+const S = {
+  tasks: [],
+  selected: null,
+  resultLoadedFor: null,
+  pdfDoc: null,
+  pages: [],
+  rendered: new Set(),
+  observer: null,
+  zoom: 1,
+  fitScale: 1,
+  lastPage: 1,
+  suppressUntil: 0,
+  structured: null,
+  structuredDir: '',
+  mdFallback: '',
+  jsonText: '',
+  tab: 'md',
+  pollTimer: null,
+}
+
+const el = {
+  backendStatus: $('backendStatus'),
+  uploadBtn: $('uploadBtn'),
+  fileInput: $('fileInput'),
+  dropZone: $('dropZone'),
+  taskList: $('taskList'),
+  taskCount: $('taskCount'),
+  sourceTitle: $('sourceTitle'),
+  pageInfo: $('pageInfo'),
+  pdfScroll: $('pdfScroll'),
+  mdView: $('mdView'),
+  jsonView: $('jsonView'),
+  jsonPre: $('jsonPre'),
+  copyBtn: $('copyBtn'),
+  downloadBtn: $('downloadBtn'),
+  zoomIn: $('zoomIn'),
+  zoomOut: $('zoomOut'),
+  zoomFit: $('zoomFit'),
+}
+
+const STATUS_TEXT = {
+  pending: '等待',
+  queued: '排队',
+  processing: '解析中',
+  completed: '完成',
+  failed: '失败',
+  lost: '丢失',
+  unreachable: '不可达',
+}
+
+function setBackendStatus(ok) {
+  el.backendStatus.classList.toggle('ok', ok)
+  el.backendStatus.classList.toggle('bad', !ok)
+  el.backendStatus.lastChild.textContent = ok ? ' 在线' : ' 离线'
+}
+
+async function api(url, options) {
+  const res = await fetch(url, options)
+  if (!res.ok) {
+    let detail = ''
+    try { detail = (await res.json()).detail || '' } catch (e) { detail = '' }
+    throw new Error(detail || `HTTP ${res.status}`)
+  }
+  return res
+}
+
+async function refreshTasks() {
+  try {
+    const res = await api('/api/tasks')
+    const data = await res.json()
+    S.tasks = data.tasks || []
+    setBackendStatus(true)
+    renderTasks()
+    const selected = S.tasks.find((t) => t.task_id === S.selected)
+    if (selected && selected.status === 'completed' && S.resultLoadedFor !== S.selected) {
+      await loadResult(S.selected)
+    }
+  } catch (e) {
+    setBackendStatus(false)
+  }
+}
+
+function renderTasks() {
+  el.taskCount.textContent = String(S.tasks.length)
+  if (!S.tasks.length) {
+    el.taskList.innerHTML = '<div class="empty">还没有任务</div>'
+    return
+  }
+  const sorted = [...S.tasks].sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+  el.taskList.innerHTML = ''
+  for (const task of sorted) {
+    const item = document.createElement('div')
+    item.className = 'task-item' + (task.task_id === S.selected ? ' active' : '')
+    const status = task.status || 'pending'
+    const label = STATUS_TEXT[status] || status
+    const queueInfo = task.queued && task.queue_position ? ` · 第 ${task.queue_position} 位` : ''
+    item.innerHTML = DOMPurify.sanitize(`
+      <div class="task-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
+      <div class="task-meta">
+        <span>${formatSize(task.size)}${queueInfo}</span>
+        <span class="badge ${escapeHtml(status)}">${escapeHtml(label)}</span>
+      </div>
+      <div class="progress-bar"><i style="width:${Number(task.progress) || 0}%"></i></div>
+    `)
+    item.addEventListener('click', () => selectTask(task.task_id))
+    el.taskList.appendChild(item)
+  }
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]))
+}
+
+function formatSize(bytes) {
+  const n = Number(bytes) || 0
+  if (!n) return '-'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || [])
+  if (!files.length) return
+  const form = new FormData()
+  for (const f of files) form.append('files', f)
+  el.uploadBtn.disabled = true
+  try {
+    const res = await api('/api/upload', { method: 'POST', body: form })
+    const data = await res.json()
+    await refreshTasks()
+    if (data.task_ids && data.task_ids.length) selectTask(data.task_ids[0])
+  } catch (e) {
+    alert(`上传失败：${e.message}`)
+  } finally {
+    el.uploadBtn.disabled = false
+    el.fileInput.value = ''
+  }
+}
+
+async function selectTask(taskId) {
+  S.selected = taskId
+  S.resultLoadedFor = null
+  S.structured = null
+  S.structuredDir = ''
+  S.mdFallback = ''
+  S.jsonText = ''
+  S.lastPage = 1
+  el.mdView.innerHTML = '<div class="empty">解析完成后在这里查看 Markdown</div>'
+  el.jsonPre.textContent = ''
+  renderTasks()
+  try {
+    const task = await (await api(`/api/task/${taskId}`)).json()
+    el.sourceTitle.textContent = task.filename || taskId
+    await loadPdf(taskId)
+    if (task.status === 'completed') await loadResult(taskId)
+  } catch (e) {
+    clearPdf(`加载失败：${e.message}`)
+  }
+}
+
+function clearPdf(message) {
+  if (S.observer) { S.observer.disconnect(); S.observer = null }
+  if (S.pdfDoc) { S.pdfDoc.destroy?.(); S.pdfDoc = null }
+  S.pages = []
+  S.rendered.clear()
+  el.pdfScroll.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`
+  el.pageInfo.textContent = '- / -'
+}
+
+async function loadPdf(taskId) {
+  clearPdf('加载 PDF 中…')
+  const res = await api(`/api/task/${taskId}/source`)
+  const data = await res.arrayBuffer()
+  const doc = await pdfjsLib.getDocument({ data }).promise
+  S.pdfDoc = doc
+  S.pages = Array.from({ length: doc.numPages }, (_, i) => i + 1)
+  el.pdfScroll.innerHTML = ''
+  const first = await doc.getPage(1)
+  const base = first.getViewport({ scale: 1 })
+  const width = Math.max(240, el.pdfScroll.clientWidth - 24)
+  S.fitScale = width / base.width
+  S.zoom = 1
+  for (const n of S.pages) {
+    const wrap = document.createElement('div')
+    wrap.className = 'pdf-page-wrap'
+    wrap.dataset.page = String(n)
+    wrap.innerHTML = '<canvas></canvas><div class="bbox hidden"></div>'
+    el.pdfScroll.appendChild(wrap)
+  }
+  setupObserver()
+  el.pageInfo.textContent = `1 / ${doc.numPages}`
+  renderPage(1)
+}
+
+function setupObserver() {
+  if (S.observer) S.observer.disconnect()
+  S.observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) renderPage(Number(entry.target.dataset.page))
+    }
+  }, { root: el.pdfScroll, rootMargin: '600px 0px' })
+  el.pdfScroll.querySelectorAll('.pdf-page-wrap').forEach((w) => S.observer.observe(w))
+}
+
+async function renderPage(n) {
+  if (!S.pdfDoc || S.rendered.has(n)) return
+  S.rendered.add(n)
+  const wrap = el.pdfScroll.querySelector(`.pdf-page-wrap[data-page="${n}"]`)
+  const canvas = wrap?.querySelector('canvas')
+  if (!canvas) return
+  const page = await S.pdfDoc.getPage(n)
+  const viewport = page.getViewport({ scale: S.fitScale * S.zoom })
+  const ratio = window.devicePixelRatio || 1
+  canvas.width = Math.floor(viewport.width * ratio)
+  canvas.height = Math.floor(viewport.height * ratio)
+  canvas.style.width = '100%'
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+  await page.render({ canvasContext: ctx, viewport }).promise
+  wrap.style.minHeight = '0'
+}
+
+function rerenderVisible() {
+  S.rendered.clear()
+  const top = el.pdfScroll.getBoundingClientRect().top
+  el.pdfScroll.querySelectorAll('.pdf-page-wrap').forEach((wrap) => {
+    const rect = wrap.getBoundingClientRect()
+    if (rect.bottom > top - 800 && rect.top < window.innerHeight + 800) {
+      renderPage(Number(wrap.dataset.page))
+    }
+  })
+}
+
+function scrollPdfToPage(page) {
+  const wrap = el.pdfScroll.querySelector(`.pdf-page-wrap[data-page="${page}"]`)
+  if (!wrap) return
+  S.suppressUntil = Date.now() + 700
+  wrap.scrollIntoView({ block: 'start', behavior: 'smooth' })
+}
+
+function highlight(page, bbox) {
+  el.pdfScroll.querySelectorAll('.bbox').forEach((b) => b.classList.add('hidden'))
+  if (!Array.isArray(bbox) || bbox.length !== 4) return
+  const wrap = el.pdfScroll.querySelector(`.pdf-page-wrap[data-page="${page}"]`)
+  const box = wrap?.querySelector('.bbox')
+  if (!box) return
+  box.style.left = `${bbox[0] * 100}%`
+  box.style.top = `${bbox[1] * 100}%`
+  box.style.width = `${(bbox[2] - bbox[0]) * 100}%`
+  box.style.height = `${(bbox[3] - bbox[1]) * 100}%`
+  box.classList.remove('hidden')
+}
+
+function assetUrl(relativePath) {
+  const prefix = S.structuredDir ? `${S.structuredDir}/` : ''
+  return `/api/task/${S.selected}/asset?path=${encodeURIComponent(prefix + relativePath)}`
+}
+
+async function loadResult(taskId) {
+  S.resultLoadedFor = taskId
+  let md = null
+  try {
+    md = await (await api(`/api/task/${taskId}/markdown`)).json()
+  } catch (e) {
+    md = null
+  }
+  S.mdFallback = md?.md_content || ''
+  S.jsonText = md?.txt_content || S.mdFallback
+  S.structured = null
+  S.structuredDir = ''
+  for (const [path, dir] of [['structured_content.json', ''], ['vlm/structured_content.json', 'vlm']]) {
+    try {
+      const res = await fetch(`/api/task/${taskId}/asset?path=${encodeURIComponent(path)}`)
+      if (res.ok) {
+        const doc = await res.json()
+        if (Array.isArray(doc.pages)) {
+          S.structured = doc
+          S.structuredDir = dir
+          break
+        }
+      }
+    } catch (e) { /* try next */ }
+  }
+  renderMarkdown()
+  renderJson()
+}
+
+function blockHtml(block) {
+  const content = typeof block.content === 'string' ? block.content : ''
+  const type = block.type || 'text'
+  let html = ''
+  if (block.image_source) {
+    const captions = Array.isArray(block.captions)
+      ? block.captions.map((c) => marked.parseInline(String(c.content || ''))).join(' ')
+      : ''
+    html = `<figure><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
+  } else if (type === 'doc_title') {
+    html = `<h1>${marked.parseInline(content)}</h1>`
+  } else if (type === 'paragraph_title') {
+    html = `<h2>${marked.parseInline(content)}</h2>`
+  } else if (['header', 'footer', 'page_number'].includes(type)) {
+    html = `<div class="muted-line">${marked.parseInline(content)}</div>`
+  } else {
+    html = marked.parse(content || '')
+  }
+  return DOMPurify.sanitize(html)
+}
+
+function renderMarkdown() {
+  if (S.structured) {
+    const parts = []
+    for (const page of S.structured.pages || []) {
+      const pageNo = Number(page.page_idx) + 1
+      parts.push(`<div class="md-page-head" data-page="${pageNo}">第 ${pageNo} 页</div>`)
+      ;(page.blocks || []).forEach((block, idx) => {
+        parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${idx}">${blockHtml(block)}</div>`)
+      })
+    }
+    el.mdView.innerHTML = DOMPurify.sanitize(parts.join(''))
+  } else if (S.mdFallback) {
+    el.mdView.innerHTML = DOMPurify.sanitize(marked.parse(S.mdFallback))
+  } else {
+    el.mdView.innerHTML = '<div class="empty">没有 Markdown 结果</div>'
+  }
+}
+
+function renderJson() {
+  if (S.structured) {
+    const parts = []
+    for (const page of S.structured.pages || []) {
+      const pageNo = Number(page.page_idx) + 1
+      parts.push(`<div class="json-page-head" data-page="${pageNo}">第 ${pageNo} 页 · ${(page.blocks || []).length} 块</div>`)
+      ;(page.blocks || []).forEach((block, idx) => {
+        parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${idx}">${escapeHtml(JSON.stringify(block, null, 1))}</pre>`)
+      })
+    }
+    el.jsonView.innerHTML = DOMPurify.sanitize(parts.join(''))
+  } else {
+    let text = S.jsonText
+    try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* keep */ }
+    el.jsonView.innerHTML = `<pre id="jsonPre"></pre>`
+    el.jsonPre = document.getElementById('jsonPre')
+    el.jsonPre.textContent = text || '没有 JSON 结果'
+  }
+}
+
+function nearestPageFromScroll(container, selector) {
+  const nodes = container.querySelectorAll(selector)
+  if (!nodes.length) return null
+  const top = container.getBoundingClientRect().top
+  let best = null
+  let bestDistance = Infinity
+  for (const node of nodes) {
+    const distance = Math.abs(node.getBoundingClientRect().top - top - 12)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = Number(node.dataset.page)
+    }
+  }
+  return best
+}
+
+let pdfRaf = 0
+function onPdfScroll() {
+  if (pdfRaf) return
+  pdfRaf = requestAnimationFrame(() => {
+    pdfRaf = 0
+    const page = nearestPageFromScroll(el.pdfScroll, '.pdf-page-wrap')
+    if (!page || page === S.lastPage) return
+    S.lastPage = page
+    el.pageInfo.textContent = `${page} / ${S.pages.length}`
+    if (Date.now() < S.suppressUntil || !S.structured) return
+    S.suppressUntil = Date.now() + 700
+    const target = rightBody().querySelector(`[data-page="${page}"]`)
+    if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' })
+  })
+}
+
+function rightBody() {
+  return S.tab === 'json' ? el.jsonView : el.mdView
+}
+
+let rightRaf = 0
+function onRightScroll() {
+  if (rightRaf) return
+  rightRaf = requestAnimationFrame(() => {
+    rightRaf = 0
+    if (!S.structured || Date.now() < S.suppressUntil) return
+    const page = nearestPageFromScroll(rightBody(), '[data-page]')
+    if (!page || page === S.lastPage) return
+    S.lastPage = page
+    S.suppressUntil = Date.now() + 700
+    scrollPdfToPage(page)
+  })
+}
+
+function onRightClick(event) {
+  const block = event.target.closest('.md-block, .json-block')
+  if (!block || !S.structured) return
+  const page = Number(block.dataset.page)
+  const idx = Number(block.dataset.idx)
+  rightBody().querySelectorAll('.active').forEach((n) => n.classList.remove('active'))
+  block.classList.add('active')
+  const pageData = (S.structured.pages || []).find((p) => Number(p.page_idx) + 1 === page)
+  const b = pageData?.blocks?.[idx]
+  if (b) highlight(page, b.bbox)
+  if (Date.now() >= S.suppressUntil) {
+    S.suppressUntil = Date.now() + 700
+    scrollPdfToPage(page)
+  }
+}
+
+function switchTab(tab) {
+  S.tab = tab
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab))
+  el.mdView.classList.toggle('hidden', tab !== 'md')
+  el.jsonView.classList.toggle('hidden', tab !== 'json')
+  if (S.structured) {
+    const target = rightBody().querySelector(`[data-page="${S.lastPage}"]`)
+    if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' })
+  }
+}
+
+function bindEvents() {
+  el.uploadBtn.addEventListener('click', () => el.fileInput.click())
+  el.fileInput.addEventListener('change', () => uploadFiles(el.fileInput.files))
+  el.dropZone.addEventListener('click', () => el.fileInput.click())
+  el.dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault()
+    el.dropZone.classList.add('dragover')
+  })
+  el.dropZone.addEventListener('dragleave', () => el.dropZone.classList.remove('dragover'))
+  el.dropZone.addEventListener('drop', (e) => {
+    e.preventDefault()
+    el.dropZone.classList.remove('dragover')
+    uploadFiles(e.dataTransfer.files)
+  })
+  el.pdfScroll.addEventListener('scroll', onPdfScroll, { passive: true })
+  el.mdView.addEventListener('scroll', onRightScroll, { passive: true })
+  el.jsonView.addEventListener('scroll', onRightScroll, { passive: true })
+  el.mdView.addEventListener('click', onRightClick)
+  el.jsonView.addEventListener('click', onRightClick)
+  el.zoomIn.addEventListener('click', () => { S.zoom = Math.min(2.2, S.zoom + 0.15); rerenderVisible() })
+  el.zoomOut.addEventListener('click', () => { S.zoom = Math.max(0.5, S.zoom - 0.15); rerenderVisible() })
+  el.zoomFit.addEventListener('click', () => {
+    const width = Math.max(240, el.pdfScroll.clientWidth - 24)
+    const page = el.pdfScroll.querySelector('.pdf-page-wrap canvas')
+    if (page && page.width) S.fitScale = width / (page.width / (window.devicePixelRatio || 1) / S.zoom)
+    S.zoom = 1
+    rerenderVisible()
+  })
+  document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)))
+  el.copyBtn.addEventListener('click', async () => {
+    if (!S.mdFallback) return alert('没有可复制的 Markdown')
+    await navigator.clipboard.writeText(S.mdFallback)
+    el.copyBtn.textContent = '已复制'
+    setTimeout(() => { el.copyBtn.textContent = '复制' }, 1200)
+  })
+  el.downloadBtn.addEventListener('click', () => {
+    if (!S.selected) return alert('请先选择任务')
+    window.open(`/api/task/${S.selected}/download`, '_blank')
+  })
+  window.addEventListener('resize', () => {
+    if (!S.pdfDoc) return
+    const first = el.pdfScroll.querySelector('.pdf-page-wrap canvas')
+    if (!first) return
+    const width = Math.max(240, el.pdfScroll.clientWidth - 24)
+    S.fitScale = width / (first.width / (window.devicePixelRatio || 1) / S.zoom)
+    rerenderVisible()
+  })
+}
+
+async function checkHealth() {
+  try {
+    const res = await fetch('/health')
+    setBackendStatus(res.ok)
+  } catch (e) {
+    setBackendStatus(false)
+  }
+}
+
+bindEvents()
+checkHealth()
+refreshTasks()
+S.pollTimer = setInterval(refreshTasks, 2000)
