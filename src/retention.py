@@ -131,6 +131,8 @@ def plan_output_cleanup(
     dirs = []
     files = []
     skipped = []
+    # 未过期 file_parse 目录不参与删除，但必须计入容量，否则配额可被 /file_parse 绕过
+    pinned_bytes = 0
     for entry in root.iterdir():
         try:
             stat = entry.stat()
@@ -140,14 +142,16 @@ def plan_output_cleanup(
         if entry.is_dir():
             # /file_parse 的 per-request 目录不在 task_manager 里：只清理超过失败保留期的
             if entry.name.startswith("file_parse_"):
+                size = _dir_size(entry)
                 if mtime < failed_deadline:
                     dirs.append({
                         "name": entry.name,
                         "path": entry,
                         "mtime": mtime,
-                        "size": _dir_size(entry),
+                        "size": size,
                     })
                 else:
+                    pinned_bytes += size
                     skipped.append(entry.name)
                 continue
             if any(entry.name.startswith(prefix) for prefix in active_prefixes):
@@ -167,7 +171,7 @@ def plan_output_cleanup(
     delete_dirs = [item for item in dirs if item["mtime"] < output_deadline]
     remaining = [item for item in dirs if item not in delete_dirs]
     delete_bytes = sum(item["size"] for item in delete_dirs)
-    kept_bytes = 0
+    kept_bytes = pinned_bytes
     for item in remaining:
         if kept_bytes + item["size"] <= max_bytes:
             kept_bytes += item["size"]

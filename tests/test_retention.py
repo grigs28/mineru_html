@@ -44,3 +44,37 @@ def test_plan_output_cleanup_skips_active_and_keeps_new(tmp_path):
     names = [item["name"] for item in plan["dirs"]]
     assert names == ["oldtask_1"]
     assert "activeid_1" in plan["skipped"]
+
+
+def _sparse_file(path, size):
+    """创建逻辑大小 size 的稀疏文件，避免测试写满磁盘。"""
+    with open(path, "wb") as f:
+        f.truncate(size)
+
+
+def test_fresh_file_parse_dir_counts_toward_quota(tmp_path):
+    """未过期的 file_parse 目录不可删，但必须计入容量，否则配额可被绕过。"""
+    now = datetime(2026, 12, 12, 12, 0, 0)
+    half_gib = 600 * 1024**2
+    fresh = tmp_path / "file_parse_fresh"
+    old = tmp_path / "task_old"
+    fresh.mkdir()
+    old.mkdir()
+    _sparse_file(fresh / "blob.bin", half_gib)
+    _sparse_file(old / "blob.bin", half_gib)
+    fresh_ts = time.mktime((now - timedelta(days=1)).timetuple())
+    old_ts = time.mktime((now - timedelta(days=10)).timetuple())
+    os.utime(fresh, (fresh_ts, fresh_ts))
+    os.utime(old, (old_ts, old_ts))
+
+    plan = plan_output_cleanup(
+        tmp_path,
+        {"output_days": 30, "output_max_gb": 1, "failed_days": 7, "task_days": 30},
+        set(),
+        now=now,
+    )
+
+    # 两个目录合计 1.2 GiB：保留期内的 file_parse 占 0.6 GiB，剩余额度不够 task_old
+    assert "file_parse_fresh" in plan["skipped"]
+    assert [item["name"] for item in plan["dirs"]] == ["task_old"]
+    assert plan["usage_bytes"] >= half_gib * 2
