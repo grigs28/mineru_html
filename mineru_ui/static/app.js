@@ -64,6 +64,13 @@ const el = {
   taskSelectAll: $('taskSelectAll'),
   taskDeleteSelected: $('taskDeleteSelected'),
   taskClearAll: $('taskClearAll'),
+  uploadStatus: $('uploadStatus'),
+  uploadTitle: $('uploadTitle'),
+  uploadHint: $('uploadHint'),
+  uploadBar: $('uploadBar'),
+  uploadElapsed: $('uploadElapsed'),
+  uploadBarWrap: document.querySelector('.upload-bar'),
+  leftPane: document.querySelector('.left-pane'),
   fileSelectAll: $('fileSelectAll'),
   fileSelectionInfo: $('fileSelectionInfo'),
   fileBatchDownload: $('fileBatchDownload'),
@@ -222,24 +229,107 @@ function formatSize(bytes) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`
 }
 
-async function uploadFiles(fileList) {
+let uploadTicker = null
+let uploadStartedAt = 0
+
+function showUploadStatus(title, hint, mode = 'progress') {
+  el.uploadStatus.classList.remove('hidden', 'error', 'done')
+  el.uploadStatus.classList.toggle('error', mode === 'error')
+  el.uploadStatus.classList.toggle('done', mode === 'done')
+  el.uploadTitle.textContent = title
+  el.uploadHint.textContent = hint || ''
+  el.uploadBarWrap.classList.toggle('indeterminate', mode === 'indeterminate')
+  if (mode !== 'indeterminate' && mode !== 'progress') el.uploadBar.style.width = '0%'
+  if (!uploadTicker) {
+    uploadStartedAt = Date.now()
+    uploadTicker = setInterval(() => {
+      el.uploadElapsed.textContent = `${Math.floor((Date.now() - uploadStartedAt) / 1000)}s`
+    }, 500)
+  }
+}
+
+function hideUploadStatus(delay = 0) {
+  const finish = () => {
+    if (uploadTicker) { clearInterval(uploadTicker); uploadTicker = null }
+    el.uploadStatus.classList.add('hidden')
+    el.uploadBarWrap.classList.remove('indeterminate')
+  }
+  if (delay) setTimeout(finish, delay)
+  else finish()
+}
+
+function uploadFiles(fileList) {
   const files = Array.from(fileList || [])
   if (!files.length) return
   const form = new FormData()
   for (const f of files) form.append('files', f)
-  try {
-    const res = await api('/api/upload', { method: 'POST', body: form })
-    const data = await res.json()
-    await refreshTasks()
-    if (data.task_ids && data.task_ids.length) {
-      selectTask(data.task_ids[0])
-      closeDrawer()
-    }
-  } catch (e) {
-    alert(`上传失败：${e.message}`)
-  } finally {
-    el.fileInput.value = ''
+  showUploadStatus(`正在上传：${files[0].name}`, '正在发送文件…', 'progress')
+  el.uploadElapsed.textContent = '0s'
+  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0)
+
+  const xhr = new XMLHttpRequest()
+  xhr.open('POST', '/api/upload')
+  xhr.timeout = 360000
+  xhr.upload.onprogress = (event) => {
+    if (!event.lengthComputable) return
+    const pct = totalBytes ? Math.round((event.loaded / totalBytes) * 90) : 35
+    el.uploadBar.style.width = `${Math.max(5, Math.min(90, pct))}%`
+    el.uploadHint.textContent = `正在发送文件… ${Math.round((event.loaded / totalBytes) * 100)}%`
   }
+  xhr.upload.onload = () => {
+    el.uploadBar.style.width = '100%'
+    showUploadStatus(
+      '已提交，等待 GPU 租约 / 模型加载…',
+      '严格让卡模式：Aster 分配租约并加载模型，冷启动约 2 分钟，请稍候…',
+      'indeterminate'
+    )
+  }
+  xhr.onload = async () => {
+    let data = null
+    try { data = JSON.parse(xhr.responseText || '{}') } catch (e) { data = null }
+    if (xhr.status === 200 && data && Array.isArray(data.task_ids)) {
+      showUploadStatus('上传成功', '已加入任务队列，开始解析。', 'done')
+      el.uploadBar.style.width = '100%'
+      await refreshTasks()
+      if (data.task_ids.length) {
+        selectTask(data.task_ids[0])
+        closeDrawer()
+      }
+      hideUploadStatus(2500)
+      el.fileInput.value = ''
+      return
+    }
+    const detail = (data && (data.detail || data.error)) || `HTTP ${xhr.status}`
+    showUploadStatus('上传失败', String(detail), 'error')
+    el.uploadElapsed.textContent = '—'
+  }
+  xhr.onerror = () => showUploadStatus('上传失败', '网络错误或服务不可达，请重试。', 'error')
+  xhr.ontimeout = () => showUploadStatus('上传超时', '等待租约/加载超过 6 分钟，请稍后重试。', 'error')
+  xhr.send(form)
+}
+
+function bindDropTargets() {
+  const targets = [el.leftPane, el.dropZone].filter(Boolean)
+  const setActive = (active) => el.dropZone?.classList.toggle('dragover', active)
+  for (const target of targets) {
+    target.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      setActive(true)
+    })
+    target.addEventListener('dragleave', (e) => {
+      if (e.target === target) setActive(false)
+    })
+    target.addEventListener('drop', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setActive(false)
+      if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files)
+    })
+  }
+  // 落在页面其它区域时，阻止浏览器直接打开文件
+  window.addEventListener('dragover', (e) => { if (e.dataTransfer) e.preventDefault() })
+  window.addEventListener('drop', (e) => { if (e.dataTransfer) e.preventDefault() })
 }
 
 async function selectTask(taskId) {
@@ -529,16 +619,7 @@ function switchTab(tab) {
 function bindEvents() {
   el.fileInput.addEventListener('change', () => uploadFiles(el.fileInput.files))
   el.dropZone.addEventListener('click', () => el.fileInput.click())
-  el.dropZone.addEventListener('dragover', (e) => {
-    e.preventDefault()
-    el.dropZone.classList.add('dragover')
-  })
-  el.dropZone.addEventListener('dragleave', () => el.dropZone.classList.remove('dragover'))
-  el.dropZone.addEventListener('drop', (e) => {
-    e.preventDefault()
-    el.dropZone.classList.remove('dragover')
-    uploadFiles(e.dataTransfer.files)
-  })
+  bindDropTargets()
   el.pdfScroll.addEventListener('scroll', onPdfScroll, { passive: true })
   el.mdView.addEventListener('scroll', onRightScroll, { passive: true })
   el.jsonView.addEventListener('scroll', onRightScroll, { passive: true })

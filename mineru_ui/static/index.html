@@ -42,6 +42,15 @@
           <p>拖拽 PDF / 图片到这里</p>
           <p class="muted">点击这里选择文件</p>
         </div>
+        <div id="uploadStatus" class="upload-status hidden">
+          <div class="upload-title" id="uploadTitle">准备上传…</div>
+          <div class="upload-hint" id="uploadHint"></div>
+          <div class="upload-bar"><i id="uploadBar"></i></div>
+          <div class="upload-foot">
+            <span id="uploadElapsed">0s</span>
+            <span class="muted">严格让卡：需等待 GPU 租约</span>
+          </div>
+        </div>
         <div class="list-head">
           <label class="queue-select" title="全选 / 取消全选">
             <input type="checkbox" id="taskSelectAll">
