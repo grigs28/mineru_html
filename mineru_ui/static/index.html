@@ -11,23 +11,15 @@
   <script src="/static/vendor/dompurify/purify.min.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">M</span>
-      <div>
-        <div class="brand-name">MinerU 工作台</div>
-        <div class="brand-sub">PDF 解析 · 文档联动</div>
-      </div>
-    </div>
-    <div class="top-actions">
-      <span id="backendStatus" class="status-pill"><span class="dot"></span>连接中…</span>
-      <button id="uploadBtn" class="btn primary" type="button">上传 / 新建解析</button>
-      <input id="fileInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.tiff,.tif,.gif">
-    </div>
-  </header>
-
-  <div class="workspace">
+  <div class="app">
     <aside class="left-pane">
+      <div class="brand">
+        <span class="brand-mark">M</span>
+        <div>
+          <div class="brand-name">MinerU 工作台</div>
+          <div class="brand-sub">PDF 解析 · 文档联动</div>
+        </div>
+      </div>
       <div id="dropZone" class="drop-zone">
         <div class="drop-icon">＋</div>
         <p>拖拽 PDF / 图片到这里</p>
@@ -38,41 +30,84 @@
         <span id="taskCount" class="muted">0</span>
       </div>
       <div id="taskList" class="task-list"></div>
+      <div class="sidebar-footer">
+        <button class="footer-item" id="settingsBtn" type="button">
+          <span>系统设置</span><span class="footer-arrow">›</span>
+        </button>
+        <div class="footer-sub">模型与系统参数</div>
+        <div class="footer-item theme-row">
+          <span>浅色模式</span>
+          <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题"><i></i></button>
+        </div>
+        <div class="footer-meta">
+          <span id="uiVersion">v-</span>
+          <span id="userName">MinerU</span>
+        </div>
+        <button class="footer-item danger" id="logoutBtn" type="button">退出登录</button>
+      </div>
     </aside>
 
-    <section class="mid-pane">
-      <div class="pane-head">
-        <span id="sourceTitle" class="pane-title">源文件</span>
-        <div class="pdf-controls">
-          <span id="pageInfo" class="muted">- / -</span>
-          <button class="icon-btn" id="zoomOut" title="缩小">−</button>
-          <button class="icon-btn" id="zoomIn" title="放大">＋</button>
-          <button class="icon-btn" id="zoomFit" title="适应宽度">↔</button>
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn" id="sidebarToggle" type="button" title="折叠 / 展开左栏">☰</button>
+        <div class="top-actions">
+          <span id="backendStatus" class="status-pill"><span class="dot"></span>连接中…</span>
+          <button id="uploadBtn" class="btn primary" type="button">上传 / 新建解析</button>
+          <input id="fileInput" type="file" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.tiff,.tif,.gif">
         </div>
-      </div>
-      <div id="pdfScroll" class="pdf-scroll">
-        <div class="empty">选择左侧任务，或上传文件开始解析</div>
-      </div>
-    </section>
+      </header>
 
-    <section class="right-pane">
-      <div class="pane-head right-head">
-        <div class="tabs">
-          <button class="tab active" data-tab="md" type="button">Markdown</button>
-          <button class="tab" data-tab="json" type="button">JSON</button>
-        </div>
-        <div class="right-actions">
-          <button class="btn ghost" id="copyBtn" type="button">复制</button>
-          <button class="btn ghost" id="downloadBtn" type="button">下载 ZIP</button>
-        </div>
+      <div class="workspace">
+        <section class="mid-pane">
+          <div class="pane-head">
+            <span id="sourceTitle" class="pane-title">源文件</span>
+            <div class="pdf-controls">
+              <span id="pageInfo" class="muted">- / -</span>
+              <button class="icon-btn" id="zoomOut" title="缩小">−</button>
+              <button class="icon-btn" id="zoomIn" title="放大">＋</button>
+              <button class="icon-btn" id="zoomFit" title="适应宽度">↔</button>
+            </div>
+          </div>
+          <div id="pdfScroll" class="pdf-scroll">
+            <div class="empty">选择左侧任务，或上传文件开始解析</div>
+          </div>
+        </section>
+
+        <section class="right-pane">
+          <div class="pane-head right-head">
+            <div class="tabs">
+              <button class="tab active" data-tab="md" type="button">Markdown</button>
+              <button class="tab" data-tab="json" type="button">JSON</button>
+            </div>
+            <div class="right-actions">
+              <button class="btn ghost" id="copyBtn" type="button">复制</button>
+              <button class="btn ghost" id="downloadBtn" type="button">下载 ZIP</button>
+            </div>
+          </div>
+          <div id="mdView" class="tab-body md-body">
+            <div class="empty">解析完成后在这里查看 Markdown</div>
+          </div>
+          <div id="jsonView" class="tab-body json-body hidden">
+            <pre id="jsonPre"></pre>
+          </div>
+        </section>
       </div>
-      <div id="mdView" class="tab-body md-body">
-        <div class="empty">解析完成后在这里查看 Markdown</div>
+    </div>
+  </div>
+
+  <div id="settingsModal" class="modal-mask hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <span>系统设置</span>
+        <button class="icon-btn" id="closeSettings" type="button">×</button>
       </div>
-      <div id="jsonView" class="tab-body json-body hidden">
-        <pre id="jsonPre"></pre>
+      <div class="modal-body">
+        <div class="kv"><span>解析引擎</span><strong>MinerU 4.4.4 · vLLM 0.30</strong></div>
+        <div class="kv"><span>引擎地址</span><strong id="engineUrl">-</strong></div>
+        <div class="kv"><span>排队策略</span><strong>严格让卡（优先后台租约）</strong></div>
+        <div class="kv"><span>UI 版本</span><strong id="uiVersionModal">-</strong></div>
       </div>
-    </section>
+    </div>
   </div>
 
   <script type="module" src="/static/app.js"></script>

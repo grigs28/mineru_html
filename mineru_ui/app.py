@@ -25,6 +25,7 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.2")
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
 
@@ -69,6 +70,11 @@ def _rel_output_path(result_path: str) -> str:
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/api/version")
+async def version():
+    return {"ui_version": UI_VERSION, "engine_url": MINERU_API, "engine": "mineru-4.4.4"}
 
 
 @app.post("/api/upload")

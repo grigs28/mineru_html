@@ -42,6 +42,17 @@ const el = {
   zoomIn: $('zoomIn'),
   zoomOut: $('zoomOut'),
   zoomFit: $('zoomFit'),
+  uiVersion: $('uiVersion'),
+  userName: $('userName'),
+  settingsBtn: $('settingsBtn'),
+  settingsModal: $('settingsModal'),
+  closeSettings: $('closeSettings'),
+  themeToggle: $('themeToggle'),
+  logoutBtn: $('logoutBtn'),
+  sidebarToggle: $('sidebarToggle'),
+  appRoot: document.querySelector('.app'),
+  engineUrl: $('engineUrl'),
+  uiVersionModal: $('uiVersionModal'),
 }
 
 const STATUS_TEXT = {
@@ -469,6 +480,21 @@ function bindEvents() {
     if (!S.selected) return alert('请先选择任务')
     window.open(`/api/task/${S.selected}/download`, '_blank')
   })
+  el.settingsBtn.addEventListener('click', () => el.settingsModal.classList.remove('hidden'))
+  el.closeSettings.addEventListener('click', () => el.settingsModal.classList.add('hidden'))
+  el.settingsModal.addEventListener('click', (e) => {
+    if (e.target === el.settingsModal) el.settingsModal.classList.add('hidden')
+  })
+  el.sidebarToggle.addEventListener('click', () => {
+    applySidebar(!el.appRoot.classList.contains('sidebar-collapsed'))
+  })
+  el.themeToggle.addEventListener('click', () => {
+    const dark = document.body.dataset.theme === 'dark'
+    applyTheme(dark ? 'light' : 'dark')
+  })
+  el.logoutBtn.addEventListener('click', () => {
+    alert('登录由 08 的统一认证（SSO）管理，待接入后从这里退出。')
+  })
   window.addEventListener('resize', () => {
     if (!S.pdfDoc) return
     const first = el.pdfScroll.querySelector('.pdf-page-wrap canvas')
@@ -477,6 +503,43 @@ function bindEvents() {
     S.fitScale = width / (first.width / (window.devicePixelRatio || 1) / S.zoom)
     rerenderVisible()
   })
+}
+
+async function loadVersion() {
+  try {
+    const res = await fetch('/api/version')
+    const data = await res.json()
+    const version = `v${data.ui_version || '-'}`
+    el.uiVersion.textContent = version
+    el.uiVersionModal.textContent = version
+    el.engineUrl.textContent = data.engine_url || '-'
+  } catch (e) { /* keep placeholders */ }
+}
+
+function initSidebar() {
+  let collapsed = false
+  try { collapsed = localStorage.getItem('mineru-ui-sidebar') === 'collapsed' } catch (e) { collapsed = false }
+  applySidebar(collapsed)
+}
+
+function applySidebar(collapsed) {
+  el.appRoot.classList.toggle('sidebar-collapsed', collapsed)
+  el.sidebarToggle.setAttribute('aria-pressed', collapsed ? 'true' : 'false')
+  try { localStorage.setItem('mineru-ui-sidebar', collapsed ? 'collapsed' : 'open') } catch (e) { /* ignore */ }
+}
+
+function initTheme() {
+  let saved = 'light'
+  try { saved = localStorage.getItem('mineru-ui-theme') || 'light' } catch (e) { saved = 'light' }
+  applyTheme(saved)
+}
+
+function applyTheme(theme) {
+  const dark = theme === 'dark'
+  document.body.dataset.theme = dark ? 'dark' : 'light'
+  el.themeToggle.classList.toggle('on', dark)
+  el.themeToggle.setAttribute('aria-label', dark ? '切换浅色模式' : '切换深色模式')
+  try { localStorage.setItem('mineru-ui-theme', theme) } catch (e) { /* ignore */ }
 }
 
 async function checkHealth() {
@@ -489,6 +552,9 @@ async function checkHealth() {
 }
 
 bindEvents()
+initTheme()
+initSidebar()
+loadVersion()
 checkHealth()
 refreshTasks()
 S.pollTimer = setInterval(refreshTasks, 2000)

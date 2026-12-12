@@ -24,6 +24,8 @@ body { overflow: hidden; }
 .hidden { display: none !important; }
 .muted { color: var(--text-muted); font-size: 12px; }
 
+.app { display: flex; height: 100vh; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar {
   height: 56px;
   display: flex;
@@ -32,8 +34,9 @@ body { overflow: hidden; }
   padding: 0 18px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
+  flex: 0 0 56px;
 }
-.brand { display: flex; align-items: center; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 16px 14px 8px; }
 .brand-mark {
   width: 32px; height: 32px; border-radius: 9px;
   background: var(--primary); color: #fff;
@@ -42,7 +45,9 @@ body { overflow: hidden; }
 }
 .brand-name { font-size: 15px; font-weight: 600; }
 .brand-sub { font-size: 11px; color: var(--text-muted); }
-.top-actions { display: flex; align-items: center; gap: 12px; }
+.top-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+#sidebarToggle { font-size: 15px; }
+.app.sidebar-collapsed .left-pane { display: none; }
 .status-pill {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 12px; color: var(--text-soft);
@@ -70,12 +75,14 @@ body { overflow: hidden; }
 
 .workspace {
   display: flex;
-  height: calc(100vh - 56px);
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
 .left-pane {
   width: 300px;
   flex: 0 0 300px;
+  height: 100vh;
   background: var(--surface);
   border-right: 1px solid var(--border);
   display: flex;
@@ -223,3 +230,100 @@ body { overflow: hidden; }
   height: 100%; display: flex; align-items: center; justify-content: center;
   color: var(--text-muted); font-size: 13px; padding: 30px; text-align: center;
 }
+
+
+/* 左栏底部：系统设置 / 主题 / 用户 */
+.sidebar-footer {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border-soft);
+  padding: 8px 10px 10px;
+  background: var(--surface);
+}
+.footer-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  padding: 8px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.footer-item:hover { background: var(--border-soft); }
+.footer-item.danger { color: #c83220; }
+.footer-arrow { color: var(--text-muted); }
+.footer-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 8px 6px;
+}
+.footer-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 8px;
+  border-top: 1px dashed var(--border-soft);
+  margin-top: 4px;
+}
+.theme-row { cursor: default; }
+.theme-row:hover { background: transparent; }
+.theme-toggle {
+  width: 38px; height: 22px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--border-soft);
+  position: relative; cursor: pointer; padding: 0;
+  transition: all 160ms var(--ease);
+}
+.theme-toggle i {
+  position: absolute; top: 2px; left: 2px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.2);
+  transition: all 160ms var(--ease);
+}
+.theme-toggle.on { background: var(--primary); border-color: var(--primary); }
+.theme-toggle.on i { left: 18px; }
+
+/* 设置弹窗 */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(23, 32, 51, 0.35);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  width: min(460px, calc(100vw - 32px));
+  background: var(--surface); border-radius: var(--radius-lg);
+  box-shadow: 0 28px 72px rgba(23, 32, 51, 0.16);
+  overflow: hidden;
+}
+.modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 16px; border-bottom: 1px solid var(--border-soft);
+  font-weight: 600;
+}
+.modal-body { padding: 8px 16px 16px; }
+.kv {
+  display: flex; justify-content: space-between; gap: 12px;
+  padding: 10px 0; border-bottom: 1px dashed var(--border-soft);
+  font-size: 13px;
+}
+.kv span { color: var(--text-soft); }
+.kv strong { font-weight: 500; text-align: right; }
+
+/* 深色（浅色模式开关的反向） */
+body[data-theme="dark"] {
+  --bg: #141a24;
+  --surface: #1b2330;
+  --border: #2a3444;
+  --border-soft: #232d3c;
+  --text: #e6ecf5;
+  --text-soft: #a9b4c4;
+  --text-muted: #7c8798;
+}
+body[data-theme="dark"] .mid-pane { background: #101621; }
+body[data-theme="dark"] .md-block:hover,
+body[data-theme="dark"] .task-item:hover { background: #223048; }
+body[data-theme="dark"] .tab.active { background: #1d365c; }
+body[data-theme="dark"] .md-block img { background: #fff; }
