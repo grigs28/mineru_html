@@ -497,6 +497,15 @@ function assetUrl(relativePath) {
 }
 
 const RESULT_CACHE = new Map()
+let mdRenderToken = 0
+let jsonRenderToken = 0
+
+function scheduleIdle(fn) {
+  // 用 setTimeout 而不是 requestIdleCallback：后者在持续滚动时可能长期不触发，
+  // 导致右栏“只渲染了前几页”。每块之间让出主线程即可。
+  setTimeout(fn, 0)
+}
+
 
 function applyResult(data) {
   S.structured = data.structured || null
@@ -566,39 +575,80 @@ async function ensureMarkdown() {
   }
 }
 
+function figureStyle(block) {
+  const bbox = Array.isArray(block?.bbox) ? block.bbox : null
+  if (!bbox || bbox.length !== 4) return 'width:60%; margin-left:auto; margin-right:auto;'
+  const width = Math.max(8, Math.min(100, (bbox[2] - bbox[0]) * 100))
+  const center = (bbox[0] + bbox[2]) / 2
+  let align = 'margin-left:auto; margin-right:auto;'
+  if (center < 0.42) align = 'margin-left:0; margin-right:auto;'
+  else if (center > 0.58) align = 'margin-left:auto; margin-right:0;'
+  return `width:${width.toFixed(1)}%; ${align}`
+}
+
+function rewriteRelativeImages(html) {
+  return html.replace(/src="([^"]+)"/g, (m, src) => {
+    if (/^(https?:|data:|\/api\/|\/static\/)/.test(src)) return m
+    return `src="${assetUrl(src)}"`
+  })
+}
+
 function blockHtml(block) {
   const content = typeof block.content === 'string' ? block.content : ''
   const type = block.type || 'text'
-  let html = ''
+  if (type === 'table' && content.trim()) {
+    return DOMPurify.sanitize(rewriteRelativeImages(marked.parse(content)))
+  }
   if (block.image_source) {
     const captions = Array.isArray(block.captions)
       ? block.captions.map((c) => marked.parseInline(String(c.content || ''))).join(' ')
       : ''
-    html = `<figure><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
-  } else if (type === 'doc_title') {
-    html = `<h1>${marked.parseInline(content)}</h1>`
-  } else if (type === 'paragraph_title') {
-    html = `<h2>${marked.parseInline(content)}</h2>`
-  } else if (['header', 'footer', 'page_number'].includes(type)) {
-    html = `<div class="muted-line">${marked.parseInline(content)}</div>`
-  } else {
-    html = marked.parse(content || '')
+    const html = `<figure class="doc-figure" style="${figureStyle(block)}"><img loading="lazy" src="${assetUrl(block.image_source)}" alt="">${captions ? `<figcaption>${captions}</figcaption>` : ''}</figure>`
+    return DOMPurify.sanitize(html)
   }
-  return DOMPurify.sanitize(html)
+  if (type === 'doc_title') return `<h1>${marked.parseInline(content)}</h1>`
+  if (type === 'paragraph_title') return `<h2>${marked.parseInline(content)}</h2>`
+  if (['header', 'footer', 'page_number'].includes(type)) return `<div class="muted-line">${marked.parseInline(content)}</div>`
+  return DOMPurify.sanitize(rewriteRelativeImages(marked.parse(content || '')))
 }
 
 function renderMarkdown() {
+  const token = ++mdRenderToken
   if (S.structured) {
-    const parts = []
-    for (const page of S.structured.pages || []) {
-      const pageNo = Number(page.page_idx) + 1
-      parts.push(`<div class="md-page-head" data-page="${pageNo}">第 ${pageNo} 页</div>`)
-      ;(page.blocks || []).forEach((block, idx) => {
-        parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${idx}">${blockHtml(block)}</div>`)
-      })
+    const pages = S.structured.pages || []
+    el.mdView.innerHTML = ''
+    let pageIdx = 0
+    let blockIdx = 0
+    let firstChunk = true
+    const appendChunk = () => {
+      if (token !== mdRenderToken) return
+      const parts = []
+      let budget = firstChunk ? 160 : 40
+      firstChunk = false
+      while (pageIdx < pages.length && budget > 0) {
+        const page = pages[pageIdx]
+        const pageNo = Number(page.page_idx) + 1
+        if (blockIdx === 0) {
+          parts.push(`<div class="md-page-head" data-page="${pageNo}">第 ${pageNo} 页</div>`)
+        }
+        const blocks = page.blocks || []
+        while (blockIdx < blocks.length && budget > 0) {
+          parts.push(`<div class="md-block" data-page="${pageNo}" data-idx="${blockIdx}">${blockHtml(blocks[blockIdx])}</div>`)
+          blockIdx += 1
+          budget -= 1
+        }
+        if (blockIdx >= blocks.length) {
+          pageIdx += 1
+          blockIdx = 0
+        }
+      }
+      if (parts.length) el.mdView.insertAdjacentHTML('beforeend', parts.join(''))
+      if (pageIdx < pages.length) scheduleIdle(appendChunk)
     }
-    el.mdView.innerHTML = parts.join('')
-  } else if (S.mdFallback) {
+    appendChunk()
+    return
+  }
+  if (S.mdFallback) {
     el.mdView.innerHTML = DOMPurify.sanitize(marked.parse(S.mdFallback))
   } else {
     el.mdView.innerHTML = '<div class="empty">没有 Markdown 结果</div>'
@@ -606,23 +656,48 @@ function renderMarkdown() {
 }
 
 function renderJson() {
+  const token = ++jsonRenderToken
   if (S.structured) {
-    const parts = []
-    for (const page of S.structured.pages || []) {
-      const pageNo = Number(page.page_idx) + 1
-      parts.push(`<div class="json-page-head" data-page="${pageNo}">第 ${pageNo} 页 · ${(page.blocks || []).length} 块</div>`)
-      ;(page.blocks || []).forEach((block, idx) => {
-        parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${idx}">${escapeHtml(JSON.stringify(block, null, 1))}</pre>`)
-      })
+    const pages = S.structured.pages || []
+    el.jsonView.innerHTML = '<div id="jsonPre"></div>'
+    const container = el.jsonView.querySelector('#jsonPre')
+    el.jsonPre = container
+    let pageIdx = 0
+    let blockIdx = 0
+    let firstChunk = true
+    const appendChunk = () => {
+      if (token !== jsonRenderToken) return
+      const parts = []
+      let budget = firstChunk ? 120 : 35
+      firstChunk = false
+      while (pageIdx < pages.length && budget > 0) {
+        const page = pages[pageIdx]
+        const pageNo = Number(page.page_idx) + 1
+        const blocks = page.blocks || []
+        if (blockIdx === 0) {
+          parts.push(`<div class="json-page-head" data-page="${pageNo}">第 ${pageNo} 页 · ${blocks.length} 块</div>`)
+        }
+        while (blockIdx < blocks.length && budget > 0) {
+          parts.push(`<pre class="json-block" data-page="${pageNo}" data-idx="${blockIdx}">${escapeHtml(JSON.stringify(blocks[blockIdx], null, 1))}</pre>`)
+          blockIdx += 1
+          budget -= 1
+        }
+        if (blockIdx >= blocks.length) {
+          pageIdx += 1
+          blockIdx = 0
+        }
+      }
+      if (parts.length) container.insertAdjacentHTML('beforeend', parts.join(''))
+      if (pageIdx < pages.length) scheduleIdle(appendChunk)
     }
-    el.jsonView.innerHTML = parts.join('')
-  } else {
-    let text = S.jsonText
-    try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* keep */ }
-    el.jsonView.innerHTML = `<pre id="jsonPre"></pre>`
-    el.jsonPre = document.getElementById('jsonPre')
-    el.jsonPre.textContent = text || '没有 JSON 结果'
+    appendChunk()
+    return
   }
+  let text = S.jsonText
+  try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* keep */ }
+  el.jsonView.innerHTML = `<pre id="jsonPre"></pre>`
+  el.jsonPre = document.getElementById('jsonPre')
+  el.jsonPre.textContent = text || '没有 JSON 结果'
 }
 
 function nearestPageFromScroll(container, selector) {

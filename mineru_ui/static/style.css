@@ -755,3 +755,9 @@ body[data-theme="dark"] .btn.ghost:hover {
 }
 .upload-panel p { margin: 4px 0; }
 .upload-panel-icon { font-size: 20px; color: var(--primary); }
+
+
+/* 图片/表格块按页内 bbox 比例控制宽度与左右位置 */
+.md-block figure.doc-figure { margin: 10px 0; display: block; }
+.md-block figure.doc-figure img { width: 100%; height: auto; }
+.md-block figure.doc-figure figcaption { text-align: center; }
