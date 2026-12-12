@@ -680,3 +680,36 @@ body[data-theme="dark"] .icon-btn:hover { color: #dbe8ff; border-color: #3a5679;
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+
+/* 全屏兜底：确保 html/body/app 都铺满视口 */
+html:fullscreen, html:fullscreen body { width: 100%; height: 100%; }
+html:fullscreen .app { width: 100vw; height: 100vh; }
+.task-time { color: var(--text-muted); }
+
+
+/* 按钮基础样式（重建） */
+.btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius-pill);
+  padding: 8px 16px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 160ms var(--ease);
+}
+.btn:hover { border-color: var(--primary); color: var(--primary-deep); box-shadow: var(--shadow-sm); }
+.btn.primary {
+  background: linear-gradient(135deg, var(--primary), var(--violet));
+  border-color: transparent; color: #fff;
+  box-shadow: 0 10px 24px rgba(33, 116, 253, 0.32);
+}
+.btn.primary:hover { filter: brightness(1.06); color: #fff; }
+.btn.ghost { background: transparent; }
+body[data-theme="dark"] .btn.ghost {
+  color: #c3cedf; border-color: #24344b; background: transparent;
+}
+body[data-theme="dark"] .btn.ghost:hover {
+  color: #dbe8ff; border-color: #3a5679; background: #101a28;
+}

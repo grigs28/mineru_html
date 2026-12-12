@@ -161,6 +161,7 @@ function renderTasks() {
         <div class="task-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
         <div class="task-meta">
           <span class="task-size">${formatSize(task.size)}${queueInfo}</span>
+          <span class="task-time">${escapeHtml(taskTimeText(task))}</span>
           <span class="badge ${escapeHtml(status)}" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
         </div>
         ${reason}
@@ -225,6 +226,36 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]))
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0))
+  if (total < 60) return `${total}s`
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  if (minutes < 60) return `${minutes}m ${rest}s`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
+}
+
+function taskTimeText(task) {
+  if (task.processing_time) return `用时 ${formatDuration(task.processing_time)}`
+  const start = task.start_time ? Date.parse(task.start_time) : NaN
+  const end = task.end_time ? Date.parse(task.end_time) : NaN
+  if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
+    return `用时 ${formatDuration((end - start) / 1000)}`
+  }
+  if (!Number.isNaN(start) && task.status === 'processing') {
+    return `用时 ${formatDuration((Date.now() - start) / 1000)}`
+  }
+  const waitingStatus = ['uploaded', 'waiting', 'pending', 'queued']
+  if (waitingStatus.includes(task.status)) {
+    const created = typeof task.created_at === 'number'
+      ? task.created_at * 1000
+      : (task.created_at ? Date.parse(task.created_at) : NaN)
+    if (!Number.isNaN(created)) return `等待 ${formatDuration((Date.now() - created) / 1000)}`
+  }
+  return ''
 }
 
 function formatSize(bytes) {

@@ -32,7 +32,7 @@ STATE_FILE = DATA_DIR / "tasks.json"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.22")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.26")
 BATCH_MAX_TASKS = int(os.getenv("MINERU_UI_BATCH_MAX_TASKS", "200"))
 TIMEOUT = httpx.Timeout(connect=5.0, read=320.0, write=900.0, pool=10.0)
 ASSET_EXTS = {".json", ".md", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
@@ -72,6 +72,17 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MinerU UI", version=UI_VERSION, lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _no_store_ui_assets(request, call_next):
+    """UI 资源禁止缓存，避免部署后新旧 HTML/CSS/JS 混用。"""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path in (
+        "/static/app.js", "/static/style.css", "/static/index.html"
+    ):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
 
 _state_lock = threading.Lock()
 _submit_queue: asyncio.Queue | None = None
