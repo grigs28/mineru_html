@@ -536,3 +536,16 @@ def test_concurrent_requests_keep_their_own_loading_card():
         assert sorted(lease.acquired) == [0, 1]
         assert sorted(control.loads) == [0, 1]
     asyncio.run(run())
+
+
+def test_health_matches_ocr_gateway_heartbeat_contract():
+    async def run():
+        service, lease, control, _ = _make_service()
+        await service.acquire_for_work()
+        h = service.health()
+        assert h["ok"] is True
+        assert h["domain"] == "OCR"
+        assert isinstance(h["serving"], int) and not isinstance(h["serving"], bool) and h["serving"] >= 0
+        assert isinstance(h["waiting"], int) and h["waiting"] >= 0
+        assert isinstance(h["oldest_wait_s"], (int, float))
+    asyncio.run(run())

@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.2.37] - 2026-12-17
+
+### 🐛 修复 70 OCR 域心跳被中心跳过
+- 70 多卡控制器 `/health` 补齐中心 OCR 域心跳契约字段：`domain: "OCR"`、`serving`（当前在途/活跃请求数）、`waiting`、`oldest_wait_s`
+- 修复前 imagehub 节点观测报 `OCR.serving 不是非负整数` 并跳过 OCR 域；修复后中心 `/api/cluster/status` 同时出现 `srv-d314847b` 与 `srv-70` 的 OCR 心跳（159 tests）
+
 ## [1.2.36] - 2026-12-17
 
 ### ✨ 08 WebUI 改走 50 中心入口（多服务器任务分发）

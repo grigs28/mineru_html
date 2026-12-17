@@ -153,6 +153,8 @@ class MultiCardService:
         self.config = config_client.last
         self.task_map: dict[str, int] = {}
         self.waiting = 0
+        self._wait_seq = 0
+        self._waiter_since: dict[int, float] = {}
         self._bg_tasks: list[asyncio.Task] = []
         self._api_http: httpx.AsyncClient | None = None
 
@@ -247,6 +249,9 @@ class MultiCardService:
         """
         deadline = time.monotonic() + self.settings.work_wait_s
         self.waiting += 1
+        self._wait_seq += 1
+        wait_seq = self._wait_seq
+        self._waiter_since[wait_seq] = self._clock()
         token = object()
         my_loading: CardState | None = None
         assigned = False
@@ -337,6 +342,7 @@ class MultiCardService:
         finally:
             if not assigned and my_loading is not None and my_loading.reserved_by is token:
                 my_loading.reserved_by = None
+            self._waiter_since.pop(wait_seq, None)
             self.waiting = max(0, self.waiting - 1)
 
     async def release_inflight(self, gpu: int) -> None:
@@ -674,12 +680,19 @@ class MultiCardService:
             state = "serving"
         elif any(c["model_state"] == "ready" for c in cards):
             state = "ready"
+        serving = sum(int(c["active"]) for c in cards)
+        waiting = len(self._waiter_since)
+        now = self._clock()
+        oldest = max(0.0, now - min(self._waiter_since.values())) if self._waiter_since else 0.0
         return {
             "ok": True,
             "controller": "mineru-multicard",
+            "domain": "OCR",
             "version": "0.1.0",
             "state": state,
-            "waiting": self.waiting,
+            "serving": serving,
+            "waiting": waiting,
+            "oldest_wait_s": round(oldest, 3),
             "server_id": self.config.server_id,
             "allowed_gpus": list(self.config.allowed_gpus),
             "config_revision": self.config.revision,
