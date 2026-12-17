@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.41] - 2026-12-17
+
+### 🛡️ 清卡器安全加固 + 多任务实测
+- 清卡器正向识别自身进程：只排除 `cards.json.container` 对应的 Docker 容器 cgroup 与控制器自身 PID；不再用命令行子串猜测；无容器身份时 fail-closed 不排除任何进程
+- `_force_reclaim` 遇到受保护 systemd 单元/容器（docker/containerd/ssh/mineru/imagehub 等）直接跳过，绝不 fall through 到 kill；普通服务先 `systemctl stop`、普通容器先 `docker stop`，仍存活才 SIGTERM/SIGKILL
+- 进程身份使用 `/proc/<pid>/stat` starttime；每次 stop/kill 前复核，kill 优先 `pidfd_open + pidfd_send_signal`，防止 PID 复用误杀
+- `MINERU_CTRL_AUTO_RELEASE_LEASE` 改为显式 opt-in（默认 0；71/70 `/etc/mineru/multicard.env` 显式设为 1，按运维要求“干完活退租保留模型”）
+- 多任务实测（10 个任务经 08→50 路由）：71 5 个（01/03/05/07/09）；70 5 个（GPU0：02/04/08，GPU1：06/10）；过程中 GPU0 先完成退租保留模型、70 因并发需求拉起了 GPU1；全部完成后三卡均 `loaded_hot` 且租约为空、中心 `leases=[]`；加固后再测热复用 0.209s 成功
+
 ## [1.2.40] - 2026-12-17
 
 ### ✨ 干活前清卡（unload→stop→kill）与干完活“退租不卸载”

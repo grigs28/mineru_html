@@ -31,7 +31,7 @@ class Settings:
     config_ttl_s: float = 60.0
     idle_grace_s: float = 15.0
     auto_unload: bool = False
-    auto_release_lease: bool = True
+    auto_release_lease: bool = False
     lease_release_grace_s: float = 0.0
     cleanup_enabled: bool = True
     cleanup_url: str = "https://127.0.0.1:5569/api/internal/image/release"
@@ -67,7 +67,7 @@ class Settings:
             config_ttl_s=float(os.getenv("MINERU_CTRL_CONFIG_TTL_S", "60")),
             idle_grace_s=float(os.getenv("MINERU_CTRL_IDLE_GRACE_S", "15")),
             auto_unload=os.getenv("MINERU_CTRL_AUTO_UNLOAD", "0").strip().lower() in ("1", "true", "yes", "on"),
-            auto_release_lease=os.getenv("MINERU_CTRL_AUTO_RELEASE_LEASE", "1").strip().lower() in ("1", "true", "yes", "on"),
+            auto_release_lease=os.getenv("MINERU_CTRL_AUTO_RELEASE_LEASE", "0").strip().lower() in ("1", "true", "yes", "on"),
             lease_release_grace_s=float(os.getenv("MINERU_CTRL_LEASE_RELEASE_GRACE_S", "0")),
             cleanup_enabled=os.getenv("MINERU_CTRL_CLEANUP_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on"),
             cleanup_url=os.getenv("MINERU_CTRL_CLEANUP_URL", "https://127.0.0.1:5569/api/internal/image/release"),

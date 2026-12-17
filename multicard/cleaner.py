@@ -14,13 +14,15 @@ import httpx
 
 from .config import Settings
 
-OWN_CMDLINE_MARKERS = ("gradio_app.py", "VLLM::EngineCore", "-m multicard", "mineru_router")
 DENY_SYSTEMD_UNITS = {
     "docker.service", "containerd.service", "ssh.service", "sshd.service",
     "mineru-controller.service", "mineru-router.service",
     "imagehub.service", "imagehub-agent.service",
     "paddleocr-controller.service", "paddleocr-gateway.service",
 }
+DENY_SYSTEMD_PREFIXES = ("docker", "containerd", "systemd-", "ssh", "mineru-", "imagehub")
+DENY_CONTAINERS = {"mineru-web", "mineru-web-0", "mineru-web-1", "mineru-controller", "mineru-router"}
+DENY_CONTAINER_PREFIXES = ("mineru-web", "mineru-controller", "mineru-router", "imagehub")
 
 
 @dataclass
@@ -34,8 +36,9 @@ class CleanResult:
 
 
 class CardCleaner:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, own_containers: tuple[str, ...] | list[str] = ()) -> None:
         self.settings = settings
+        self._own_containers = tuple(c for c in own_containers if c)
         self._token_cache: str | None = None
 
     async def _run(self, cmd: list[str], timeout: float = 10.0) -> str | None:
@@ -52,8 +55,46 @@ class CardCleaner:
         except Exception:
             return None
 
+    async def _own_container_ids(self) -> set[str]:
+        """只认本控制器管理的卡容器 ID（正向身份，不用命令行子串）。"""
+        ids: set[str] = set()
+        for name in self._own_containers:
+            out = await self._run(["docker", "inspect", "--format", "{{.Id}}", name], timeout=10.0)
+            if out:
+                cid = out.strip()
+                if len(cid) >= 12 and all(ch in "0123456789abcdef" for ch in cid.lower()):
+                    ids.add(cid.lower())
+        return ids
+
+    @staticmethod
+    def _proc_starttime(pid: int) -> str | None:
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            fields = text.rsplit(")", 1)[1].split()
+            return fields[19]  # starttime (field 22)
+        except (IndexError, ValueError):
+            return None
+
+    def _pid_same(self, pid: int, starttime: str | None) -> bool:
+        return bool(starttime) and self._proc_starttime(pid) == starttime
+
+    def _is_own_pid(self, pid: int, own_ids: set[str]) -> bool:
+        if pid == os.getpid():
+            return True
+        # 无法正向确认卡容器身份时不排除任何进程（fail-closed）
+        if not own_ids:
+            return False
+        try:
+            cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").lower()
+        except OSError:
+            return False
+        return any(cid in cgroup for cid in own_ids)
+
     async def gpu_processes(self, gpu: int) -> list[dict] | None:
-        """返回目标物理 GPU 上的计算进程 [{pid, used_mb, own}]；查询失败 None。"""
+        """返回目标物理 GPU 上的计算进程 [{pid, used_mb, own, starttime}]；查询失败 None。"""
         gpus = await self._run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"])
         if gpus is None:
             return None
@@ -68,6 +109,7 @@ class CardCleaner:
         apps = await self._run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader"])
         if apps is None:
             return None
+        own_ids = await self._own_container_ids()
         result: list[dict] = []
         for line in apps.splitlines():
             parts = [p.strip() for p in line.split(",")]
@@ -75,22 +117,16 @@ class CardCleaner:
                 continue
             try:
                 pid = int(parts[1])
-                mb_text = parts[2].replace("MiB", "").strip()
-                used = int(float(mb_text))
+                used = int(float(parts[2].replace("MiB", "").strip()))
             except ValueError:
                 continue
-            result.append({"pid": pid, "used_mb": used, "own": self._is_own_pid(pid)})
+            starttime = self._proc_starttime(pid)
+            result.append({
+                "pid": pid, "used_mb": used,
+                "own": self._is_own_pid(pid, own_ids),
+                "starttime": starttime,
+            })
         return result
-
-    def _is_own_pid(self, pid: int) -> bool:
-        if pid == os.getpid():
-            return True
-        try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        except OSError:
-            return False
-        cmd = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
-        return any(marker in cmd for marker in OWN_CMDLINE_MARKERS)
 
     def _load_cleanup_token(self) -> str:
         if self._token_cache is not None:
@@ -152,46 +188,77 @@ class CardCleaner:
             return name
         return None
 
+    def _signal_pid(self, pid: int, starttime: str | None, sig: int) -> bool:
+        """用 pidfd（若可用）并在发信号前再次核对 starttime，防 PID 复用误杀。"""
+        fd = None
+        try:
+            if hasattr(os, "pidfd_open"):
+                try:
+                    fd = os.pidfd_open(pid)
+                except OSError:
+                    return False
+            if not self._pid_same(pid, starttime):
+                return False
+            if fd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(fd, sig)
+            else:
+                os.kill(pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     async def _force_reclaim(self, procs: list[dict]) -> list[str]:
-        """清不掉时的升级顺序：先 stop（systemd/docker），仍占着才 kill。"""
+        """清不掉时的升级顺序：先 stop（systemd/docker），仍占着才 kill。
+
+        受保护的系统单元/容器直接跳过，绝不 fall through 到 kill。
+        每个动作前都核对 /proc starttime，防止 PID 复用误伤新进程。
+        """
         killed: list[str] = []
         for proc in procs:
             if proc.get("own"):
                 continue
             pid = int(proc["pid"])
-            if not Path(f"/proc/{pid}").exists():
+            starttime = proc.get("starttime")
+            if not self._pid_same(pid, starttime):
                 continue
             unit = self._systemd_unit(pid)
-            if unit and unit not in DENY_SYSTEMD_UNITS and not unit.startswith(("docker", "containerd", "systemd-", "ssh")):
+            if unit:
+                if unit in DENY_SYSTEMD_UNITS or unit.startswith(DENY_SYSTEMD_PREFIXES):
+                    continue
+                if not self._pid_same(pid, starttime):
+                    continue
                 await self._run(["systemctl", "stop", unit], timeout=30.0)
                 killed.append(f"unit:{unit}")
                 await asyncio.sleep(0.5)
                 if not Path(f"/proc/{pid}").exists():
                     continue
-            container = await self._container_name(pid)
-            if container:
-                await self._run(["docker", "stop", "-t", "10", container], timeout=30.0)
-                killed.append(f"container:{container}")
-                await asyncio.sleep(0.5)
-                if not Path(f"/proc/{pid}").exists():
-                    continue
-            # 最后才 kill（TERM → KILL）
-            try:
-                os.kill(pid, signal.SIGTERM)
+            else:
+                container = await self._container_name(pid)
+                if container:
+                    if container in DENY_CONTAINERS or container.startswith(DENY_CONTAINER_PREFIXES):
+                        continue
+                    if not self._pid_same(pid, starttime):
+                        continue
+                    await self._run(["docker", "stop", "-t", "10", container], timeout=30.0)
+                    killed.append(f"container:{container}")
+                    await asyncio.sleep(0.5)
+                    if not Path(f"/proc/{pid}").exists():
+                        continue
+            # 最后才 kill（TERM → KILL），每次先核对身份
+            if self._signal_pid(pid, starttime, signal.SIGTERM):
                 killed.append(f"pid:{pid}")
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                continue
             for _ in range(10):
-                if not Path(f"/proc/{pid}").exists():
+                if not self._pid_same(pid, starttime):
                     break
                 await asyncio.sleep(0.2)
-            if Path(f"/proc/{pid}").exists():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            if self._pid_same(pid, starttime):
+                self._signal_pid(pid, starttime, signal.SIGKILL)
         return killed
 
     @staticmethod

@@ -19,8 +19,10 @@ def test_force_reclaim_stops_systemd_unit_before_kill(monkeypatch):
 
     monkeypatch.setattr(c, "_run", fake_run)
     monkeypatch.setattr(c, "_systemd_unit", lambda pid: "comfyui-h3.service")
-    monkeypatch.setattr("multicard.cleaner.Path.exists", lambda self: True)
-    asyncio.run(c._force_reclaim([{"pid": 999999999, "used_mb": 14548, "own": False}]))
+    monkeypatch.setattr(c, "_proc_starttime", lambda pid: "123")
+    asyncio.run(c._force_reclaim([
+        {"pid": 999999999, "used_mb": 14548, "own": False, "starttime": "123"}
+    ]))
     assert calls and calls[0][:3] == ["systemctl", "stop", "comfyui-h3.service"]
 
 
@@ -35,16 +37,40 @@ def test_force_reclaim_stops_container_before_kill(monkeypatch):
     monkeypatch.setattr(c, "_run", fake_run)
     monkeypatch.setattr(c, "_systemd_unit", lambda pid: None)
     monkeypatch.setattr(c, "_container_id", lambda pid: "a" * 64)
-    monkeypatch.setattr("multicard.cleaner.Path.exists", lambda self: True)
-    asyncio.run(c._force_reclaim([{"pid": 999999999, "used_mb": 6000, "own": False}]))
+    monkeypatch.setattr(c, "_proc_starttime", lambda pid: "123")
+    asyncio.run(c._force_reclaim([
+        {"pid": 999999999, "used_mb": 6000, "own": False, "starttime": "123"}
+    ]))
     stops = [cmd for cmd in calls if cmd[:2] == ["docker", "stop"]]
     assert stops == [["docker", "stop", "-t", "10", "paddle-v6"]]
+
+
+def test_protected_systemd_unit_is_never_killed(monkeypatch):
+    c = _cleaner()
+    calls = []
+
+    async def fake_run(cmd, timeout=10.0):
+        calls.append(cmd)
+        return ""
+
+    monkeypatch.setattr(c, "_run", fake_run)
+    monkeypatch.setattr(c, "_systemd_unit", lambda pid: "docker.service")
+    monkeypatch.setattr(c, "_proc_starttime", lambda pid: "123")
+    killed = asyncio.run(c._force_reclaim([
+        {"pid": 999999999, "used_mb": 14548, "own": False, "starttime": "123"}
+    ]))
+    assert calls == [] and killed == []
+
+
+def test_own_pid_fails_closed_without_container_identity():
+    c = _cleaner()
+    assert c._is_own_pid(1, set()) is False
 
 
 def test_clean_prefers_image_release_before_force(monkeypatch):
     c = _cleaner()
     order = []
-    procs = {"other": [{"pid": 1, "used_mb": 14548, "own": False}]}
+    procs = {"other": [{"pid": 1, "used_mb": 14548, "own": False, "starttime": "1"}]}
 
     async def gpu_processes(gpu):
         return procs["other"]

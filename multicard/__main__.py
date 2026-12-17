@@ -32,7 +32,10 @@ def build_service(settings: Settings) -> MultiCardService:
         domain=settings.domain,
     )
     control_client = ControlClient(settings)
-    cleaner = CardCleaner(settings) if settings.cleanup_enabled else None
+    cleaner = (
+        CardCleaner(settings, own_containers=tuple(c.container for c in cards.values() if c.container))
+        if settings.cleanup_enabled else None
+    )
     return MultiCardService(
         cards, settings, config_client, lease_client, control_client, cleaner=cleaner
     )
