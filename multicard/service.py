@@ -140,6 +140,7 @@ class MultiCardService:
         lease_client: LeaseClient,
         control_client: ControlClient,
         *,
+        cleaner=None,
         clock=time.time,
     ) -> None:
         self.cards: dict[int, CardState] = {gpu: CardState(spec=spec) for gpu, spec in sorted(cards.items())}
@@ -147,6 +148,7 @@ class MultiCardService:
         self.config_client = config_client
         self.lease_client = lease_client
         self.control_client = control_client
+        self.cleaner = cleaner
         self._clock = clock
         self._lock = asyncio.Lock()
         self._shutdown = asyncio.Event()
@@ -307,18 +309,26 @@ class MultiCardService:
                             assigned = True
                             return card
                         now = self._clock()
+                        # 优先复用“模型仍在显存、已退租”的卡：只需重新拿租约，不冷加载
+                        hot = [
+                            c for c in allowed
+                            if c.model_state == "loaded_hot" and c.lease is None
+                            and c.reserved_by is None and now >= c.next_try_at
+                        ]
                         idle = [
                             c for c in allowed
                             if c.model_state == "idle" and c.lease is None
                             and c.reserved_by is None and now >= c.next_try_at
                         ]
-                        if idle:
-                            card = min(idle, key=lambda c: c.spec.gpu)
+                        if hot or idle:
+                            is_hot = bool(hot)
+                            card = min(hot if is_hot else idle, key=lambda c: c.spec.gpu)
                             card.model_state = "loading"
                             card.reserved_by = token
                             card.last_error = None
                             card.activation_task = asyncio.create_task(
-                                self._activate_card(card), name=f"mineru-ctrl-load-{card.spec.gpu}"
+                                self._activate_card(card, hot=is_hot),
+                                name=f"mineru-ctrl-load-{card.spec.gpu}",
                             )
                             my_loading = card
                             started = card
@@ -396,8 +406,9 @@ class MultiCardService:
                 card.next_try_at = now + max(2.0, self.settings.retry_backoff_s)
                 card.last_error = f"{message}; {err}"
 
-    async def _activate_card(self, card: CardState) -> None:
+    async def _activate_card(self, card: CardState, hot: bool = False) -> None:
         acquired: Lease | None = None
+        fallback_state = "loaded_hot" if hot else "idle"
         try:
             async with card.lock:
                 try:
@@ -406,12 +417,26 @@ class MultiCardService:
                     )
                 except LeaseError as exc:
                     async with self._lock:
-                        card.model_state = "idle"
+                        card.model_state = fallback_state
                         card.next_try_at = self._clock() + self.settings.retry_backoff_s
                         card.last_error = f"lease: {exc}"
                     return
                 async with self._lock:
                     card.lease = acquired
+                if self.cleaner is not None and self.settings.cleanup_enabled:
+                    try:
+                        clean = await self.cleaner.clean(card.spec.gpu)
+                    except Exception as exc:  # noqa: BLE001
+                        clean = type("R", (), {"ok": False, "error": f"cleanup_error:{type(exc).__name__}"})()
+                    if not clean.ok:
+                        released = await self._release_lease_safe(card, acquired)
+                        async with self._lock:
+                            card.lease = None if released else acquired
+                            card.model_state = fallback_state if released else "error"
+                            card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                            card.last_error = f"cleanup: {clean.error}"
+                        acquired = None
+                        return
                 try:
                     await self.control_client.load(card.spec)
                 except asyncio.CancelledError:
@@ -430,7 +455,7 @@ class MultiCardService:
             else:
                 async with self._lock:
                     if card.model_state == "loading":
-                        card.model_state = "idle"
+                        card.model_state = fallback_state
                         card.next_try_at = self._clock() + self.settings.retry_backoff_s
                         card.last_error = "cancelled"
             raise
@@ -439,13 +464,13 @@ class MultiCardService:
                 await self._fail_activation(card, acquired, f"activate: {type(exc).__name__}")
             else:
                 async with self._lock:
-                    card.model_state = "idle"
+                    card.model_state = fallback_state
                     card.next_try_at = self._clock() + self.settings.retry_backoff_s
                     card.last_error = f"activate: {type(exc).__name__}"
         finally:
             async with self._lock:
                 if card.model_state == "loading":
-                    card.model_state = "idle"
+                    card.model_state = fallback_state
                     card.next_try_at = self._clock() + self.settings.retry_backoff_s
 
     async def _release_lease_safe(self, card: CardState, lease: Lease | None) -> bool:
@@ -489,11 +514,86 @@ class MultiCardService:
                     card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
             return released
 
-    async def unload_all(self) -> tuple[int, dict[str, Any]]:
+    async def _release_lease_keep_model(self, card: CardState) -> bool:
+        """干完活退租但保留显存里的模型（loaded_hot）。"""
+        async with card.lock:
+            async with self._lock:
+                if card.model_state != "ready" or card.lease is None or card.busy != 0:
+                    return False
+                lease = card.lease
+                card.model_state = "loaded_hot"
+            released = await self._release_lease_safe(card, lease)
+            async with self._lock:
+                if released:
+                    if card.lease is lease:
+                        card.lease = None
+                    card.last_error = None
+                else:
+                    card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+                    card.last_error = "lease_release_failed"
+            return released
+
+    async def _unload_model_only(self, card: CardState, force: bool = False) -> bool:
+        """卸载已加载（可能未持租约）的卡；失败且允许时重启容器兜底。"""
+        async with card.lock:
+            async with self._lock:
+                if card.model_state not in ("ready", "loaded_hot") or card.busy != 0:
+                    return False
+                card.model_state = "unloading"
+            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+            if not ok and (force or self.settings.unload_force_fallback) and card.spec.container:
+                if await self._force_restart_card(card):
+                    ok, err = True, None
+            if not ok:
+                async with self._lock:
+                    card.model_state = "error"
+                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = err
+                return False
+            lease = card.lease
+            released = True
+            if lease is not None:
+                released = await self._release_lease_safe(card, lease)
+            async with self._lock:
+                card.model_state = "idle"
+                card.lease = None if released else lease
+                card.next_try_at = 0.0
+                card.last_error = None if released else "lease_release_failed"
+                if not released:
+                    card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+            return released
+
+    async def _force_restart_card(self, card: CardState) -> bool:
+        container = card.spec.container
+        if not container:
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "restart", container,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=120.0)
+        except Exception:
+            return False
+        if rc != 0:
+            return False
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                health = await self.control_client.health(card.spec)
+                if not health.get("model_loaded"):
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+        return False
+
+    async def unload_all(self, force: bool = False) -> tuple[int, dict[str, Any]]:
         """显式 unload 请求：全释放所有已加载卡并释放租约。
 
         忙/正在加载/有等待请求时直接 409，不取消激活任务、不打断在途工作。
         通过时在同一把调度锁内把所有待卸载卡置为 unloading，阻止新请求选到它们。
+        ``force=True`` 或默认兜底时，控制面卸载失败会 docker restart 该卡容器强制释放。
         """
         cards = list(self.cards.values())
         async with self._lock:
@@ -525,6 +625,11 @@ class MultiCardService:
                         results.append({"gpu": card.spec.gpu, "ok": False, "error": "busy"})
                         continue
                 ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+                force_restarted = False
+                if not ok and (force or self.settings.unload_force_fallback) and card.spec.container:
+                    if await self._force_restart_card(card):
+                        ok, err = True, None
+                        force_restarted = True
                 if not ok:
                     async with self._lock:
                         card.model_state = "error"
@@ -545,6 +650,7 @@ class MultiCardService:
                     card.next_try_at = 0.0
                 results.append({
                     "gpu": card.spec.gpu, "ok": released, "released": released,
+                    "force_restarted": force_restarted,
                     "error": None if released else "lease_release_failed",
                 })
         results.sort(key=lambda r: r.get("gpu", 0))
@@ -681,6 +787,26 @@ class MultiCardService:
 
     async def _tick_card(self, card: CardState, now: float) -> None:
         lease = card.lease
+        if card.model_state == "loaded_hot":
+            if lease is not None:
+                # 退租保留模型失败后的重试
+                if now < card.release_retry_at:
+                    return
+                if await self._release_lease_safe(card, lease):
+                    async with self._lock:
+                        if card.lease is lease:
+                            card.lease = None
+                    card.last_error = None
+                else:
+                    card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+                return
+            disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
+            if disallowed or (
+                self.settings.auto_unload
+                and now - card.last_active >= self.settings.idle_grace_s
+            ):
+                await self._unload_model_only(card, force=disallowed)
+            return
         # 退租失败/卸载失败后遗留租约：按退避重试 release（LeaseLost 视为已释放）
         if card.model_state == "idle":
             if lease is None or now < card.release_retry_at:
@@ -725,6 +851,9 @@ class MultiCardService:
                 and now - card.last_active >= self.settings.idle_grace_s
             ):
                 await self._unload_and_release(card, force=disallowed)
+            elif self.settings.auto_release_lease and now >= card.last_active + self.settings.lease_release_grace_s:
+                # 干完活：退租但保留显存里的模型
+                await self._release_lease_keep_model(card)
 
     async def aclose(self) -> None:
         await self.stop()
@@ -743,7 +872,7 @@ class MultiCardService:
             state = "loading"
         elif any(c["model_state"] == "ready" and c["active"] > 0 for c in cards):
             state = "serving"
-        elif any(c["model_state"] == "ready" for c in cards):
+        elif any(c["model_state"] in ("ready", "loaded_hot") for c in cards):
             state = "ready"
         serving = sum(int(c["active"]) for c in cards)
         waiting = len(self._waiter_since)

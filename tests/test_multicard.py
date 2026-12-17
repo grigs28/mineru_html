@@ -123,6 +123,7 @@ def _make_service(**kw):
     order = []
     lease = FakeLeaseClient(busy=kw.pop("busy", ()), order=order)
     control = FakeControl(order=order)
+    cleaner = kw.pop("cleaner", None)
     clock = {"t": 1000.0}
     service = MultiCardService(
         {0: _spec(0), 1: _spec(1)},
@@ -130,6 +131,7 @@ def _make_service(**kw):
         FakeConfig(),
         lease,
         control,
+        cleaner=cleaner,
         clock=lambda: clock["t"],
     )
     return service, lease, control, clock
@@ -565,7 +567,7 @@ def test_health_matches_ocr_gateway_heartbeat_contract():
 
 def test_auto_unload_disabled_keeps_model_until_unload_request():
     async def run():
-        service, lease, control, clock = _make_service(auto_unload=False)
+        service, lease, control, clock = _make_service(auto_unload=False, auto_release_lease=False)
         card = await service.acquire_for_work()
         await service.register_tasks(card.spec.gpu, ["t1"])
         await service.release_inflight(card.spec.gpu)
@@ -613,4 +615,82 @@ def test_unload_all_rejects_loading_or_reserved_card():
         status2, body2 = await service.unload_all()
         assert status2 == 200 and body2["ok"] is True
         assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+class FakeCleaner:
+    def __init__(self, ok=True, error=None):
+        self.ok = ok
+        self.error = error
+        self.calls: list[int] = []
+
+    async def clean(self, gpu: int):
+        self.calls.append(gpu)
+        return type("CleanResult", (), {"ok": self.ok, "error": self.error})()
+
+
+def test_idle_releases_lease_but_keeps_model_loaded():
+    async def run():
+        service, lease, control, clock = _make_service(
+            auto_unload=False, auto_release_lease=True, lease_release_grace_s=0
+        )
+        card = await service.acquire_for_work()
+        await service.register_tasks(card.spec.gpu, ["t1"])
+        await service.release_inflight(card.spec.gpu)
+        card.tasks["t1"] = "completed"
+        clock["t"] += 1
+        await service.tick_once()
+        assert card.model_state == "loaded_hot"
+        assert card.lease is None
+        assert lease.released == [card.spec.gpu]
+        assert control.unloads == []
+
+        # 新任务：重新拿租约，复用已加载模型
+        again = await service.acquire_for_work()
+        assert again.spec.gpu == card.spec.gpu
+        assert again.model_state == "ready" and again.lease is not None
+        assert lease.acquired == [card.spec.gpu, card.spec.gpu]
+        assert control.unloads == []
+        await service.release_inflight(again.spec.gpu)
+        await service.unload_all()
+        assert control.unloads == [card.spec.gpu]
+        assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+def test_cleaner_failure_aborts_load_and_releases_lease():
+    async def run():
+        cleaner = FakeCleaner(ok=False, error="image_busy")
+        service, lease, control, _ = _make_service(
+            work_wait_s=0.5, cleaner=cleaner, auto_release_lease=False
+        )
+        service.config.allowed_gpus = (0,)
+        with pytest.raises(Exception):
+            await service.acquire_for_work()
+        assert cleaner.calls == [0]
+        assert lease.acquired == [0]
+        assert lease.released == [0]
+        assert control.loads == []
+        assert service.cards[0].model_state == "idle"
+        assert "cleanup" in (service.cards[0].last_error or "")
+    asyncio.run(run())
+
+
+def test_cleaner_runs_before_load_and_reuse():
+    async def run():
+        cleaner = FakeCleaner(ok=True)
+        service, lease, control, clock = _make_service(
+            cleaner=cleaner, auto_release_lease=True, lease_release_grace_s=0
+        )
+        card = await service.acquire_for_work()
+        assert cleaner.calls == [0]
+        assert control.loads == [0]
+        await service.release_inflight(card.spec.gpu)
+        clock["t"] += 1
+        await service.tick_once()
+        assert card.model_state == "loaded_hot"
+        # 热复用也先清卡，再 load(already)
+        await service.acquire_for_work()
+        assert cleaner.calls == [0, 0]
+        assert control.loads == [0, 0]
     asyncio.run(run())

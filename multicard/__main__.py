@@ -6,6 +6,7 @@ import logging
 import uvicorn
 
 from .app import create_app
+from .cleaner import CardCleaner
 from .center_config import CenterConfigClient, load_center_token
 from .config import Settings, load_cards
 from .lease import LeaseClient
@@ -31,7 +32,10 @@ def build_service(settings: Settings) -> MultiCardService:
         domain=settings.domain,
     )
     control_client = ControlClient(settings)
-    return MultiCardService(cards, settings, config_client, lease_client, control_client)
+    cleaner = CardCleaner(settings) if settings.cleanup_enabled else None
+    return MultiCardService(
+        cards, settings, config_client, lease_client, control_client, cleaner=cleaner
+    )
 
 
 def main() -> None:

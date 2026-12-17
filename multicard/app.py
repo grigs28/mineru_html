@@ -128,16 +128,16 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         if not _control_token_ok(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         h = service.health()
-        h["model_loaded"] = any(c["model_state"] in ("ready", "loading") for c in h["cards"])
+        h["model_loaded"] = any(c["model_state"] in ("ready", "loading", "loaded_hot") for c in h["cards"])
         h["active_requests"] = h.get("serving", 0)
         h["waiting_requests"] = h.get("waiting", 0)
         return JSONResponse(h)
 
     @app.post("/control/unload")
-    async def control_unload(request: Request):
+    async def control_unload(request: Request, force: bool = False):
         if not _control_token_ok(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
-        status_code, body = await service.unload_all()
+        status_code, body = await service.unload_all(force=force)
         return JSONResponse(body, status_code=status_code)
 
     @app.get("/status")

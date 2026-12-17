@@ -1,5 +1,17 @@
 # 更新日志
 
+## [1.2.40] - 2026-12-17
+
+### ✨ 干活前清卡（unload→stop→kill）与干完活“退租不卸载”
+- 新增 `multicard/cleaner.py`：拿卡租约后、加载/复用模型前检查目标物理卡其它进程显存（排除自身 MinerU 进程，阈值默认 1024MiB）
+  - 先调 ImageHub 内部释放接口 `POST /api/internal/image/release` 优雅卸载图像后端（ComfyUI 等）
+  - 仍清不掉时先 `systemctl stop` 对应服务 / `docker stop` 对应容器，最后才 SIGTERM/SIGKILL 占用进程
+  - 清理失败不加载、释放租约、退避重试
+- 控制器默认干完活**退租但保留显存里的模型**（`loaded_hot`）：任务结束 `busy=0` 后 `release` 卡租约（`MINERU_CTRL_AUTO_RELEASE_LEASE=1`），不调 `/control/unload`；下次任务重新申请同组租约后直接复用已加载模型
+- `POST /control/unload` 全释放（shutdown EngineCore）并支持 `?force=1`；控制面卸载失败时可按卡容器名 `docker restart` 兜底（`unload_force_fallback` 默认开），保证租约释放前显存已空
+- `cards.json` 每卡增加可选 `container` 字段；71/70 已配置（`mineru-web` / `mineru-web-0/1`）
+- 70 实测：清卡前 ComfyUI 占 GPU0/1 各约 14.5GB → 调 ImageHub release 后 `comfyui-h3.service` inactive、GPU1 14859→1MiB；加载任务完成后卡为 `loaded_hot`（模型保留 GPU0 5784MiB）、中心租约已释放 `leases=[]`；热复用新任务耗时 0.211s；`POST /control/unload` 3.12s 全释放到 273MiB，任务列表仍保留；169 tests
+
 ## [1.2.39] - 2026-12-17
 
 ### 🛡️ 安全审核修复：unload 竞态与控制令牌作用域
