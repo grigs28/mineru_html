@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.2.38] - 2026-12-17
+
+### ✨ 干完活不自动释放；unload 请求全释放显存
+- MinerU 控制后端卸载默认改为 `shutdown`（退出 EngineCore，显存全释放）；`MINERU_CONTROL_UNLOAD_MODE=sleep` 可恢复原 sleep(level=1) 秒级唤醒模式
+- 多卡控制器默认不再空闲自动 unload/退租（`MINERU_CTRL_AUTO_UNLOAD=0`）：任务完成后保持模型加载与租约，下一次任务直接复用；配置收缩/停机仍会安全卸载
+- 控制器新增显式控制接口：`POST /control/unload`（卸载所有已加载卡、确认显存释放后释放租约；忙时返回 409）、`GET /control/health`（需 `X-Control-Token`，匹配控制器状态令牌或任一卡控制令牌）
+- 71 也切换到 70 同款 `mineru-controller.service`（停用 Aster `ocr-gateway.service`），71/70 使用同一镜像 `mineru-web:1.2.38`
+- 实测：71/70 冷加载并完成任务后等待 >15s 仍保持 `ready` + 租约（不自动释放，71 GPU 5717 MiB、70 GPU0 含 ComfyUI 20389 MiB）；经 `POST /control/unload`（各约 2.4–3.1s）后 EngineCore 退出、租约释放、中心 `leases=[]`，71 显存 5717→266 MiB、70 仅剩 ComfyUI 与 ~256 MiB 主进程上下文（EngineCore 704MB 及权重全部释放）；全释放后再次任务可正常冷加载（有 torch compile 缓存时约 19s）并回到 ready+租约；控制器忙时 unload 返回 409
+- 说明：全释放后主 `gradio_app.py` 进程仍保留约 256 MiB CUDA 上下文（保留任务列表/结果不丢），要彻底 0 MiB 需重启主进程/容器（会丢内存任务列表）
+
 ## [1.2.37] - 2026-12-17
 
 ### 🐛 修复 70 OCR 域心跳被中心跳过

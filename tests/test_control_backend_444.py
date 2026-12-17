@@ -36,7 +36,7 @@ class SlowProbeEngine(FakeEngine444):
         return False
 
 
-def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_present=None):
+def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_present=None, unload_mode="sleep"):
     calls = {"preload": 0, "shutdown": 0}
 
     def _preload():
@@ -51,6 +51,7 @@ def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_presen
         preload=preload or _preload,
         shutdown=shutdown or _shutdown,
         process_present=process_present or (lambda: False),
+        unload_mode=unload_mode,
     )
     return backend, calls
 
@@ -244,3 +245,20 @@ def test_preload_444_cache_key_matches_parse_path(monkeypatch):
     assert calls[0] == calls[1]
     assert calls[0]["enable_sleep_mode"] is True
     assert calls[0]["max_concurrency"] == 128
+
+
+def test_unload_shutdown_mode_full_release_444(monkeypatch):
+    import os
+    from src.control.mineru_backend import _resolve_unload_mode
+    engine = FakeEngine444()
+    backend, calls = _backend(engine, gpu=0, unload_mode="shutdown")
+    gpu = asyncio.run(backend.unload_model(timeout=5))
+    assert calls["shutdown"] == 1
+    assert engine.sleep_calls == 0
+    assert gpu == 0
+
+    # 默认（未显式配置）为 shutdown；显式 sleep 仍可走旧路径
+    monkeypatch.delenv("MINERU_CONTROL_UNLOAD_MODE", raising=False)
+    assert _resolve_unload_mode() == "shutdown"
+    monkeypatch.setenv("MINERU_CONTROL_UNLOAD_MODE", "sleep")
+    assert _resolve_unload_mode() == "sleep"

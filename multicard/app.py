@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, quote, unquote
 
@@ -113,6 +114,31 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     @app.get("/health")
     async def health():
         return JSONResponse(_public_health())
+
+    def _control_token_ok(request: Request) -> bool:
+        got = request.headers.get("x-control-token") or ""
+        if not got:
+            return False
+        tokens = {settings.status_token}
+        tokens.update(c.spec.control_token for c in service.cards.values())
+        return any(t and secrets.compare_digest(got, t) for t in tokens)
+
+    @app.get("/control/health")
+    async def control_health(request: Request):
+        if not _control_token_ok(request):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        h = service.health()
+        h["model_loaded"] = any(c["model_state"] in ("ready", "loading") for c in h["cards"])
+        h["active_requests"] = h.get("serving", 0)
+        h["waiting_requests"] = h.get("waiting", 0)
+        return JSONResponse(h)
+
+    @app.post("/control/unload")
+    async def control_unload(request: Request):
+        if not _control_token_ok(request):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        status_code, body = await service.unload_all()
+        return JSONResponse(body, status_code=status_code)
 
     @app.get("/status")
     async def status(request: Request):

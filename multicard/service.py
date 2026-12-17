@@ -489,6 +489,52 @@ class MultiCardService:
                     card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
             return released
 
+    async def unload_all(self) -> tuple[int, dict[str, Any]]:
+        """显式 unload 请求：全释放所有已加载卡并释放租约（忙时拒绝，不打断任务）。"""
+        async with self._lock:
+            busy = [c.spec.gpu for c in self.cards.values() if c.busy > 0]
+        if busy:
+            return 409, {"ok": False, "error": "busy", "busy_gpus": busy}
+        results: list[dict[str, Any]] = []
+        for card in list(self.cards.values()):
+            if card.activation_task and not card.activation_task.done():
+                card.activation_task.cancel()
+                try:
+                    await card.activation_task
+                except Exception:
+                    pass
+            async with card.lock:
+                async with self._lock:
+                    if card.model_state == "idle" and card.lease is None:
+                        results.append({"gpu": card.spec.gpu, "ok": True, "already": True})
+                        continue
+                    card.model_state = "unloading"
+                ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+                if not ok:
+                    async with self._lock:
+                        card.model_state = "error"
+                        card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                        card.last_error = err
+                    results.append({"gpu": card.spec.gpu, "ok": False, "error": err})
+                    continue
+                lease = card.lease
+                released = True
+                if lease is not None:
+                    released = await self._release_lease_safe(card, lease)
+                async with self._lock:
+                    card.model_state = "idle"
+                    card.lease = None if released else lease
+                    card.last_error = None if released else "lease_release_failed"
+                    if not released:
+                        card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+                    card.next_try_at = 0.0
+                results.append({
+                    "gpu": card.spec.gpu, "ok": released, "released": released,
+                    "error": None if released else "lease_release_failed",
+                })
+        ok_all = all(r.get("ok") for r in results)
+        return (200 if ok_all else 500), {"ok": ok_all, "cards": results}
+
     async def handle_lease_lost(self, card: CardState, lease: Lease) -> None:
         async with card.lock:
             async with self._lock:
@@ -658,7 +704,10 @@ class MultiCardService:
             return
         if card.model_state == "ready" and lease is not None and card.busy == 0:
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
-            if disallowed or now - card.last_active >= self.settings.idle_grace_s:
+            if disallowed or (
+                self.settings.auto_unload
+                and now - card.last_active >= self.settings.idle_grace_s
+            ):
                 await self._unload_and_release(card, force=disallowed)
 
     async def aclose(self) -> None:

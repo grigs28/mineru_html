@@ -3,7 +3,7 @@
 # containers.env 变量：CTRL0/CTRL1（每卡控制令牌）、MAINT（维护令牌）、SESSION（会话密钥）
 set -euo pipefail
 source /etc/mineru/containers.env
-IMAGE="${MINERU_IMAGE:-mineru-web:1.2.31}"
+IMAGE="${MINERU_IMAGE:-mineru-web:1.2.38}"
 
 run_card() {
   local name=$1 gpu=$2 apiport=$3 ctlport=$4 idx=$5 ctrl=$6
@@ -16,7 +16,7 @@ run_card() {
     -v "/opt/mineru/web_mineru-${idx}/config:/app/config" \
     -e MINERU_MODEL_SOURCE=local -e MINERU_MODEL_SMALL_BACKEND=onnx -e MINERU_MODEL_ONNX_DEVICE=cpu \
     -e MINERU_MODEL_VLM_ENGINE=vllm -e MINERU_DEVICE_MODE=cuda:0 \
-    -e MINERU_CONTROL_AUTO_LOAD=0 -e MINERU_HEADLESS=1 \
+    -e MINERU_CONTROL_AUTO_LOAD=0 -e MINERU_HEADLESS=1 -e MINERU_CONTROL_UNLOAD_MODE=shutdown \
     -e MINERU_CONTROL_TOKEN="$ctrl" -e MINERU_MAINTENANCE_TOKEN="$MAINT" \
     -e SESSION_SECRET="$SESSION" -e YZ_APP_ID=15 -e TZ=Asia/Shanghai \
     --health-cmd "curl -f http://localhost:7860/api/version || exit 1" \

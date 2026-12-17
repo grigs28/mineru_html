@@ -29,6 +29,7 @@ class Settings:
     engine: str = "mineru"
     config_ttl_s: float = 60.0
     idle_grace_s: float = 15.0
+    auto_unload: bool = False
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
@@ -55,6 +56,7 @@ class Settings:
             engine=os.getenv("MINERU_CTRL_ENGINE", "mineru"),
             config_ttl_s=float(os.getenv("MINERU_CTRL_CONFIG_TTL_S", "60")),
             idle_grace_s=float(os.getenv("MINERU_CTRL_IDLE_GRACE_S", "15")),
+            auto_unload=os.getenv("MINERU_CTRL_AUTO_UNLOAD", "0").strip().lower() in ("1", "true", "yes", "on"),
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),

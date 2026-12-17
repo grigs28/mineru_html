@@ -6,7 +6,9 @@
 - 每个 GPU 预创建一个 `mineru-web` 容器（`device_ids` 固定宿主机物理卡、常驻运行、`MINERU_CONTROL_AUTO_LOAD=0`）；
 - 来任务先选允许的空闲卡，向中心申请单卡租约（`domain=OCR`, `gpus=[gpu]`, `group_id=mineru-gpu-<gpu>`），再调该卡 `/control/load`，就绪后转发；
 - 已有就绪卡满载且还有允许的空闲卡时，为后续并发请求再申请另一张卡租约并加载；
-- 某卡任务清空且超过空闲宽限期后，调 `/control/unload`（vLLM sleep），确认后 `release` 该卡租约；另一张卡不受影响；
+- 默认**干完活不自动释放**（`MINERU_CTRL_AUTO_UNLOAD=0`）：任务完成后保持模型加载与租约，下次任务直接复用；配置收缩/停机仍会安全卸载
+- 收到 `POST /control/unload`（`X-Control-Token` 为控制器状态令牌或任一卡控制令牌）时：卸载所有已加载卡并确认显存释放后释放租约；忙（active>0）返回 409；`GET /control/health` 返回聚合控制状态
+- MinerU 容器默认 `MINERU_CONTROL_UNLOAD_MODE=shutdown`（全释放 EngineCore；主进程保留任务列表，约留 256MiB CUDA 上下文）；设 `sleep` 可恢复 vLLM sleep 秒级唤醒
 - 对外仍暴露原 MinerU API（默认 `0.0.0.0:5555`），按 `task_id` 把查询/Markdown/下载/输出文件路由回创建任务的卡，`/api/tasks` 聚合两张卡；启动/停止时卸载残留模型并释放租约。
 
 ## 配置

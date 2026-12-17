@@ -25,7 +25,7 @@ class FakeEngine:
         self.sleeping = False
 
 
-def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_present=None):
+def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_present=None, unload_mode="sleep"):
     calls = {"preload": 0, "shutdown": 0}
 
     def _preload():
@@ -40,6 +40,7 @@ def _backend(engine=None, gpu=16500, preload=None, shutdown=None, process_presen
         preload=preload or _preload,
         shutdown=shutdown or _shutdown,
         process_present=process_present,
+        unload_mode=unload_mode,
     ), calls
 
 

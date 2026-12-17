@@ -6,6 +6,7 @@ preload / shutdown 注入假实现。
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Callable, Optional
 
@@ -15,6 +16,13 @@ from .service import UNLOAD_GPU_THRESHOLD_MB
 
 SLEEP_TIMEOUT_S = 30.0
 GPU_POLL_INTERVAL_S = 0.5
+
+
+def _resolve_unload_mode(value: str | None = None) -> str:
+    """卸载模式：shutdown（退出 EngineCore，显存全释放）或 sleep（vLLM sleep，秒级唤醒）。"""
+    mode = (value if value is not None else os.getenv("MINERU_CONTROL_UNLOAD_MODE", "shutdown"))
+    mode = str(mode or "shutdown").strip().lower()
+    return "sleep" if mode == "sleep" else "shutdown"
 
 
 async def _probe_sleeping(engine, timeout: float) -> Optional[bool]:
@@ -91,12 +99,14 @@ class MinerU345Backend:
         preload: Optional[Callable[[], None]] = None,
         shutdown: Optional[Callable[[], None]] = None,
         process_present: Optional[Callable[[], bool]] = None,
+        unload_mode: Optional[str] = None,
     ):
         self._engine_provider = engine_provider or _get_async_llm
         self._measure_gpu = measure_gpu or _default_measure_gpu
         self._preload = preload or _default_preload
         self._shutdown = shutdown or _default_shutdown
         self._process_present = process_present or _default_process_present
+        self._unload_mode = _resolve_unload_mode(unload_mode)
 
     def engine_loaded(self) -> bool:
         try:
@@ -138,6 +148,15 @@ class MinerU345Backend:
         return int((time.monotonic() - started) * 1000)
 
     async def unload_model(self, timeout: float) -> int:
+        if self._unload_mode == "shutdown":
+            # 全释放：退出 EngineCore 子进程（主进程/任务记录保留），下次 load 冷加载
+            await asyncio.wait_for(asyncio.to_thread(self._shutdown), timeout=timeout)
+            gpu = await self._wait_gpu_released(timeout)
+            from .gpu import reset_engine_pid
+
+            reset_engine_pid()
+            return gpu
+
         engine = self._engine_provider()
         if engine is None:
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)
@@ -311,12 +330,14 @@ class MinerU444Backend:
         preload: Optional[Callable[[], None]] = None,
         shutdown: Optional[Callable[[], None]] = None,
         process_present: Optional[Callable[[], bool]] = None,
+        unload_mode: Optional[str] = None,
     ):
         self._engine_provider = engine_provider or _get_async_llm_444
         self._measure_gpu = measure_gpu or _default_measure_gpu
         self._preload = preload or _default_preload_444
         self._shutdown = shutdown or _default_shutdown_444
         self._process_present = process_present or _default_process_present
+        self._unload_mode = _resolve_unload_mode(unload_mode)
 
     def engine_loaded(self) -> bool:
         try:
@@ -357,6 +378,15 @@ class MinerU444Backend:
         return int((time.monotonic() - started) * 1000)
 
     async def unload_model(self, timeout: float) -> int:
+        if self._unload_mode == "shutdown":
+            # 全释放：退出 EngineCore 子进程（主进程/任务记录保留），下次 load 冷加载
+            await asyncio.wait_for(asyncio.to_thread(self._shutdown), timeout=timeout)
+            gpu = await self._wait_gpu_released(timeout)
+            from .gpu import reset_engine_pid
+
+            reset_engine_pid()
+            return gpu
+
         engine = self._engine_provider()
         if engine is None:
             gpu = await asyncio.to_thread(self.measure_gpu_mem_mb)

@@ -23,6 +23,7 @@ def _settings(**kw) -> Settings:
     defaults = dict(
         work_wait_s=2.0,
         idle_grace_s=10.0,
+        auto_unload=True,
         lease_ttl_s=900,
         lease_renew_ratio=0.4,
         per_card_capacity=1,
@@ -416,6 +417,12 @@ def test_proxy_routes_work_and_task_affinity():
                 assert r.status_code == 401
                 r = await client.get("/status", headers={"X-Controller-Token": "ctrl-secret"})
                 assert r.status_code == 200 and r.json()["allowed_gpus"] == [0, 1]
+                r = await client.post("/control/unload")
+                assert r.status_code == 401
+                r = await client.get("/control/health", headers={"X-Control-Token": "ctrl-secret"})
+                assert r.status_code == 200 and r.json()["ok"] is True
+                r = await client.post("/control/unload", headers={"X-Control-Token": "ctrl-secret"})
+                assert r.status_code in (200, 409)
             finally:
                 await proxy_client.aclose()
 
@@ -548,4 +555,37 @@ def test_health_matches_ocr_gateway_heartbeat_contract():
         assert isinstance(h["serving"], int) and not isinstance(h["serving"], bool) and h["serving"] >= 0
         assert isinstance(h["waiting"], int) and h["waiting"] >= 0
         assert isinstance(h["oldest_wait_s"], (int, float))
+    asyncio.run(run())
+
+
+def test_auto_unload_disabled_keeps_model_until_unload_request():
+    async def run():
+        service, lease, control, clock = _make_service(auto_unload=False)
+        card = await service.acquire_for_work()
+        await service.register_tasks(card.spec.gpu, ["t1"])
+        await service.release_inflight(card.spec.gpu)
+        card.tasks["t1"] = "completed"
+        clock["t"] += 100
+        await service.tick_once()
+        assert card.model_state == "ready"
+        assert card.lease is not None and lease.released == []
+        assert control.unloads == []
+
+        status, body = await service.unload_all()
+        assert status == 200 and body["ok"] is True
+        assert control.unloads == [card.spec.gpu]
+        assert lease.released == [card.spec.gpu]
+        assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+def test_unload_all_rejects_busy_card():
+    async def run():
+        service, lease, control, _ = _make_service(auto_unload=False)
+        card = await service.acquire_for_work()
+        await service.register_tasks(card.spec.gpu, ["t1"])
+        status, body = await service.unload_all()
+        assert status == 409 and body["error"] == "busy"
+        assert control.unloads == [] and lease.released == []
+        assert card.model_state == "ready"
     asyncio.run(run())
