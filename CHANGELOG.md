@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.2.36] - 2026-12-17
+
+### ✨ 08 WebUI 改走 50 中心入口（多服务器任务分发）
+- 新增 `mineru_router/`（50 本机 `127.0.0.1:7880`，systemd `mineru-router.service`）：nginx `https://192.168.0.50:8443/mineru/` 反代到该路由
+- 任务分发：`/api/upload_with_progress`、`/file_parse` 按 `active + reserved` 选负载最低服务器并预留名额，并发/连续任务会分到 71 和 70 两台
+- 任务亲和：记录 `task_id → 服务器`，状态/Markdown/ZIP/输出原始文件按任务回原机；路由重启后逐台探测恢复；`/api/tasks`、`/api/file_list` 聚合两台，队列启停/清理类接口广播
+- 维护接口：`/api/retention` 校验 08 的 `X-Maintenance-Token` 后，用 71/70 各自的维护令牌转发；GET 设置取第一台、占用求和，POST/清理广播两台
+- 部署：50 nginx 新增 `/mineru/` location（已备份原配置）；08 容器环境 `MINERU_API_URL=https://192.168.0.50:8443/mineru`（镜像仍 `mineru-ui:1.0.44`）
+- 实测：经 08 上传 2 个并行任务分别落到 71 与 70 GPU0；中文文件名任务同样分到 71/70；两侧 Markdown、asset(结构化 JSON)、ZIP 下载、PDF 源文件均 200；08 系统设置读写经路由正常；浏览器打开 08 列表 67 个任务、点击 70 上任务可加载 12 页 PDF 与 Markdown，无控制台/HTTP 错误；158 tests
+
 ## [1.2.35] - 2026-12-17
 
 ### ✨ 70 MinerU 多卡控制器

@@ -1,0 +1,469 @@
+"""50 上的 MinerU 多服务器路由：08 WebUI 调中心入口，分发到 71/70。"""
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, urlsplit
+
+from . import __version__
+from .config import ServerSpec, Settings
+from .state import (
+    RouterState,
+    aggregate_retention,
+    extract_task_id,
+    merge_file_lists,
+    merge_task_lists,
+    parse_task_ids,
+    task_id_from_output_path,
+)
+
+log = logging.getLogger("mineru.router")
+
+WORK_PATHS = {"/api/upload_with_progress", "/file_parse"}
+BROADCAST_PATHS = {
+    "/api/file_list",
+    "/api/remove_file",
+    "/api/clear_all",
+    "/api/delete_output_files",
+    "/api/queue/start",
+    "/api/queue/stop",
+    "/api/start_background_processing",
+}
+TOKEN_PATHS = {"/api/retention", "/api/maintenance/cleanup"}
+HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    "accept-encoding", "x-maintenance-token",
+}
+POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mineru-router")
+
+
+def request_upstream(
+    spec: ServerSpec,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    parts = urlsplit(spec.url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, resp.getheaders(), data
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class RouterServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, settings: Settings, state: RouterState):
+        super().__init__(addr, RouterHandler)
+        self.settings = settings
+        self.state = state
+
+
+class RouterHandler(BaseHTTPRequestHandler):
+    server: RouterServer
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):
+        log.info("%s - " + fmt, self.address_string(), *args)
+
+    # ── 基础响应 ────────────────────────────────────────────────
+    def _send_json(self, status: int, payload: object) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_upstream(self, status: int, headers, data: bytes) -> None:
+        self.send_response(status)
+        for key, value in headers:
+            if key.lower() in ("connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"):
+                continue
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_body(self) -> bytes | None:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = bytearray()
+            while True:
+                line = self.rfile.readline(64)
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    return None
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(4096)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    break
+                if len(chunks) + size > self.server.settings.max_body_bytes:
+                    return None
+                chunks.extend(self.rfile.read(size))
+                self.rfile.read(2)
+            return bytes(chunks)
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len or 0)
+        except ValueError:
+            return None
+        if length < 0 or length > self.server.settings.max_body_bytes:
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _headers_for(self, spec: ServerSpec | None = None, *, maintenance: bool = False) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, value in self.headers.items():
+            if key.lower() in HOP_HEADERS:
+                continue
+            out[key] = value
+        out["Accept-Encoding"] = "identity"
+        if maintenance and spec is not None and spec.maintenance_token:
+            out["X-Maintenance-Token"] = spec.maintenance_token
+        return out
+
+    def _forward(
+        self,
+        spec: ServerSpec,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout: float,
+    ) -> tuple[int, list[tuple[str, str]], bytes] | None:
+        try:
+            result = request_upstream(spec, method, path, headers, body, timeout)
+            self.server.state.mark_reachable(spec.id, True)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            log.warning("forward to %s failed: %s", spec.id, type(exc).__name__)
+            self.server.state.mark_reachable(spec.id, False)
+            return None
+
+    def _fetch_all(self, path: str, timeout: float) -> list[tuple[ServerSpec, int, bytes]]:
+        state = self.server.state
+
+        def one(spec: ServerSpec):
+            try:
+                status, _headers, data = request_upstream(
+                    spec, "GET", path, {"Accept-Encoding": "identity"}, b"", timeout
+                )
+                state.mark_reachable(spec.id, True)
+                return spec, status, data
+            except Exception:
+                state.mark_reachable(spec.id, False)
+                return spec, 0, b""
+
+        futures = [POOL.submit(one, spec) for spec in state.servers]
+        return [f.result() for f in futures]
+
+    def _aggregate_tasks(self, timeout: float) -> tuple[int, bytes]:
+        state = self.server.state
+        results = self._fetch_all("/api/tasks", timeout)
+        lists = []
+        ok = 0
+        for spec, status, data in results:
+            if status != 200:
+                continue
+            try:
+                items = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            ok += 1
+            state.ingest_tasks(spec.id, items)
+            lists.append(items)
+        if ok == 0:
+            return 503, b'{"error":"upstream_unreachable"}'
+        return 200, json.dumps(merge_task_lists(lists), ensure_ascii=False).encode("utf-8")
+
+    def _aggregate_file_list(self, timeout: float) -> tuple[int, bytes]:
+        results = self._fetch_all("/api/file_list", timeout)
+        lists = []
+        ok = 0
+        for _spec, status, data in results:
+            if status != 200:
+                continue
+            try:
+                items = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            ok += 1
+            lists.append(items)
+        if ok == 0:
+            return 503, b'{"error":"upstream_unreachable"}'
+        return 200, json.dumps(merge_file_lists(lists), ensure_ascii=False).encode("utf-8")
+
+    def _broadcast(self, method: str, path: str, body: bytes, *, maintenance: bool = False) -> tuple[int, list, bytes]:
+        state = self.server.state
+        results: list[tuple[int, list, bytes]] = []
+        for spec in state.servers:
+            headers = self._headers_for(spec, maintenance=maintenance)
+            res = self._forward(spec, method, path, headers, body, self.server.settings.forward_timeout_s)
+            if res is not None:
+                results.append(res)
+        if not results:
+            return 502, [], b'{"error":"upstream_unreachable"}'
+        for status, headers, data in results:
+            if status < 400:
+                return status, headers, data
+        return results[-1]
+
+    def _resolve_task_server(self, task_id: str) -> ServerSpec | None:
+        state = self.server.state
+        spec = state.task_server(task_id)
+        if spec is not None:
+            return spec
+        for candidate in state.servers:
+            res = self._forward(
+                candidate, "GET", f"/api/task/{quote(task_id, safe='')}",
+                {"Accept-Encoding": "identity"}, b"", self.server.settings.short_timeout_s,
+            )
+            if res is not None and res[0] == 200:
+                state.map_task(task_id, candidate.id)
+                return candidate
+        return None
+
+    def _retention_get(self) -> None:
+        state = self.server.state
+        results = []
+        parsed = []
+        for spec in state.servers:
+            headers = self._headers_for(spec, maintenance=True)
+            res = self._forward(spec, "GET", "/api/retention", headers, b"", self.server.settings.short_timeout_s)
+            if res is None:
+                continue
+            status, _h, data = res
+            results.append((status, data))
+            if status == 200:
+                try:
+                    item = json.loads(data.decode("utf-8"))
+                except Exception:
+                    continue
+                if isinstance(item, dict):
+                    parsed.append(item)
+        merged = aggregate_retention(parsed)
+        if merged is None:
+            status, data = results[-1] if results else (502, b'{"error":"upstream_unreachable"}')
+            self._send_upstream(status, [("Content-Type", "application/json")], data)
+            return
+        self._send_json(200, merged)
+
+    # ── 主处理 ──────────────────────────────────────────────────
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def do_PUT(self):
+        self._handle()
+
+    def do_DELETE(self):
+        self._handle()
+
+    def do_HEAD(self):
+        self._handle()
+
+    def _handle(self):
+        settings = self.server.settings
+        state = self.server.state
+        method = self.command
+        raw_path = self.path
+        parts = urlsplit(raw_path)
+        path = parts.path or "/"
+        query = parts.query
+
+        # 健康与状态
+        if path == "/health" and method in ("GET", "HEAD"):
+            snap = state.snapshot()
+            self._send_json(200, {
+                "ok": True, "router": "mineru-router", "version": __version__,
+                **snap,
+            })
+            return
+
+        body = self._read_body()
+        if body is None:
+            self._send_json(413, {"error": "request_body_too_large_or_invalid"})
+            return
+
+        # 维护接口：先校验本路由令牌，再用各服务器自己的维护令牌转发
+        if path in TOKEN_PATHS:
+            expected = settings.maintenance_token
+            got = self.headers.get("X-Maintenance-Token") or ""
+            if not expected or not got or not secrets.compare_digest(got, expected):
+                self._send_json(401, {"detail": "unauthorized"})
+                return
+            if path == "/api/retention" and method in ("GET", "HEAD"):
+                self._retention_get()
+                return
+            status, headers, data = self._broadcast(method, raw_path, body, maintenance=True)
+            self._send_upstream(status, headers, data)
+            return
+
+        # 触发模型工作的路径：选服务器 + 预留名额
+        if path in WORK_PATHS:
+            spec = state.pick_server()
+            try:
+                headers = self._headers_for()
+                res = self._forward(spec, method, raw_path, headers, body, settings.forward_timeout_s)
+                if res is None:
+                    self._send_json(502, {"error": "upstream_unreachable"})
+                    return
+                status, resp_headers, data = res
+                if path == "/api/upload_with_progress" and status == 200:
+                    try:
+                        payload = json.loads(data.decode("utf-8"))
+                    except Exception:
+                        payload = None
+                    ids = parse_task_ids(payload)
+                    if ids:
+                        state.register_tasks(spec.id, ids)
+                self._send_upstream(status, resp_headers, data)
+            finally:
+                state.release_reservation(spec.id)
+            return
+
+        # 聚合查询
+        if path == "/api/tasks" and method in ("GET", "HEAD"):
+            status, data = self._aggregate_tasks(settings.short_timeout_s)
+            self._send_upstream(status, [("Content-Type", "application/json; charset=utf-8")], data)
+            return
+        if path == "/api/file_list" and method in ("GET", "HEAD"):
+            status, data = self._aggregate_file_list(settings.short_timeout_s)
+            self._send_upstream(status, [("Content-Type", "application/json; charset=utf-8")], data)
+            return
+        if path == "/api/queue/status" and method in ("GET", "HEAD"):
+            results = self._fetch_all("/api/queue/status", settings.short_timeout_s)
+            for _spec, status, data in results:
+                if status == 200:
+                    try:
+                        item = json.loads(data.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(item, dict) and item.get("queue_status") == "running":
+                        self._send_json(200, {"queue_status": "running"})
+                        return
+            for _spec, status, data in results:
+                if status != 0:
+                    self._send_upstream(status, [("Content-Type", "application/json; charset=utf-8")], data)
+                    return
+            self._send_json(503, {"error": "upstream_unreachable"})
+            return
+
+        if path in BROADCAST_PATHS:
+            status, headers, data = self._broadcast(method, raw_path, body)
+            self._send_upstream(status, headers, data)
+            return
+
+        # 任务亲和路径
+        task_id = extract_task_id(path, query)
+        if not task_id:
+            task_id = task_id_from_output_path(path, state.task_map)
+        if task_id:
+            spec = self._resolve_task_server(task_id)
+            if spec is not None:
+                res = self._forward(spec, method, raw_path, self._headers_for(), body, settings.forward_timeout_s)
+                if res is None:
+                    self._send_json(502, {"error": "upstream_unreachable"})
+                    return
+                self._send_upstream(*res)
+                return
+            if method in ("GET", "HEAD"):
+                last = None
+                for candidate in state.servers:
+                    res = self._forward(candidate, method, raw_path, self._headers_for(), body, settings.forward_timeout_s)
+                    if res is None:
+                        continue
+                    if res[0] != 404:
+                        self._send_upstream(*res)
+                        return
+                    last = res
+                if last is not None:
+                    self._send_upstream(*last)
+                    return
+            self._send_json(404, {"error": "task_not_found"})
+            return
+
+        # 其他 GET：依次探测各服务器，返回第一个非 404
+        if method in ("GET", "HEAD"):
+            last = None
+            for candidate in state.servers:
+                res = self._forward(candidate, method, raw_path, self._headers_for(), body, settings.forward_timeout_s)
+                if res is None:
+                    continue
+                if res[0] != 404:
+                    self._send_upstream(*res)
+                    return
+                last = res
+            if last is not None:
+                self._send_upstream(*last)
+                return
+            self._send_json(502, {"error": "upstream_unreachable"})
+            return
+
+        # 其他写请求：默认发给第一台（71）
+        spec = state.servers[0]
+        res = self._forward(spec, method, raw_path, self._headers_for(), body, settings.forward_timeout_s)
+        if res is None:
+            self._send_json(502, {"error": "upstream_unreachable"})
+            return
+        self._send_upstream(*res)
+
+
+def _poll_loop(settings: Settings, state: RouterState, stop: threading.Event) -> None:
+    while not stop.is_set():
+        for spec in state.servers:
+            try:
+                status, _headers, data = request_upstream(
+                    spec, "GET", "/api/tasks", {"Accept-Encoding": "identity"}, b"", settings.short_timeout_s
+                )
+                state.mark_reachable(spec.id, True)
+                if status == 200:
+                    tasks = json.loads(data.decode("utf-8"))
+                    if isinstance(tasks, list):
+                        state.ingest_tasks(spec.id, tasks)
+            except Exception:
+                state.mark_reachable(spec.id, False)
+        stop.wait(settings.poll_interval_s)
+
+
+def serve(settings: Settings, state: RouterState) -> None:
+    stop = threading.Event()
+    poller = threading.Thread(target=_poll_loop, args=(settings, state, stop), name="mineru-router-poll", daemon=True)
+    poller.start()
+    httpd = RouterServer((settings.listen_host, settings.listen_port), settings, state)
+    try:
+        httpd.serve_forever()
+    finally:
+        stop.set()
+        httpd.server_close()

@@ -1,0 +1,6 @@
+{
+  "servers": [
+    {"id": "srv-d314847b", "name": "71", "url": "http://192.168.0.71:5555", "maintenance_token": "<71-maint-token>"},
+    {"id": "srv-70", "name": "70", "url": "http://192.168.0.70:5555", "maintenance_token": "<70-maint-token>"}
+  ]
+}

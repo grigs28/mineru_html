@@ -1,0 +1,16 @@
+[Unit]
+Description=MinerU Multi-server Router (50)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mineru-router
+EnvironmentFile=/etc/mineru-router/router.env
+ExecStart=/usr/bin/python3 -m mineru_router
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
