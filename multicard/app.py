@@ -116,12 +116,12 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         return JSONResponse(_public_health())
 
     def _control_token_ok(request: Request) -> bool:
+        # 只接受控制器专用令牌；单卡控制令牌不能触发跨卡卸载/读取聚合状态
+        expected = settings.status_token
         got = request.headers.get("x-control-token") or ""
-        if not got:
+        if not expected or not got:
             return False
-        tokens = {settings.status_token}
-        tokens.update(c.spec.control_token for c in service.cards.values())
-        return any(t and secrets.compare_digest(got, t) for t in tokens)
+        return secrets.compare_digest(got, expected)
 
     @app.get("/control/health")
     async def control_health(request: Request):

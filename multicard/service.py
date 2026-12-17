@@ -490,25 +490,40 @@ class MultiCardService:
             return released
 
     async def unload_all(self) -> tuple[int, dict[str, Any]]:
-        """显式 unload 请求：全释放所有已加载卡并释放租约（忙时拒绝，不打断任务）。"""
+        """显式 unload 请求：全释放所有已加载卡并释放租约。
+
+        忙/正在加载/有等待请求时直接 409，不取消激活任务、不打断在途工作。
+        通过时在同一把调度锁内把所有待卸载卡置为 unloading，阻止新请求选到它们。
+        """
+        cards = list(self.cards.values())
         async with self._lock:
-            busy = [c.spec.gpu for c in self.cards.values() if c.busy > 0]
-        if busy:
-            return 409, {"ok": False, "error": "busy", "busy_gpus": busy}
-        results: list[dict[str, Any]] = []
-        for card in list(self.cards.values()):
-            if card.activation_task and not card.activation_task.done():
-                card.activation_task.cancel()
-                try:
-                    await card.activation_task
-                except Exception:
-                    pass
+            busy_gpus = [
+                c.spec.gpu for c in cards
+                if c.busy > 0
+                or c.reserved_by is not None
+                or c.model_state == "loading"
+                or (c.activation_task is not None and not c.activation_task.done())
+            ]
+            if busy_gpus or self.waiting > 0:
+                return 409, {
+                    "ok": False, "error": "busy",
+                    "busy_gpus": sorted(set(busy_gpus)),
+                }
+            targets: list[CardState] = []
+            results: list[dict[str, Any]] = []
+            for card in cards:
+                if card.model_state == "idle" and card.lease is None:
+                    results.append({"gpu": card.spec.gpu, "ok": True, "already": True})
+                    continue
+                card.model_state = "unloading"
+                targets.append(card)
+
+        for card in targets:
             async with card.lock:
                 async with self._lock:
-                    if card.model_state == "idle" and card.lease is None:
-                        results.append({"gpu": card.spec.gpu, "ok": True, "already": True})
+                    if card.busy != 0 or card.model_state != "unloading":
+                        results.append({"gpu": card.spec.gpu, "ok": False, "error": "busy"})
                         continue
-                    card.model_state = "unloading"
                 ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
                 if not ok:
                     async with self._lock:
@@ -532,6 +547,7 @@ class MultiCardService:
                     "gpu": card.spec.gpu, "ok": released, "released": released,
                     "error": None if released else "lease_release_failed",
                 })
+        results.sort(key=lambda r: r.get("gpu", 0))
         ok_all = all(r.get("ok") for r in results)
         return (200 if ok_all else 500), {"ok": ok_all, "cards": results}
 

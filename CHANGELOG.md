@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.39] - 2026-12-17
+
+### 🛡️ 安全审核修复：unload 竞态与控制令牌作用域
+- `unload_all` 在调度锁内统一校验 `busy/reserved_by/loading/activation_task/waiting`，任一为忙返回 409，不取消在途激活任务；待卸载卡先原子置为 `unloading` 阻止新请求选入，卸载前在卡锁内再次校验，单卡失败继续处理其余卡
+- `/control/unload`、`/control/health` 只接受控制器专用令牌 `MINERU_CTRL_TOKEN`；单卡控制令牌不能跨卡触发卸载或读取聚合控制状态（实测单卡令牌 401）
+- 实测修复后 `POST /control/unload`：70 从 ready+租约经 2.53s 全释放并退租，71 空闲返回 already；163 tests
+
 ## [1.2.38] - 2026-12-17
 
 ### ✨ 干完活不自动释放；unload 请求全释放显存

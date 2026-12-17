@@ -419,6 +419,11 @@ def test_proxy_routes_work_and_task_affinity():
                 assert r.status_code == 200 and r.json()["allowed_gpus"] == [0, 1]
                 r = await client.post("/control/unload")
                 assert r.status_code == 401
+                # 单卡控制令牌不能触发跨卡控制操作
+                r = await client.post("/control/unload", headers={"X-Control-Token": "tok-0"})
+                assert r.status_code == 401
+                r = await client.get("/control/health", headers={"X-Control-Token": "tok-0"})
+                assert r.status_code == 401
                 r = await client.get("/control/health", headers={"X-Control-Token": "ctrl-secret"})
                 assert r.status_code == 200 and r.json()["ok"] is True
                 r = await client.post("/control/unload", headers={"X-Control-Token": "ctrl-secret"})
@@ -588,4 +593,24 @@ def test_unload_all_rejects_busy_card():
         assert status == 409 and body["error"] == "busy"
         assert control.unloads == [] and lease.released == []
         assert card.model_state == "ready"
+    asyncio.run(run())
+
+
+def test_unload_all_rejects_loading_or_reserved_card():
+    async def run():
+        service, lease, control, _ = _make_service(auto_unload=False)
+        control.load_delay = 0.2
+        task = asyncio.create_task(service.acquire_for_work())
+        await asyncio.sleep(0.05)
+        card = service.cards[0]
+        assert card.model_state == "loading" and card.reserved_by is not None
+        status, body = await service.unload_all()
+        assert status == 409 and body["error"] == "busy"
+        assert card.activation_task is not None and not card.activation_task.done()
+        got = await task
+        assert got.spec.gpu == 0 and got.model_state == "ready"
+        await service.release_inflight(0)
+        status2, body2 = await service.unload_all()
+        assert status2 == 200 and body2["ok"] is True
+        assert card.model_state == "idle" and card.lease is None
     asyncio.run(run())
