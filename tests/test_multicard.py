@@ -1,0 +1,538 @@
+"""70 MinerU 多卡控制器单元测试。"""
+import asyncio
+
+import pytest
+
+from multicard.app import extract_task_id, parse_task_ids, task_id_from_output_path
+from multicard.center_config import parse_center_config
+from multicard.config import CardSpec, Settings
+from multicard.lease import Lease, LeaseLost, LeaseTimeout
+from multicard.service import MultiCardService
+
+
+def _spec(gpu: int) -> CardSpec:
+    return CardSpec(
+        gpu=gpu,
+        api_url=f"http://127.0.0.1:{27860 + gpu * 2}",
+        control_url=f"http://127.0.0.1:{27861 + gpu * 2}",
+        control_token=f"tok-{gpu}",
+    )
+
+
+def _settings(**kw) -> Settings:
+    defaults = dict(
+        work_wait_s=2.0,
+        idle_grace_s=10.0,
+        lease_ttl_s=900,
+        lease_renew_ratio=0.4,
+        per_card_capacity=1,
+        load_timeout_s=5.0,
+        unload_timeout_s=5.0,
+        retry_backoff_s=0.05,
+        task_poll_s=0.05,
+    )
+    defaults.update(kw)
+    return Settings(**defaults)
+
+
+class FakeConfig:
+    def __init__(self, allowed=(0, 1), server_id="srv-70", error=None):
+        self.last = type("Cfg", (), {
+            "server_id": server_id, "epoch": "e1", "revision": 21,
+            "allowed_gpus": tuple(allowed), "last_error": error, "updated_at": None,
+        })()
+        self.fetched = 0
+
+    async def fetch(self):
+        self.fetched += 1
+        return self.last
+
+    async def aclose(self):
+        pass
+
+
+class FakeLeaseClient:
+    def __init__(self, busy=(), order=None):
+        self.busy = set(busy)
+        self.acquired: list[int] = []
+        self.renewed: list[int] = []
+        self.released: list[int] = []
+        self.order = order if order is not None else []
+        self.fail_release = False
+        self.renew_lost = False
+
+    async def acquire(self, gpu: int, ttl_s: int, wait_s: float) -> Lease:
+        if gpu in self.busy:
+            raise LeaseTimeout("busy")
+        self.acquired.append(gpu)
+        self.order.append(f"lease:{gpu}")
+        return Lease(gpu=gpu, lease_id=f"L{gpu}", epoch=1, expires_at=10**12, ttl_s=ttl_s, group_id=f"mineru-gpu-{gpu}")
+
+    async def renew(self, lease: Lease, ttl_s: int) -> float:
+        if self.renew_lost:
+            raise LeaseLost("gone")
+        self.renewed.append(lease.gpu)
+        return lease.expires_at
+
+    async def release(self, lease: Lease) -> bool:
+        if self.fail_release:
+            return False
+        self.released.append(lease.gpu)
+        self.order.append(f"release:{lease.gpu}")
+        return True
+
+    async def aclose(self):
+        pass
+
+
+class FakeControl:
+    def __init__(self, load_delay=0.0, order=None, fail_load=()):
+        self.load_delay = load_delay
+        self.loads: list[int] = []
+        self.unloads: list[int] = []
+        self.order = order if order is not None else []
+        self.fail_load = set(fail_load)
+        self.loaded: set[int] = set()
+
+    async def load(self, spec: CardSpec):
+        self.loads.append(spec.gpu)
+        delay = self.load_delay.get(spec.gpu, 0.0) if isinstance(self.load_delay, dict) else self.load_delay
+        await asyncio.sleep(delay)
+        if spec.gpu in self.fail_load:
+            raise RuntimeError("load_failed")
+        self.loaded.add(spec.gpu)
+        self.order.append(f"load:{spec.gpu}")
+        return {"ok": True, "loaded": True}
+
+    async def unload(self, spec: CardSpec):
+        self.unloads.append(spec.gpu)
+        self.loaded.discard(spec.gpu)
+        self.order.append(f"unload:{spec.gpu}")
+        return {"ok": True, "released": True}
+
+    async def health(self, spec: CardSpec):
+        loaded = spec.gpu in self.loaded
+        return {"ok": True, "model_loaded": loaded, "state": "loaded" if loaded else "unloaded"}
+
+    async def aclose(self):
+        pass
+
+
+def _make_service(**kw):
+    order = []
+    lease = FakeLeaseClient(busy=kw.pop("busy", ()), order=order)
+    control = FakeControl(order=order)
+    clock = {"t": 1000.0}
+    service = MultiCardService(
+        {0: _spec(0), 1: _spec(1)},
+        _settings(**kw),
+        FakeConfig(),
+        lease,
+        control,
+        clock=lambda: clock["t"],
+    )
+    return service, lease, control, clock
+
+
+def test_parse_center_config_models_and_domain_gpu():
+    payload = {
+        "server_id": "srv-70", "epoch": "9aa3b93e970c", "revision": 21,
+        "domains": {"OCR": {"enabled": True, "models": {"mineru": {"enabled": True, "gpus": [0, 1, 9]}}}},
+    }
+    cfg = parse_center_config(payload, {0, 1})
+    assert cfg.last_error is None
+    assert cfg.server_id == "srv-70"
+    assert cfg.allowed_gpus == (0, 1)  # 9 不在本机配置中被忽略
+
+    payload2 = {
+        "server_id": "srv-70", "epoch": 0, "revision": 3,
+        "domains": {"OCR": {"enabled": True, "gpus": [1, 0]}},
+    }
+    assert parse_center_config(payload2, {0, 1}).allowed_gpus == (0, 1)
+
+    disabled = {
+        "server_id": "srv-70", "epoch": "e", "revision": 4,
+        "domains": {"OCR": {"models": {"mineru": {"enabled": False, "gpus": [0]}}}},
+    }
+    assert parse_center_config(disabled, {0, 1}).allowed_gpus == ()
+
+
+def test_parse_center_config_rejects_bad_gpu():
+    payload = {
+        "server_id": "srv-70", "epoch": "e", "revision": 1,
+        "domains": {"OCR": {"models": {"mineru": {"gpus": [True, -1]}}}},
+    }
+    cfg = parse_center_config(payload, {0, 1})
+    assert cfg.last_error and "非法 GPU" in cfg.last_error
+
+
+def test_task_id_helpers():
+    assert extract_task_id("/api/task/abc-1", "") == "abc-1"
+    assert extract_task_id("/api/task/abc-1/markdown", "") == "abc-1"
+    assert extract_task_id("/api/tasks", "") is None
+    assert extract_task_id("/api/download_zip", "task_id=xyz") == "xyz"
+    assert task_id_from_output_path("/output/raw/abc_1_file/vlm/images/a.jpg", {"abc-1": 0}) == "abc-1"
+    assert parse_task_ids({"task_ids": ["a", "b"]}) == ["a", "b"]
+    assert parse_task_ids({"task_id": "c"}) == ["c"]
+    assert parse_task_ids({}) == []
+
+
+def test_two_concurrent_requests_use_both_gpus():
+    async def run():
+        service, lease, control, _ = _make_service()
+        control.load_delay = 0.05
+        cards = await asyncio.gather(service.acquire_for_work(), service.acquire_for_work())
+        assert sorted(c.spec.gpu for c in cards) == [0, 1]
+        assert sorted(lease.acquired) == [0, 1]
+        assert sorted(control.loads) == [0, 1]
+        for card in cards:
+            assert card.model_state == "ready"
+            assert card.busy >= 1
+    asyncio.run(run())
+
+
+def test_second_gpu_not_loaded_when_lease_busy():
+    async def run():
+        service, lease, control, _ = _make_service(busy={1})
+        control.load_delay = 0.05
+        cards = await asyncio.gather(service.acquire_for_work(), service.acquire_for_work())
+        assert [c.spec.gpu for c in cards] == [0, 0]
+        assert lease.acquired == [0]
+        assert control.loads == [0]
+        assert service.cards[0].busy == 2
+        assert service.cards[1].model_state == "idle"
+        assert "lease" in (service.cards[1].last_error or "")
+    asyncio.run(run())
+
+
+def test_idle_unload_then_release_single_card():
+    async def run():
+        service, lease, control, clock = _make_service(idle_grace_s=10)
+        service.config.allowed_gpus = (0, 1)
+        card = await service.acquire_for_work()
+        assert card.spec.gpu == 0
+        await service.register_tasks(card.spec.gpu, ["t1"])
+        await service.release_inflight(card.spec.gpu)
+        assert card.busy == 1
+
+        # 任务未完成时不能卸载/退租
+        clock["t"] += 20
+        await service.tick_once()
+        assert control.unloads == []
+        assert lease.released == []
+
+        # 任务完成，宽限期后 unload 再 release
+        card.tasks["t1"] = "completed"
+        card.last_active = clock["t"]
+        clock["t"] += 11
+        await service.tick_once()
+        assert control.unloads == [0]
+        assert lease.released == [0]
+        assert card.model_state == "idle"
+        assert card.lease is None
+        order = [x for x in lease.order if x.endswith(":0")]
+        assert order == ["lease:0", "load:0", "unload:0", "release:0"]
+    asyncio.run(run())
+
+
+def test_load_failure_releases_lease_and_retries():
+    async def run():
+        service, lease, control, _ = _make_service(work_wait_s=0.5)
+        service.config.allowed_gpus = (0,)
+        control.fail_load = {0}
+        with pytest.raises(Exception):
+            await service.acquire_for_work()
+        assert lease.acquired == [0]
+        assert lease.released == [0]
+        assert service.cards[0].model_state == "idle"
+        assert "load" in (service.cards[0].last_error or "")
+    asyncio.run(run())
+
+
+def test_renew_and_lease_lost_unloads():
+    async def run():
+        service, lease, control, clock = _make_service()
+        card = await service.acquire_for_work()
+        lease_obj = card.lease
+        lease_obj.expires_at = clock["t"] + 1
+        await service.tick_once()
+        assert lease.renewed == [card.spec.gpu]
+
+        lease.renew_lost = True
+        lease_obj.expires_at = clock["t"]
+        await service.tick_once()
+        assert card.lease is None
+        assert card.model_state == "idle"
+        assert card.last_error == "lease_lost"
+        assert control.unloads == [card.spec.gpu]
+    asyncio.run(run())
+
+
+def test_lease_client_protocol_and_mismatch():
+    import httpx
+    from multicard.lease import LeaseClient, LeaseError
+
+    seen = []
+
+    def handler(request: httpx.Request):
+        import json
+        body = json.loads(request.content or b"{}")
+        seen.append((str(request.url), request.headers.get("x-agent-token"), body))
+        if request.url.path.endswith("/lease/acquire"):
+            if body.get("gpus") == [1]:
+                return httpx.Response(504, json={"detail": "wait"})
+            return httpx.Response(200, json={
+                "ok": True, "lease_id": "L0", "epoch": 3, "gpus": [0],
+                "expires_at": 1234.0,
+            })
+        if request.url.path.endswith("/lease/renew"):
+            return httpx.Response(200, json={"ok": True, "expires_at": 2345.0})
+        if request.url.path.endswith("/lease/release"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    async def run():
+        client = LeaseClient("https://192.168.0.50:8443", "secret", None, transport=httpx.MockTransport(handler))
+        try:
+            lease = await client.acquire(0, ttl_s=900, wait_s=0)
+            assert lease.lease_id == "L0" and lease.epoch == 3 and lease.gpu == 0
+            assert seen[0][1] == "secret"
+            assert seen[0][2]["domain"] == "OCR"
+            assert seen[0][2]["gpus"] == [0]
+            assert seen[0][2]["group_id"] == "mineru-gpu-0"
+            assert await client.renew(lease, 900) == 2345.0
+            assert await client.release(lease) is True
+            release_body = seen[-1][2]
+            assert release_body == {"domain": "OCR", "lease_id": "L0", "epoch": 3}
+            with pytest.raises(LeaseTimeout):
+                await client.acquire(1, ttl_s=900, wait_s=0)
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_center_config_client_keeps_last_good_on_error():
+    import httpx
+    from multicard.center_config import CenterConfigClient
+
+    mode = {"value": "ok"}
+
+    def handler(request: httpx.Request):
+        if mode["value"] == "ok":
+            return httpx.Response(200, json={
+                "server_id": "srv-70", "epoch": "e1", "revision": 21,
+                "domains": {"OCR": {"models": {"mineru": {"enabled": True, "gpus": [0, 1]}}}},
+            })
+        if mode["value"] == "401":
+            return httpx.Response(401, json={"detail": "sec-secret-token"})
+        return httpx.Response(200, json={
+            "server_id": "srv-70", "epoch": "e1", "revision": 22,
+            "domains": {"OCR": {"models": {"mineru": {"gpus": ["bad"]}}}},
+        })
+
+    async def run():
+        client = CenterConfigClient(
+            "https://192.168.0.50:8443", "sec-secret-token", None, {0, 1}, (0,),
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            cfg = await client.fetch()
+            assert cfg.allowed_gpus == (0, 1) and cfg.last_error is None
+            mode["value"] = "401"
+            cfg = await client.fetch()
+            assert cfg.allowed_gpus == (0, 1) and "HTTP 401" in cfg.last_error
+            assert "sec-secret-token" not in cfg.last_error
+            mode["value"] = "bad"
+            cfg = await client.fetch()
+            assert cfg.allowed_gpus == (0, 1) and "非法 GPU" in cfg.last_error
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_proxy_routes_work_and_task_affinity():
+    import httpx
+    from multicard.app import create_app
+
+    class ProxyConfig(FakeConfig):
+        pass
+
+    async def run():
+        order = []
+        lease = FakeLeaseClient(order=order)
+        control = FakeControl(order=order)
+        settings = _settings(status_token="ctrl-secret")
+        cfg = FakeConfig()
+        cfg.last.revision = 21
+        service = MultiCardService(
+            {0: _spec(0), 1: _spec(1)}, settings, cfg, lease, control, clock=lambda: 1000.0
+        )
+        seen = []
+
+        def handler(request: httpx.Request):
+            seen.append((request.url.host, request.url.port, request.url.path))
+            path = request.url.path
+            if path == "/api/upload_with_progress":
+                return httpx.Response(200, json={"task_ids": ["t1"]})
+            if path == "/api/task/t1":
+                return httpx.Response(200, json={"task_id": "t1", "status": "completed"})
+            if path == "/api/tasks":
+                port = request.url.port
+                if port == 27860:
+                    return httpx.Response(200, json=[{"task_id": "t1", "status": "completed"}])
+                return httpx.Response(200, json=[{"task_id": "t2", "status": "processing"}])
+            if path == "/api/version":
+                return httpx.Response(200, json={"version": "v1.2.31"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://ctrl") as client:
+            try:
+                r = await client.post("/api/upload_with_progress", content=b"x" * 10,
+                                      headers={"content-type": "multipart/form-data; boundary=x"})
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t1"]
+                assert service.task_map["t1"] == 0
+                assert service.cards[0].tasks["t1"] == "pending"
+
+                r = await client.get("/api/task/t1")
+                assert r.status_code == 200
+                assert seen[-1][1] == 27860  # 回创建任务的卡
+
+                r = await client.get("/api/tasks")
+                assert r.status_code == 200
+                assert sorted(t["task_id"] for t in r.json()) == ["t1", "t2"]
+                assert service.task_map["t2"] == 1
+
+                r = await client.get("/api/version")
+                assert r.status_code == 200 and r.json()["version"] == "v1.2.31"
+
+                r = await client.get("/health")
+                assert r.status_code == 200 and r.json()["ok"] is True
+                r = await client.get("/status")
+                assert r.status_code == 401
+                r = await client.get("/status", headers={"X-Controller-Token": "ctrl-secret"})
+                assert r.status_code == 200 and r.json()["allowed_gpus"] == [0, 1]
+            finally:
+                await proxy_client.aclose()
+
+    asyncio.run(run())
+
+
+def test_parse_center_config_disabled_domain_returns_empty():
+    payload = {
+        "server_id": "srv-70", "epoch": "e", "revision": 5,
+        "domains": {"OCR": {"enabled": False}},
+    }
+    cfg = parse_center_config(payload, {0, 1})
+    assert cfg.last_error is None
+    assert cfg.allowed_gpus == ()
+
+
+def test_release_lease_lost_counts_as_released():
+    async def run():
+        service, lease, control, _ = _make_service()
+        card = await service.acquire_for_work()
+        from multicard.lease import LeaseLost
+        async def lost_release(_lease):
+            raise LeaseLost("gone")
+        lease.release = lost_release
+        assert await service._release_lease_safe(card, card.lease) is True
+    asyncio.run(run())
+
+
+def test_disallowed_card_drains_and_releases_after_config_shrink():
+    async def run():
+        service, lease, control, clock = _make_service(idle_grace_s=100)
+        card = await service.acquire_for_work()
+        await service.release_inflight(card.spec.gpu)
+        service.config.allowed_gpus = ()
+        clock["t"] += 1
+        await service.tick_once()
+        assert control.unloads == [card.spec.gpu]
+        assert lease.released == [card.spec.gpu]
+        assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+def test_lease_lost_unload_failure_blocks_until_cleaned():
+    async def run():
+        service, lease, control, clock = _make_service()
+        card = await service.acquire_for_work()
+        # 模拟 unload 失败
+        original_unload = control.unload
+        async def failing_unload(spec):
+            raise RuntimeError("unload_failed")
+        control.unload = failing_unload
+        await service.handle_lease_lost(card, card.lease)
+        assert card.model_state == "error"
+        assert card.lease is None
+        assert "lease_lost" in (card.last_error or "")
+        # unload 恢复后 tick 清理并回到 idle
+        control.unload = original_unload
+        clock["t"] += 5
+        await service.tick_once()
+        assert card.model_state == "idle"
+        assert card.last_error is None
+    asyncio.run(run())
+
+
+def test_poll_tasks_removes_vanished_tasks():
+    class Resp:
+        def json(self):
+            return []
+
+    async def run():
+        service, lease, control, clock = _make_service()
+        card = await service.acquire_for_work()
+        await service.register_tasks(card.spec.gpu, ["gone-task"])
+        await service.release_inflight(card.spec.gpu)
+        assert card.busy == 1
+        async def empty_get(_url):
+            return Resp()
+        service.control_client_http_get = empty_get
+        # 未超过缓冲时间前不清
+        await service.poll_tasks_once()
+        assert card.busy == 1
+        clock["t"] += 10
+        await service.poll_tasks_once()
+        assert card.busy == 0
+        assert "gone-task" not in card.tasks
+        assert "gone-task" not in service.task_map
+    asyncio.run(run())
+
+
+def test_load_failure_unloads_and_keeps_error_when_unload_fails():
+    async def run():
+        service, lease, control, _ = _make_service(work_wait_s=0.5)
+        service.config.allowed_gpus = (0,)
+        control.fail_load = {0}
+        async def failing_unload(spec):
+            raise RuntimeError("unload_failed")
+        async def error_health(spec):
+            return {"ok": True, "state": "error", "model_loaded": True}
+        control.unload = failing_unload
+        control.health = error_health
+        with pytest.raises(Exception):
+            await service.acquire_for_work()
+        card = service.cards[0]
+        # 卸载未确认时保留租约并进入 error，避免释放后被别的域抢占
+        assert card.model_state == "error"
+        assert card.lease is not None
+        assert lease.released == []
+    asyncio.run(run())
+
+
+def test_concurrent_requests_keep_their_own_loading_card():
+    """请求 A 触发 GPU0、请求 B 触发 GPU1；A 的卡先就绪时不能被 B 抢走。"""
+    async def run():
+        service, lease, control, _ = _make_service()
+        control.load_delay = {0: 0.01, 1: 0.25}
+        cards = await asyncio.gather(service.acquire_for_work(), service.acquire_for_work())
+        assert sorted(c.spec.gpu for c in cards) == [0, 1]
+        assert sorted(lease.acquired) == [0, 1]
+        assert sorted(control.loads) == [0, 1]
+    asyncio.run(run())

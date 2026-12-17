@@ -1,0 +1,334 @@
+"""MinerU 多卡控制器 HTTP 入口：对外保持原 MinerU API，内部按卡转发。"""
+from __future__ import annotations
+
+import logging
+import re
+from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, quote, unquote
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+
+from . import __version__
+from .config import Settings
+from .service import CardState, MultiCardService, ServiceError
+
+log = logging.getLogger("mineru.multicard")
+
+WORK_PATHS = {
+    "/api/upload_with_progress",
+    "/api/queue/start",
+    "/file_parse",
+}
+BROADCAST_PATHS = {
+    "/api/file_list",
+    "/api/remove_file",
+    "/api/clear_all",
+    "/api/delete_output_files",
+    "/api/queue/stop",
+    "/api/start_background_processing",
+}
+HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    "accept-encoding", "x-control-token",
+}
+TASK_PATH_RE = re.compile(r"^/api/task/([^/]+)(?:/|$)")
+TASK_ID_PATH_RE = re.compile(r"^/download_progress/([^/]+)(?:/|$)")
+
+
+def extract_task_id(path: str, query: str) -> str | None:
+    if path == "/api/tasks":
+        return None
+    m = TASK_PATH_RE.match(path) or TASK_ID_PATH_RE.match(path)
+    if m:
+        return unquote(m.group(1))
+    values = parse_qs(query).get("task_id") or []
+    return values[0] if values and values[0] else None
+
+
+def task_id_from_output_path(path: str, task_map: dict[str, int]) -> str | None:
+    if not path.startswith("/output/raw/"):
+        return None
+    rest = unquote(path[len("/output/raw/"):])
+    segment = rest.split("/", 1)[0]
+    for tid in task_map:
+        if segment.startswith(tid.replace("-", "_")):
+            return tid
+    return None
+
+
+def parse_task_ids(data: object) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("task_ids")
+    ids: list[str] = []
+    if isinstance(raw, list):
+        ids.extend(x for x in raw if isinstance(x, str) and x)
+    single = data.get("task_id")
+    if isinstance(single, str) and single and single not in ids:
+        ids.append(single)
+    return ids
+
+
+def create_app(service: MultiCardService, settings: Settings, proxy_client: httpx.AsyncClient | None = None) -> FastAPI:
+    owns_proxy = proxy_client is None
+    if proxy_client is None:
+        proxy_client = httpx.AsyncClient(
+            timeout=None,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            follow_redirects=False,
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await service.start()
+        try:
+            yield
+        finally:
+            await service.aclose()
+            if owns_proxy:
+                await proxy_client.aclose()
+
+    app = FastAPI(title="MinerU Multicard Controller", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.service = service
+    app.state.settings = settings
+    app.state.proxy_client = proxy_client
+
+    def _public_health() -> dict:
+        h = service.health()
+        cards = []
+        for c in h["cards"]:
+            cards.append({
+                "gpu": c["gpu"],
+                "model_state": c["model_state"],
+                "active": c["active"],
+                "lease": c["lease"],
+                "last_error": c["last_error"],
+            })
+        h["cards"] = cards
+        return h
+
+    @app.get("/health")
+    async def health():
+        return JSONResponse(_public_health())
+
+    @app.get("/status")
+    async def status(request: Request):
+        expected = settings.status_token
+        got = request.headers.get("x-controller-token") or ""
+        import secrets
+        if not expected or not got or not secrets.compare_digest(got, expected):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        body = service.health()
+        body["server_id"] = service.config.server_id
+        body["epoch"] = service.config.epoch
+        body["revision"] = service.config.revision
+        body["config_updated_at"] = service.config.updated_at
+        body["task_map_size"] = len(service.task_map)
+        return JSONResponse(body)
+
+    @app.get("/api/tasks")
+    async def list_tasks(request: Request):
+        tasks: list[dict] = []
+        seen: set[str] = set()
+        errors = 0
+        for card in service.cards.values():
+            try:
+                r = await proxy_client.get(
+                    f"{card.spec.api_url}/api/tasks",
+                    headers={"Accept-Encoding": "identity"},
+                    timeout=httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=3.0),
+                )
+                data = r.json() if r.status_code == 200 else None
+            except Exception:
+                errors += 1
+                continue
+            if not isinstance(data, list):
+                errors += 1
+                continue
+            for task in data:
+                if not isinstance(task, dict):
+                    continue
+                tid = task.get("task_id")
+                if isinstance(tid, str) and tid:
+                    service.map_task(tid, card.spec.gpu)
+                    if tid not in seen:
+                        seen.add(tid)
+                        tasks.append(task)
+        if errors == len(service.cards):
+            return JSONResponse({"error": "upstream_unreachable"}, status_code=503)
+        return JSONResponse(tasks)
+
+    async def _forward(card: CardState, request: Request, path: str, body: bytes, read_timeout: float) -> tuple[Response, httpx.Response | None]:
+        url = f"{card.spec.api_url}{path}"
+        if request.url.query:
+            url += "?" + request.url.query
+        headers = {}
+        for k, v in request.headers.items():
+            if k.lower() in HOP_HEADERS:
+                continue
+            headers[k] = v
+        headers["Accept-Encoding"] = "identity"
+        try:
+            r = await proxy_client.request(
+                request.method,
+                url,
+                content=body,
+                headers=headers,
+                timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=max(60.0, min(read_timeout, 900.0)), pool=10.0),
+            )
+        except httpx.TimeoutException:
+            return JSONResponse({"error": "upstream_timeout"}, status_code=504), None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("forward to gpu %s failed: %s", card.spec.gpu, type(exc).__name__)
+            return JSONResponse({"error": "upstream_unreachable"}, status_code=502), None
+        resp_headers = {}
+        for k, v in r.headers.items():
+            lk = k.lower()
+            if lk in HOP_HEADERS or lk in ("content-encoding", "content-length"):
+                continue
+            resp_headers[k] = v
+        resp = Response(
+            content=r.content,
+            status_code=r.status_code,
+            headers=resp_headers,
+            media_type=r.headers.get("content-type"),
+        )
+        return resp, r
+
+    def _primary_card() -> CardState:
+        allowed = service.allowed_cards()
+        if allowed:
+            return allowed[0]
+        return next(iter(service.cards.values()))
+
+    async def _resolve_task_card(task_id: str) -> CardState | None:
+        card = service.card_for_task(task_id)
+        if card is not None:
+            return card
+        for candidate in service.cards.values():
+            try:
+                r = await proxy_client.get(
+                    f"{candidate.spec.api_url}/api/task/{quote(task_id, safe='')}",
+                    headers={"Accept-Encoding": "identity"},
+                    timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0),
+                )
+                if r.status_code == 200:
+                    service.map_task(task_id, candidate.spec.gpu)
+                    return candidate
+            except Exception:
+                continue
+        return None
+
+    async def _aggregate_file_list() -> Response:
+        entries: list[dict] = []
+        seen: set[str] = set()
+        ok_count = 0
+        for card in service.cards.values():
+            try:
+                r = await proxy_client.get(
+                    f"{card.spec.api_url}/api/file_list",
+                    headers={"Accept-Encoding": "identity"},
+                    timeout=httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=3.0),
+                )
+                data = r.json() if r.status_code == 200 else None
+            except Exception:
+                continue
+            if not isinstance(data, list):
+                continue
+            ok_count += 1
+            for entry in data:
+                if not isinstance(entry, dict):
+                    continue
+                key = str(entry.get("taskId") or entry.get("name") or "")
+                if key and key not in seen:
+                    seen.add(key)
+                    entries.append(entry)
+        if ok_count == 0:
+            return JSONResponse({"error": "upstream_unreachable"}, status_code=503)
+        return JSONResponse(entries)
+
+    async def _broadcast(request: Request, path: str, body: bytes) -> Response:
+        responses: list[Response] = []
+        for card in service.cards.values():
+            resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+            responses.append(resp)
+        if not responses:
+            return JSONResponse({"error": "no_cards_configured"}, status_code=503)
+        for resp in responses:
+            if resp.status_code < 400:
+                return resp
+        return responses[-1]
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+    async def proxy(full_path: str, request: Request):
+        path = "/" + full_path
+        body = await request.body()
+
+        # 1) 触发工作的路径：选卡/租约/加载后转发
+        if path in WORK_PATHS:
+            if not service.cards:
+                return JSONResponse({"error": "no_cards_configured"}, status_code=503)
+            try:
+                card = await service.acquire_for_work(prefer_existing=(path == "/api/queue/start"))
+            except ServiceError as exc:
+                return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+            try:
+                resp, raw = await _forward(card, request, path, body, settings.forward_timeout_s)
+                if path == "/api/upload_with_progress" and raw is not None and raw.status_code == 200:
+                    try:
+                        ids = parse_task_ids(raw.json())
+                    except Exception:
+                        ids = []
+                    if ids:
+                        await service.register_tasks(card.spec.gpu, ids)
+                return resp
+            finally:
+                await service.release_inflight(card.spec.gpu)
+
+        # 2) 全局文件列表 / 全局写操作：聚合或广播到所有卡
+        if path == "/api/file_list" and request.method in ("GET", "HEAD"):
+            return await _aggregate_file_list()
+        if path in BROADCAST_PATHS:
+            return await _broadcast(request, path, body)
+
+        # 3) 按 task_id 回原卡（状态、Markdown、下载、输出文件）
+        task_id = extract_task_id(path, request.url.query)
+        if not task_id:
+            task_id = task_id_from_output_path(path, service.task_map)
+        if task_id:
+            card = await _resolve_task_card(task_id)
+            if card is not None:
+                resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+                return resp
+            # 未知 task：若是只读 GET，依次试两张卡，返回第一个非 404
+            if request.method in ("GET", "HEAD"):
+                last_resp = None
+                for candidate in service.cards.values():
+                    resp, _ = await _forward(candidate, request, path, body, settings.forward_timeout_s)
+                    if resp.status_code != 404:
+                        return resp
+                    last_resp = resp
+                if last_resp is not None:
+                    return last_resp
+
+        if not service.cards:
+            return JSONResponse({"error": "no_cards_configured"}, status_code=503)
+        # 4) 其他只读 GET（download_file、find_pdf 等）：依次探测各卡，避免只落主卡
+        if request.method in ("GET", "HEAD"):
+            last_resp = None
+            for candidate in service.cards.values():
+                resp, _ = await _forward(candidate, request, path, body, settings.forward_timeout_s)
+                if resp.status_code != 404:
+                    return resp
+                last_resp = resp
+            if last_resp is not None:
+                return last_resp
+        # 5) 其余接口：转发到主卡（无需加载/租约）
+        card = _primary_card()
+        resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+        return resp
+
+    return app

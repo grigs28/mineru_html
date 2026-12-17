@@ -1,5 +1,20 @@
 # 更新日志
 
+## [1.2.35] - 2026-12-17
+
+### ✨ 70 MinerU 多卡控制器
+- 新增 `multicard/` 控制器（70 独立 systemd 服务，对外仍为原 MinerU API `0.0.0.0:5555`）
+  - 拉取中心 `GET /api/cluster/config`，读取 `OCR.models.mineru.gpus`（兼容域级 `gpus`），失败保留 last-known-good
+  - 每卡单卡租约（`domain=OCR`, `gpus=[gpu]`, `group_id=mineru-gpu-<gpu>`），按需申请/续租/释放
+  - 来任务选允许空闲卡 → 租约 → `/control/load`（vLLM sleep/wake）→ 转发；单卡满载且另一张允许卡空闲时可再申请 GPU1 加载
+  - 单卡空闲宽限期后 `/control/unload` 再 release 该卡租约，另一张卡不受影响；正常停机/启动时卸载残留模型并释放租约
+  - 任务亲和：`task_id → 卡`，状态/Markdown/ZIP/输出文件回原卡；`/api/tasks` 合并两卡；控制器重启后可探测任务所在卡
+  - `/health` 精简状态，`/status` 需 `X-Controller-Token`
+- 70 部署：从 71 复制 `mineru-web:1.2.31` 镜像，创建 `mineru-web-0`（GPU0，27860/27861）与 `mineru-web-1`（GPU1，27862/27863），常驻容器、独立 output/config 卷；`mineru-controller.service` active
+- 验证：单任务只申请 GPU0 → 完成 → 空闲 unload+release；2 个并发任务分到 GPU0/GPU1（独立租约 `mineru-gpu-0/1`）；任务状态/Markdown/ZIP/输出文件经控制器返回正常；全部空闲后中心 `srv-70 leases=[]`、两卡显存回落
+- 清理了一条阻塞 GPU0 的遗留 PADDLEOCR 租约（`lease-dac88d26ed89` epoch 37，state=unknown）
+- 代码审核修复：租约 expires_at/GPU 严格校验、`LeaseLost` 视为已退租、卸载未确认时保留租约并进入 error 重试、加载失败/取消也做卸载收尾、tick/poll 按卡并行与续租退避、中心配置未成功前 fail-closed、域 `enabled=false` 与配置收缩排空、上游消失任务清理、任务接口按卡亲和/全局接口聚合广播；154 tests
+
 ## [1.2.34] - 2026-12-12
 
 ### 🛡️ gzip 压缩加上限并移出事件循环

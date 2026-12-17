@@ -1,0 +1,16 @@
+{
+  "cards": {
+    "0": {
+      "gpu": 0,
+      "api_url": "http://127.0.0.1:27860",
+      "control_url": "http://127.0.0.1:27861",
+      "control_token": "<random-hex>"
+    },
+    "1": {
+      "gpu": 1,
+      "api_url": "http://127.0.0.1:27862",
+      "control_url": "http://127.0.0.1:27863",
+      "control_token": "<random-hex>"
+    }
+  }
+}

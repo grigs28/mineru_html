@@ -1,0 +1,688 @@
+"""多卡调度核心：中心配置 → 按卡租约 → sleep/wake 加载 → 空闲单卡退租。"""
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from .config import CardSpec, Settings
+from .lease import Lease, LeaseClient, LeaseError, LeaseLost
+
+ACTIVE_TASK_STATUSES = {"pending", "queued", "processing"}
+
+
+class ServiceError(Exception):
+    def __init__(self, code: str, status_code: int = 503, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.status_code = status_code
+        self.message = message or code
+
+
+@dataclass
+class CardState:
+    spec: CardSpec
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    model_state: str = "idle"  # idle / loading / ready / unloading / error
+    lease: Lease | None = None
+    tasks: dict[str, str] = field(default_factory=dict)
+    task_since: dict[str, float] = field(default_factory=dict)
+    inflight: int = 0
+    last_active: float = 0.0
+    next_try_at: float = 0.0
+    renew_retry_at: float = 0.0
+    release_retry_at: float = 0.0
+    last_error: str | None = None
+    activation_task: asyncio.Task | None = None
+    reserved_by: object | None = None
+
+    @property
+    def active_tasks(self) -> int:
+        return sum(1 for status in self.tasks.values() if status in ACTIVE_TASK_STATUSES)
+
+    @property
+    def busy(self) -> int:
+        return self.inflight + self.active_tasks
+
+    def snapshot(self) -> dict[str, Any]:
+        lease = self.lease
+        return {
+            "gpu": self.spec.gpu,
+            "model_state": self.model_state,
+            "active": self.busy,
+            "active_tasks": self.active_tasks,
+            "inflight": self.inflight,
+            "lease": bool(lease),
+            "lease_id": lease.lease_id if lease else None,
+            "lease_epoch": lease.epoch if lease else None,
+            "lease_expires_at": lease.expires_at if lease else None,
+            "last_error": self.last_error,
+        }
+
+
+class ControlClient:
+    """调用各卡 MinerU 容器的 /control/* 控制面。"""
+
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._settings = settings
+        kwargs: dict = {"timeout": None, "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16)}
+        if transport is not None:
+            kwargs["transport"] = transport
+        self._http = httpx.AsyncClient(**kwargs)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _post(self, spec: CardSpec, path: str, timeout: float) -> dict:
+        r = await self._http.post(
+            f"{spec.control_url}{path}",
+            headers={"X-Control-Token": spec.control_token},
+            timeout=httpx.Timeout(connect=5.0, read=timeout, write=30.0, pool=5.0),
+        )
+        if r.status_code >= 400:
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+            raise RuntimeError(str(body.get("error") or f"HTTP {r.status_code}"))
+        try:
+            data = r.json()
+        except Exception as exc:
+            raise RuntimeError("控制面响应不是 JSON") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("控制面响应格式非法")
+        return data
+
+    async def load(self, spec: CardSpec) -> dict:
+        data = await self._post(spec, "/control/load", self._settings.load_timeout_s + 10)
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "load_failed"))
+        return data
+
+    async def unload(self, spec: CardSpec) -> dict:
+        data = await self._post(spec, "/control/unload", self._settings.unload_timeout_s + 10)
+        if data.get("state") == "unloading" and data.get("ok"):
+            # 异步卸载：轮询 health 直到完成
+            deadline = time.time() + self._settings.unload_timeout_s
+            while time.time() < deadline:
+                await asyncio.sleep(1.0)
+                health = await self.health(spec)
+                if health.get("state") == "unloaded" and not health.get("model_loaded"):
+                    return {"ok": True, "released": True, "gpu_mem_mb": health.get("gpu_mem_mb", 0)}
+            raise RuntimeError("unload_timeout")
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "unload_failed"))
+        return data
+
+    async def health(self, spec: CardSpec) -> dict:
+        r = await self._http.get(
+            f"{spec.control_url}/control/health",
+            headers={"X-Control-Token": spec.control_token},
+            timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0),
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"health HTTP {r.status_code}")
+        data = r.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("health 响应格式非法")
+        return data
+
+
+class MultiCardService:
+    def __init__(
+        self,
+        cards: dict[int, CardSpec],
+        settings: Settings,
+        config_client,
+        lease_client: LeaseClient,
+        control_client: ControlClient,
+        *,
+        clock=time.time,
+    ) -> None:
+        self.cards: dict[int, CardState] = {gpu: CardState(spec=spec) for gpu, spec in sorted(cards.items())}
+        self.settings = settings
+        self.config_client = config_client
+        self.lease_client = lease_client
+        self.control_client = control_client
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._shutdown = asyncio.Event()
+        self.config = config_client.last
+        self.task_map: dict[str, int] = {}
+        self.waiting = 0
+        self._bg_tasks: list[asyncio.Task] = []
+        self._api_http: httpx.AsyncClient | None = None
+
+    # ── 生命周期 ────────────────────────────────────────────────
+    async def start(self) -> None:
+        await self.refresh_config()
+        # 启动对账：上次控制器异常退出可能残留已加载/加载中模型；
+        # 先标记为 error 阻断调度，由 tick 确认卸载成功后再放回 idle。
+        for card in self.cards.values():
+            try:
+                health = await self.control_client.health(card.spec)
+            except Exception:
+                continue
+            state = str(health.get("state") or "")
+            if health.get("model_loaded") or (state and state != "unloaded"):
+                card.model_state = "error"
+                card.next_try_at = 0.0
+                card.last_error = f"startup_cleanup: state={state or 'unknown'}"
+        self._bg_tasks = [
+            asyncio.create_task(self._config_loop(), name="mineru-ctrl-config"),
+            asyncio.create_task(self._poll_loop(), name="mineru-ctrl-tasks"),
+            asyncio.create_task(self._tick_loop(), name="mineru-ctrl-tick"),
+        ]
+
+    async def stop(self) -> None:
+        self._shutdown.set()
+        for task in self._bg_tasks:
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks = []
+        pending = []
+        for card in self.cards.values():
+            if card.activation_task and not card.activation_task.done():
+                card.activation_task.cancel()
+                pending.append(card.activation_task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        # 正常停止：确认模型卸载后再释放租约；卸载未确认时保留租约避免抢卡。
+        for card in self.cards.values():
+            await self._shutdown_card(card)
+
+    async def _shutdown_card(self, card: CardState) -> None:
+        async with card.lock:
+            ok, err = await self._unload_model(card, timeout=self.settings.shutdown_timeout_s)
+            lease = card.lease
+            if lease is not None:
+                if not ok:
+                    async with self._lock:
+                        card.last_error = f"shutdown_unload: {err}"
+                    return
+                released = await self._release_lease_safe(card, lease)
+                async with self._lock:
+                    if released:
+                        card.lease = None
+                        card.model_state = "idle"
+                    else:
+                        card.last_error = "lease_release_failed"
+
+    async def _unload_model(self, card: CardState, timeout: float) -> tuple[bool, str | None]:
+        try:
+            health = await self.control_client.health(card.spec)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"health: {type(exc).__name__}"
+        if health.get("state") == "unloaded" and not health.get("model_loaded"):
+            return True, None
+        if not health.get("model_loaded") and not health.get("state"):
+            return True, None
+        try:
+            await asyncio.wait_for(self.control_client.unload(card.spec), timeout=timeout)
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            return False, f"unload: {type(exc).__name__}: {exc}"
+
+    async def refresh_config(self):
+        cfg = await self.config_client.fetch()
+        async with self._lock:
+            self.config = cfg
+        return cfg
+
+    def allowed_cards(self) -> list[CardState]:
+        return [self.cards[g] for g in self.config.allowed_gpus if g in self.cards]
+
+    # ── 请求取卡 ────────────────────────────────────────────────
+    async def acquire_for_work(self, prefer_existing: bool = False) -> CardState:
+        """为一个会触发模型工作的请求选卡并确保已加载。
+
+        ``prefer_existing=True`` 用于 /api/queue/start 这类不新建任务的调用：
+        已有就绪卡时直接复用，不因它正忙而额外扩容另一张卡。
+        请求自己触发的加载会锁定该卡（reserved_by），直到交付给本请求或失败，
+        避免并发时抢走别的请求正在加载的卡、把加载出来的卡闲置。
+        """
+        deadline = time.monotonic() + self.settings.work_wait_s
+        self.waiting += 1
+        token = object()
+        my_loading: CardState | None = None
+        assigned = False
+        try:
+            while True:
+                started: CardState | None = None
+                async with self._lock:
+                    allowed = self.allowed_cards()
+                    if not allowed:
+                        raise ServiceError("no_allowed_gpu", 503)
+                    cap = self.settings.per_card_capacity
+                    # 1) 本次请求自己加载的卡就绪后优先给本请求
+                    if my_loading is not None:
+                        if my_loading in allowed and my_loading.model_state == "loading":
+                            started = my_loading  # 仅表示正在等自己的卡，不进入后续选卡
+                        elif (
+                            my_loading in allowed
+                            and my_loading.model_state == "ready"
+                            and my_loading.lease
+                            and my_loading.busy < cap
+                        ):
+                            card = my_loading
+                            card.reserved_by = None
+                            card.inflight += 1
+                            card.last_active = self._clock()
+                            assigned = True
+                            return card
+                        else:
+                            if my_loading.reserved_by is token:
+                                my_loading.reserved_by = None
+                            my_loading = None
+                    if started is None:
+                        if prefer_existing:
+                            ready_existing = [
+                                c for c in allowed
+                                if c.model_state == "ready" and c.lease and c.reserved_by is None
+                            ]
+                            if ready_existing:
+                                card = min(ready_existing, key=lambda c: (c.busy, c.spec.gpu))
+                                card.inflight += 1
+                                card.last_active = self._clock()
+                                assigned = True
+                                return card
+                        spare = [
+                            c for c in allowed
+                            if c.model_state == "ready" and c.lease
+                            and c.reserved_by is None and c.busy < cap
+                        ]
+                        if spare:
+                            card = min(spare, key=lambda c: (c.busy, c.spec.gpu))
+                            card.inflight += 1
+                            card.last_active = self._clock()
+                            assigned = True
+                            return card
+                        now = self._clock()
+                        idle = [
+                            c for c in allowed
+                            if c.model_state == "idle" and c.lease is None
+                            and c.reserved_by is None and now >= c.next_try_at
+                        ]
+                        if idle:
+                            card = min(idle, key=lambda c: c.spec.gpu)
+                            card.model_state = "loading"
+                            card.reserved_by = token
+                            card.last_error = None
+                            card.activation_task = asyncio.create_task(
+                                self._activate_card(card), name=f"mineru-ctrl-load-{card.spec.gpu}"
+                            )
+                            my_loading = card
+                            started = card
+                        else:
+                            loading = [c for c in allowed if c.model_state == "loading"]
+                            ready = [
+                                c for c in allowed
+                                if c.model_state == "ready" and c.lease and c.reserved_by is None
+                            ]
+                            # 有其他卡正在加载时等它们；没有在加载且已有满负荷卡时，
+                            # 把请求交给该卡由 MinerU 内部排队。
+                            if ready and not loading:
+                                card = min(ready, key=lambda c: (c.busy, c.spec.gpu))
+                                card.inflight += 1
+                                card.last_active = self._clock()
+                                assigned = True
+                                return card
+                if time.monotonic() >= deadline:
+                    raise ServiceError("lease_wait_timeout", 504)
+                await asyncio.sleep(0.2)
+        finally:
+            if not assigned and my_loading is not None and my_loading.reserved_by is token:
+                my_loading.reserved_by = None
+            self.waiting = max(0, self.waiting - 1)
+
+    async def release_inflight(self, gpu: int) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if not card:
+                return
+            card.inflight = max(0, card.inflight - 1)
+            if card.busy == 0:
+                card.last_active = self._clock()
+
+    async def register_tasks(self, gpu: int, task_ids: list[str]) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if not card:
+                return
+            now = self._clock()
+            for tid in task_ids:
+                if isinstance(tid, str) and tid:
+                    self.task_map[tid] = gpu
+                    card.tasks[tid] = "pending"
+                    card.task_since[tid] = now
+            card.last_active = now
+
+    def card_for_task(self, task_id: str) -> CardState | None:
+        gpu = self.task_map.get(task_id)
+        return self.cards.get(gpu) if gpu is not None else None
+
+    def map_task(self, task_id: str, gpu: int) -> None:
+        if task_id:
+            self.task_map[task_id] = gpu
+
+    # ── 卡状态机 ────────────────────────────────────────────────
+    async def _fail_activation(self, card: CardState, lease: Lease, message: str) -> None:
+        """加载失败/取消后的收尾：先确认模型卸载，再决定是否释放租约。"""
+        ok, err = await self._unload_model(card, timeout=min(self.settings.shutdown_timeout_s, 30.0))
+        now = self._clock()
+        if ok:
+            released = await self._release_lease_safe(card, lease)
+            async with self._lock:
+                card.lease = None if released else lease
+                card.model_state = "idle"
+                card.next_try_at = now + self.settings.retry_backoff_s
+                card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+                card.last_error = message if released else f"{message}; lease_release_failed"
+        else:
+            # 模型未确认卸载：保留租约保护该卡，进入 error 由 tick 重试卸载+退租
+            async with self._lock:
+                card.lease = lease
+                card.model_state = "error"
+                card.next_try_at = now + max(2.0, self.settings.retry_backoff_s)
+                card.last_error = f"{message}; {err}"
+
+    async def _activate_card(self, card: CardState) -> None:
+        acquired: Lease | None = None
+        try:
+            async with card.lock:
+                try:
+                    acquired = await self.lease_client.acquire(
+                        card.spec.gpu, self.settings.lease_ttl_s, wait_s=1
+                    )
+                except LeaseError as exc:
+                    async with self._lock:
+                        card.model_state = "idle"
+                        card.next_try_at = self._clock() + self.settings.retry_backoff_s
+                        card.last_error = f"lease: {exc}"
+                    return
+                async with self._lock:
+                    card.lease = acquired
+                try:
+                    await self.control_client.load(card.spec)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    await self._fail_activation(card, acquired, f"load: {type(exc).__name__}: {exc}")
+                    acquired = None
+                    return
+                async with self._lock:
+                    card.model_state = "ready"
+                    card.last_active = self._clock()
+                    card.last_error = None
+        except asyncio.CancelledError:
+            if acquired is not None:
+                await self._fail_activation(card, acquired, "cancelled")
+            else:
+                async with self._lock:
+                    if card.model_state == "loading":
+                        card.model_state = "idle"
+                        card.next_try_at = self._clock() + self.settings.retry_backoff_s
+                        card.last_error = "cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if acquired is not None:
+                await self._fail_activation(card, acquired, f"activate: {type(exc).__name__}")
+            else:
+                async with self._lock:
+                    card.model_state = "idle"
+                    card.next_try_at = self._clock() + self.settings.retry_backoff_s
+                    card.last_error = f"activate: {type(exc).__name__}"
+        finally:
+            async with self._lock:
+                if card.model_state == "loading":
+                    card.model_state = "idle"
+                    card.next_try_at = self._clock() + self.settings.retry_backoff_s
+
+    async def _release_lease_safe(self, card: CardState, lease: Lease | None) -> bool:
+        if lease is None:
+            return True
+        try:
+            await self.lease_client.release(lease)
+            return True
+        except LeaseLost:
+            # 中心已无该租约（过期/已释放）：本地视为已退租
+            return True
+        except Exception as exc:  # noqa: BLE001
+            async with self._lock:
+                card.last_error = f"release: {type(exc).__name__}"
+            return False
+
+    async def _unload_and_release(self, card: CardState, force: bool = False) -> bool:
+        async with card.lock:
+            async with self._lock:
+                if card.model_state != "ready" or card.lease is None or card.busy != 0:
+                    return False
+                if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
+                    return False
+                card.model_state = "unloading"
+            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+            if not ok:
+                async with self._lock:
+                    card.model_state = "ready"
+                    card.last_active = self._clock()
+                    card.last_error = err
+                return False
+            lease = card.lease
+            released = await self._release_lease_safe(card, lease)
+            async with self._lock:
+                card.model_state = "idle"
+                if released:
+                    card.lease = None
+                    card.last_error = None
+                else:
+                    card.last_error = "lease_release_failed"
+                    card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+            return released
+
+    async def handle_lease_lost(self, card: CardState, lease: Lease) -> None:
+        async with card.lock:
+            async with self._lock:
+                if card.lease is not lease:
+                    return
+                card.model_state = "unloading"
+            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+            async with self._lock:
+                card.lease = None
+                if ok:
+                    card.model_state = "idle"
+                    card.last_error = "lease_lost"
+                else:
+                    # 模型未确认卸载：保持 error 阻断调度，tick 重试卸载
+                    card.model_state = "error"
+                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = f"lease_lost; {err}"
+
+    async def _retry_error_card(self, card: CardState, now: float) -> None:
+        async with card.lock:
+            async with self._lock:
+                if card.model_state != "error":
+                    return
+                if now < card.next_try_at:
+                    return
+            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
+            if not ok:
+                async with self._lock:
+                    card.next_try_at = now + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = f"error_unload: {err}"
+                return
+            lease = card.lease
+            released = True
+            if lease is not None:
+                released = await self._release_lease_safe(card, lease)
+            async with self._lock:
+                card.lease = None if released else lease
+                card.model_state = "idle"
+                card.next_try_at = 0.0
+                if released:
+                    card.last_error = None
+                else:
+                    card.last_error = "lease_release_failed"
+                    card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+
+    # ── 后台循环 ────────────────────────────────────────────────
+    async def _config_loop(self) -> None:
+        while not self._shutdown.is_set():
+            await asyncio.sleep(self.settings.config_ttl_s)
+            try:
+                await self.refresh_config()
+            except Exception:
+                pass
+
+    async def _poll_loop(self) -> None:
+        while not self._shutdown.is_set():
+            await asyncio.sleep(self.settings.task_poll_s)
+            try:
+                await self.poll_tasks_once()
+            except Exception:
+                pass
+
+    async def poll_tasks_once(self) -> None:
+        await asyncio.gather(
+            *(self._poll_card(gpu, card) for gpu, card in list(self.cards.items())),
+            return_exceptions=True,
+        )
+
+    async def _poll_card(self, gpu: int, card: CardState) -> None:
+        try:
+            r = await self.control_client_http_get(f"{card.spec.api_url}/api/tasks")
+            data = r.json()
+        except Exception:
+            return
+        if not isinstance(data, list):
+            return
+        now = self._clock()
+        stale_before = now - max(3.0, self.settings.task_poll_s * 3)
+        async with self._lock:
+            was_busy = card.busy
+            seen: set[str] = set()
+            for task in data:
+                if not isinstance(task, dict):
+                    continue
+                tid = task.get("task_id")
+                if not isinstance(tid, str) or not tid:
+                    continue
+                seen.add(tid)
+                self.task_map[tid] = gpu
+                card.task_since.setdefault(tid, now)
+                status = str(task.get("status") or "")
+                if status:
+                    card.tasks[tid] = status
+            # 上游任务消失（如容器重启/任务被删）：超过缓冲时间后清掉，避免 busy 永远 >0
+            for tid in list(card.tasks.keys()):
+                if tid in seen:
+                    continue
+                if card.task_since.get(tid, 0.0) <= stale_before:
+                    card.tasks.pop(tid, None)
+                    card.task_since.pop(tid, None)
+                    if self.task_map.get(tid) == gpu:
+                        self.task_map.pop(tid, None)
+            if card.busy > 0:
+                card.last_active = now
+            elif was_busy > 0:
+                card.last_active = now
+
+    async def control_client_http_get(self, url: str) -> httpx.Response:
+        """任务轮询用的 GET（独立于 /control 客户端）。"""
+        if self._api_http is None:
+            self._api_http = httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0))
+        return await self._api_http.get(url)
+
+    async def _tick_loop(self) -> None:
+        while not self._shutdown.is_set():
+            await asyncio.sleep(0.5)
+            try:
+                await self.tick_once()
+            except Exception:
+                pass
+
+    async def tick_once(self) -> None:
+        now = self._clock()
+        await asyncio.gather(
+            *(self._tick_card(card, now) for card in list(self.cards.values())),
+            return_exceptions=True,
+        )
+
+    async def _tick_card(self, card: CardState, now: float) -> None:
+        lease = card.lease
+        # 退租失败/卸载失败后遗留租约：按退避重试 release（LeaseLost 视为已释放）
+        if card.model_state == "idle":
+            if lease is None or now < card.release_retry_at:
+                return
+            if await self._release_lease_safe(card, lease):
+                async with self._lock:
+                    if card.lease is lease:
+                        card.lease = None
+                card.last_error = None
+            else:
+                card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+            return
+
+        if lease is not None:
+            if lease.expires_at <= now:
+                await self.handle_lease_lost(card, lease)
+                return
+            allowed = set(self.config.allowed_gpus)
+            disallowed = card.spec.gpu not in allowed
+            renew_at = lease.expires_at - lease.ttl_s * self.settings.lease_renew_ratio
+            skip_renew = disallowed and card.busy == 0
+            if not skip_renew and now >= renew_at and now >= card.renew_retry_at:
+                try:
+                    expires_at = await self.lease_client.renew(lease, self.settings.lease_ttl_s)
+                    lease.expires_at = expires_at
+                    card.renew_retry_at = 0.0
+                except LeaseLost:
+                    await self.handle_lease_lost(card, lease)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    card.renew_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+                    async with self._lock:
+                        card.last_error = f"renew: {type(exc).__name__}"
+
+        if card.model_state == "error":
+            await self._retry_error_card(card, now)
+            return
+        if card.model_state == "ready" and lease is not None and card.busy == 0:
+            disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
+            if disallowed or now - card.last_active >= self.settings.idle_grace_s:
+                await self._unload_and_release(card, force=disallowed)
+
+    async def aclose(self) -> None:
+        await self.stop()
+        await self.config_client.aclose()
+        await self.lease_client.aclose()
+        await self.control_client.aclose()
+        if self._api_http is not None:
+            await self._api_http.aclose()
+            self._api_http = None
+
+    # ── 状态输出 ────────────────────────────────────────────────
+    def health(self) -> dict[str, Any]:
+        cards = [card.snapshot() for card in self.cards.values()]
+        state = "idle"
+        if any(c["model_state"] == "loading" for c in cards):
+            state = "loading"
+        elif any(c["model_state"] == "ready" and c["active"] > 0 for c in cards):
+            state = "serving"
+        elif any(c["model_state"] == "ready" for c in cards):
+            state = "ready"
+        return {
+            "ok": True,
+            "controller": "mineru-multicard",
+            "version": "0.1.0",
+            "state": state,
+            "waiting": self.waiting,
+            "server_id": self.config.server_id,
+            "allowed_gpus": list(self.config.allowed_gpus),
+            "config_revision": self.config.revision,
+            "config_error": self.config.last_error,
+            "cards": cards,
+        }
