@@ -255,3 +255,24 @@ def test_result_path_cache_reuses_upstream_status(monkeypatch):
     assert asyncio.run(ui._result_rel_for("task_a")) == "task_a/vlm"
     assert asyncio.run(ui._result_rel_for("task_a")) == "task_a/vlm"
     assert calls == ["task_a"]
+
+
+def test_file_drawer_actions_and_queue_batch_download_wired():
+    """文件管理每行复选框 + 删除选择/全部清除；任务队列批量打包下载图标。"""
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "mineru_ui" / "static"
+    html = (base / "index.html").read_text(encoding="utf-8")
+    js = (base / "app.js").read_text(encoding="utf-8")
+    css = (base / "style.css").read_text(encoding="utf-8")
+
+    for el_id in ("taskBatchDownload", "fileDeleteSelected", "fileClearAll"):
+        assert f'id="{el_id}"' in html, el_id
+        assert f"el.{el_id}" in js, el_id
+    # 每行都渲染复选框（不再因 external 跳过）
+    assert 'class="file-check"' in js
+    assert "task-check-placeholder" not in js
+    # 打包下载走统一的 /api/download?task_ids=
+    assert "task_ids=" in js
+    # 行内复选框不收缩
+    assert ".file-row .file-check" in css

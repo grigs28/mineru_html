@@ -69,6 +69,7 @@ const el = {
   fileClose: $('fileClose'),
   fileList: $('fileList'),
   taskSelectAll: $('taskSelectAll'),
+  taskBatchDownload: $('taskBatchDownload'),
   taskDeleteSelected: $('taskDeleteSelected'),
   taskClearAll: $('taskClearAll'),
   uploadStatus: $('uploadStatus'),
@@ -81,6 +82,8 @@ const el = {
   fileSelectAll: $('fileSelectAll'),
   fileSelectionInfo: $('fileSelectionInfo'),
   fileBatchDownload: $('fileBatchDownload'),
+  fileDeleteSelected: $('fileDeleteSelected'),
+  fileClearAll: $('fileClearAll'),
   engineUrl: $('engineUrl'),
   uiVersionModal: $('uiVersionModal'),
   setOutputDays: $('setOutputDays'),
@@ -150,6 +153,9 @@ function renderTasks() {
     el.taskSelectAll.indeterminate = !allSelected && someSelected
   }
   if (el.taskDeleteSelected) el.taskDeleteSelected.disabled = S.taskSelected.size === 0
+  if (el.taskBatchDownload) {
+    el.taskBatchDownload.disabled = !S.tasks.some((t) => S.taskSelected.has(t.task_id) && t.status === 'completed')
+  }
   el.taskCount.textContent = String(S.tasks.length)
   if (!S.tasks.length) {
     el.taskList.innerHTML = '<div class="empty">还没有任务</div>'
@@ -242,6 +248,14 @@ async function deleteSelectedTasks() {
   await refreshTasks()
 }
 
+function downloadSelectedTasks() {
+  const ids = S.tasks
+    .filter((t) => S.taskSelected.has(t.task_id) && t.status === 'completed')
+    .map((t) => t.task_id)
+  if (!ids.length) return
+  window.open(`/api/download?task_ids=${encodeURIComponent(ids.join(','))}`, '_blank')
+}
+
 async function clearAllTasks() {
   const ids = S.tasks.map((t) => t.task_id)
   if (!ids.length) return
@@ -254,6 +268,41 @@ async function clearAllTasks() {
   S.selected = null
   clearPdf('选择左侧任务，或上传文件开始解析')
   await refreshTasks()
+}
+
+async function removeTasksByIds(ids) {
+  for (const id of ids) {
+    try { await fetch(`/api/task/${encodeURIComponent(id)}`, { method: 'DELETE' }) } catch (e) { /* continue */ }
+  }
+}
+
+async function deleteSelectedFilesFromDrawer() {
+  const existing = new Set(S.tasks.map((t) => t.task_id))
+  const ids = [...S.fileSelected].filter((id) => existing.has(id))
+  if (!ids.length) return
+  if (!confirm(`移除选中的 ${ids.length} 个任务记录？仅从本界面移除，不删除引擎侧解析结果。`)) return
+  await removeTasksByIds(ids)
+  S.fileSelected.clear()
+  for (const id of ids) S.taskSelected.delete(id)
+  if (ids.includes(S.selected)) {
+    S.selected = null
+    clearPdf('选择左侧任务，或上传文件开始解析')
+  }
+  await refreshTasks()
+  renderFileList()
+}
+
+async function clearAllTasksFromDrawer() {
+  const ids = S.tasks.map((t) => t.task_id)
+  if (!ids.length) return
+  if (!confirm(`清空全部 ${ids.length} 个任务记录？仅从本界面移除，不删除引擎侧解析结果。`)) return
+  await removeTasksByIds(ids)
+  S.taskSelected.clear()
+  S.fileSelected.clear()
+  S.selected = null
+  clearPdf('选择左侧任务，或上传文件开始解析')
+  await refreshTasks()
+  renderFileList()
 }
 
 function escapeHtml(value) {
@@ -943,6 +992,7 @@ function bindEvents() {
     else S.taskSelected.clear()
     renderTasks()
   })
+  el.taskBatchDownload.addEventListener('click', downloadSelectedTasks)
   el.taskDeleteSelected.addEventListener('click', deleteSelectedTasks)
   el.taskClearAll.addEventListener('click', clearAllTasks)
   el.uploadToggle.addEventListener('click', () => el.uploadPanel.classList.toggle('hidden'))
@@ -967,6 +1017,8 @@ function bindEvents() {
     if (!ids.length) return
     window.open(`/api/download?task_ids=${encodeURIComponent(ids.join(','))}`, '_blank')
   })
+  el.fileDeleteSelected.addEventListener('click', deleteSelectedFilesFromDrawer)
+  el.fileClearAll.addEventListener('click', clearAllTasksFromDrawer)
   el.themeToggle.addEventListener('click', () => {
     const dark = document.body.dataset.theme === 'dark'
     applyTheme(dark ? 'light' : 'dark')
@@ -1059,6 +1111,7 @@ function renderFileList() {
   el.fileSelectAll.indeterminate = !allSelected && someSelected
   el.fileSelectionInfo.textContent = `已选 ${S.fileSelected.size}`
   el.fileBatchDownload.disabled = S.fileSelected.size === 0
+  el.fileDeleteSelected.disabled = S.fileSelected.size === 0
   if (!rows.length) {
     el.fileList.innerHTML = '<div class="empty">没有文件</div>'
     return
@@ -1096,6 +1149,7 @@ function renderFileList() {
       el.fileSelectAll.indeterminate = !all && S.fileSelected.size > 0
       el.fileSelectionInfo.textContent = `已选 ${S.fileSelected.size}`
       el.fileBatchDownload.disabled = S.fileSelected.size === 0
+      el.fileDeleteSelected.disabled = S.fileSelected.size === 0
     })
     row.querySelector('[data-action="open"]').addEventListener('click', () => {
       selectTask(task.task_id)

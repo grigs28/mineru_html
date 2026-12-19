@@ -490,6 +490,10 @@ body[data-theme="dark"] .pane-head { background: rgba(20, 29, 44, 0.86); }
 }
 .check-all { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text-soft); cursor: pointer; }
 .file-check, .check-all input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
+.file-row .file-check { flex: 0 0 16px; }
+.mini-btn.danger { color: var(--danger); border-color: rgba(255, 107, 107, 0.35); }
+.mini-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.mini-btn:disabled:hover { border-color: var(--border); color: var(--text-soft); }
 .file-toolbar #fileSelectionInfo { margin-right: auto; }
 
 

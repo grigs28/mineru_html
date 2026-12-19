@@ -6,7 +6,7 @@
   <title>MinerU 工作台</title>
   <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/static/vendor/highlight/github.min.css">
-  <link rel="stylesheet" href="/static/style.css?v=1024">
+  <link rel="stylesheet" href="/static/style.css?v=1025">
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/dompurify/purify.min.js"></script>
 </head>
@@ -61,6 +61,9 @@
           <div class="queue-tools">
             <button class="icon-btn" id="taskFilesBtn" type="button" title="文件管理">
               <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            </button>
+            <button class="icon-btn" id="taskBatchDownload" type="button" title="打包下载选中任务" disabled>
+              <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>
             </button>
             <button class="icon-btn" id="taskDeleteSelected" type="button" title="删除选中任务" disabled>
               <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
@@ -156,6 +159,8 @@
         <label class="check-all"><input type="checkbox" id="fileSelectAll"> 全选</label>
         <span id="fileSelectionInfo" class="muted">已选 0</span>
         <button class="mini-btn" id="fileBatchDownload" disabled type="button">打包下载</button>
+        <button class="mini-btn danger" id="fileDeleteSelected" disabled type="button">删除选择</button>
+        <button class="mini-btn danger" id="fileClearAll" type="button">全部清除</button>
       </div>
       <div id="fileList" class="file-list"></div>
     </aside>
@@ -184,6 +189,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=1024"></script>
+  <script type="module" src="/static/app.js?v=1025"></script>
 </body>
 </html>
