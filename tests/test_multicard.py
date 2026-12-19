@@ -680,7 +680,7 @@ def test_cleaner_runs_before_load_and_reuse():
     async def run():
         cleaner = FakeCleaner(ok=True)
         service, lease, control, clock = _make_service(
-            cleaner=cleaner, auto_release_lease=True, lease_release_grace_s=0
+            cleaner=cleaner, auto_unload=False, auto_release_lease=True, lease_release_grace_s=0
         )
         card = await service.acquire_for_work()
         assert cleaner.calls == [0]
@@ -693,4 +693,293 @@ def test_cleaner_runs_before_load_and_reuse():
         await service.acquire_for_work()
         assert cleaner.calls == [0, 0]
         assert control.loads == [0, 0]
+    asyncio.run(run())
+
+
+def _make_full_release_service(order, clock, **kw):
+    spec = CardSpec(
+        gpu=0,
+        api_url="http://127.0.0.1:27860",
+        control_url="http://127.0.0.1:27861",
+        control_token="tok-0",
+        container="mineru-web-0",
+    )
+    lease = FakeLeaseClient(order=order)
+    control = FakeControl(order=order)
+    service = MultiCardService(
+        {0: spec},
+        _settings(idle_grace_s=15, auto_unload=True, auto_release_lease=True,
+                  lease_release_grace_s=0, full_vram_release=True, **kw),
+        FakeConfig(allowed=(0,)),
+        lease,
+        control,
+        clock=lambda: clock["t"],
+    )
+    return service, lease, control
+
+
+def test_idle_grace_15s_then_full_release_and_lease_release():
+    """空闲 15 秒保持 ready+租约；到点后 unload → 重启容器全释放 → 退租。"""
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        restarts = []
+
+        async def fake_restart(card):
+            restarts.append(card.spec.gpu)
+            order.append(f"restart:{card.spec.gpu}")
+            control.loaded.discard(card.spec.gpu)
+            return True
+
+        service._restart_container = fake_restart
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.tasks["t1"] = "completed"
+        card.last_active = clock["t"]
+
+        # 14 秒：保持 ready + 租约（即使 auto_release_lease=1 也不能提前退租）
+        clock["t"] += 14
+        await service.tick_once()
+        assert card.model_state == "ready"
+        assert card.lease is not None
+        assert lease.released == [] and control.unloads == [] and restarts == []
+
+        # 15 秒：卸载 → 容器重启清掉主进程 CUDA 上下文 → 退租
+        clock["t"] += 1
+        await service.tick_once()
+        assert control.unloads == [0]
+        assert restarts == [0]
+        assert lease.released == [0]
+        assert card.model_state == "idle" and card.lease is None
+        assert [x for x in order if x.endswith(":0")] == [
+            "lease:0", "load:0", "unload:0", "restart:0", "release:0"
+        ]
+    asyncio.run(run())
+
+
+def test_new_work_within_grace_cancels_idle_release():
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        restarts = []
+
+        async def fake_restart(card):
+            restarts.append(card.spec.gpu)
+            return True
+
+        service._restart_container = fake_restart
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.tasks["t1"] = "completed"
+        card.last_active = clock["t"]
+
+        clock["t"] += 10
+        await service.tick_once()
+        assert control.unloads == []
+        # 10 秒时来新任务：复用 ready 卡，不卸载
+        again = await service.acquire_for_work()
+        assert again is card and again.model_state == "ready"
+        await service.register_tasks(0, ["t2"])
+        await service.release_inflight(0)
+        clock["t"] += 10
+        await service.tick_once()
+        assert control.unloads == [] and lease.released == [] and restarts == []
+        assert card.model_state == "ready" and card.lease is not None
+
+        # 新任务完成后再等满 15 秒才释放
+        card.tasks["t2"] = "completed"
+        card.last_active = clock["t"]
+        clock["t"] += 15
+        await service.tick_once()
+        assert control.unloads == [0] and restarts == [0] and lease.released == [0]
+        assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+def test_multi_card_idle_release_independent():
+    """GPU0 组空闲全释放+退租，不影响仍在忙/驻留的 GPU1 组。"""
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        lease = FakeLeaseClient(order=order)
+        control = FakeControl(order=order)
+        specs = {g: CardSpec(
+            gpu=g,
+            api_url=f"http://127.0.0.1:{27860 + g * 2}",
+            control_url=f"http://127.0.0.1:{27861 + g * 2}",
+            control_token=f"tok-{g}",
+            container=f"mineru-web-{g}",
+        ) for g in (0, 1)}
+        service = MultiCardService(
+            specs,
+            _settings(idle_grace_s=15, auto_unload=True, auto_release_lease=True,
+                      lease_release_grace_s=0, full_vram_release=True, per_card_capacity=1),
+            FakeConfig(allowed=(0, 1)),
+            lease,
+            control,
+            clock=lambda: clock["t"],
+        )
+        restarts = []
+
+        async def fake_restart(card):
+            restarts.append(card.spec.gpu)
+            control.loaded.discard(card.spec.gpu)
+            return True
+
+        service._restart_container = fake_restart
+        # 并发两个任务，分别落在 GPU0 / GPU1
+        c0 = await service.acquire_for_work()
+        await service.register_tasks(0, ["t0"])
+        await service.release_inflight(0)
+        c1 = await service.acquire_for_work()
+        assert c0.spec.gpu == 0 and c1.spec.gpu == 1
+        await service.register_tasks(1, ["t1"])
+        await service.release_inflight(1)
+
+        # GPU0 完成，GPU1 仍在处理
+        c0.tasks["t0"] = "completed"
+        c0.last_active = clock["t"]
+        clock["t"] += 15
+        await service.tick_once()
+        assert control.unloads == [0] and restarts == [0] and lease.released == [0]
+        assert service.cards[0].model_state == "idle" and service.cards[0].lease is None
+        assert service.cards[1].model_state == "ready" and service.cards[1].lease is not None
+        assert service.cards[1].busy == 1
+    asyncio.run(run())
+
+
+def test_full_release_restart_failure_keeps_lease_until_retry():
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        attempts = []
+
+        async def flaky_restart(card):
+            attempts.append(card.spec.gpu)
+            return len(attempts) > 1
+
+        service._restart_container = flaky_restart
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.tasks["t1"] = "completed"
+        card.last_active = clock["t"]
+        clock["t"] += 15
+        await service.tick_once()
+        # 卸载成功但容器重启失败：不释放租约，进入 error 退避重试
+        assert control.unloads == [0]
+        assert lease.released == []
+        assert card.model_state == "error" and card.lease is not None
+        assert "full_release" in (card.last_error or "")
+        # 重试成功后才释放租约
+        clock["t"] += 5
+        await service.tick_once()
+        assert attempts == [0, 0]
+        assert lease.released == [0]
+        assert card.model_state == "idle" and card.lease is None
+    asyncio.run(run())
+
+
+def test_load_cards_rejects_unsafe_container_names(tmp_path):
+    import json
+    from multicard.config import load_cards
+
+    base = {
+        "gpu": 0,
+        "api_url": "http://127.0.0.1:27860",
+        "control_url": "http://127.0.0.1:27861",
+        "control_token": "tok",
+    }
+    for bad in ("-v", "--help", "中文容器", "a b", "../x", "x;rm"):
+        p = tmp_path / "cards.json"
+        p.write_text(json.dumps({"cards": {"0": {**base, "container": bad}}}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_cards(p)
+    p.write_text(json.dumps({"cards": {"0": {**base, "container": "mineru-web-0"}}}), encoding="utf-8")
+    assert load_cards(p)[0].container == "mineru-web-0"
+
+
+def test_unload_all_rejects_unloading_card():
+    async def run():
+        service, lease, control, _ = _make_service(auto_unload=False)
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.model_state = "unloading"
+        status, body = await service.unload_all()
+        assert status == 409 and body["error"] == "busy"
+        assert 0 in body["busy_gpus"]
+        assert lease.released == []
+    asyncio.run(run())
+
+
+def test_error_retry_backoff_starts_from_completion_time():
+    async def run():
+        service, lease, control, clock = _make_service()
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.model_state = "error"
+        original = control.unload
+
+        async def slow_fail(spec):
+            clock["t"] += 100
+            raise RuntimeError("unload_failed")
+
+        control.unload = slow_fail
+        await service._retry_error_card(card, clock["t"])
+        # 退避必须从实际完成时刻起算，而不是 tick 开始时的旧 now
+        assert card.model_state == "error"
+        assert card.next_try_at >= clock["t"] + 2.0
+        control.unload = original
+        card.next_try_at = clock["t"] + 1000
+        await service.tick_once()
+        assert control.unloads == []
+    asyncio.run(run())
+
+
+def test_restart_container_requires_explicit_unloaded_health(monkeypatch):
+    from contextlib import suppress
+
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        calls = []
+
+        class Proc:
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            return Proc()
+
+        health_seq = [
+            {},
+            {"ok": False, "model_loaded": False, "state": "unloaded"},
+            {"ok": True, "model_loaded": False, "state": "loaded"},
+            {"ok": True, "model_loaded": False, "state": "unloaded", "gpu_mem_mb": 256},
+            {"ok": True, "model_loaded": False, "state": "unloaded", "gpu_mem_mb": 0},
+        ]
+        idx = {"i": 0}
+
+        async def fake_health(spec):
+            i = min(idx["i"], len(health_seq) - 1)
+            idx["i"] += 1
+            return health_seq[i]
+
+        async def fast_sleep(_s):
+            return None
+
+        control.health = fake_health
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+        ok = await service._restart_container(service.cards[0])
+        assert ok is True
+        assert calls and calls[0][:3] == ("docker", "restart", "--")
+        assert idx["i"] == 5
+
     asyncio.run(run())

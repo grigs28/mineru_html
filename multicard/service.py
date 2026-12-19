@@ -37,6 +37,7 @@ class CardState:
     release_retry_at: float = 0.0
     last_error: str | None = None
     activation_task: asyncio.Task | None = None
+    tick_task: asyncio.Task | None = None
     reserved_by: object | None = None
 
     @property
@@ -190,11 +191,18 @@ class MultiCardService:
         self._bg_tasks = []
         pending = []
         for card in self.cards.values():
-            if card.activation_task and not card.activation_task.done():
-                card.activation_task.cancel()
-                pending.append(card.activation_task)
+            for task in (card.activation_task, card.tick_task):
+                if task and not task.done():
+                    task.cancel()
+                    pending.append(task)
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=max(1.0, self.settings.shutdown_timeout_s),
+                )
+            except asyncio.TimeoutError:
+                pass
         # 正常停止：确认模型卸载后再释放租约；卸载未确认时保留租约避免抢卡。
         for card in self.cards.values():
             await self._shutdown_card(card)
@@ -230,6 +238,94 @@ class MultiCardService:
             return True, None
         except Exception as exc:  # noqa: BLE001
             return False, f"unload: {type(exc).__name__}: {exc}"
+
+    async def _restart_container(self, card: CardState) -> bool:
+        """docker restart 该卡容器并等到控制面就绪且模型未加载。
+
+        用于：① 卸载后清除主进程残留 CUDA 上下文（全部释放显存）；
+        ② 控制面卸载失败时的强制兜底。
+        """
+        container = card.spec.container
+        if not container:
+            return False
+        timeout = max(1.0, float(self.settings.full_release_timeout_s))
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "restart", "--", container,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+        if rc != 0:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                health = await self.control_client.health(card.spec)
+                state = str(health.get("state") or "")
+                mem = health.get("gpu_mem_mb")
+                mem_ok = mem is None or (
+                    isinstance(mem, (int, float)) and not isinstance(mem, bool) and mem <= 0
+                )
+                if (
+                    health.get("ok") is True
+                    and health.get("model_loaded") is False
+                    and state == "unloaded"
+                    and mem_ok
+                ):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(1.0)
+        return False
+
+    async def _full_release_after_unload(self, card: CardState) -> tuple[bool, str | None]:
+        """在模型已卸载后执行“全部释放显存”：配置了容器则重启以清掉主进程 CUDA 上下文。"""
+        if not self.settings.full_vram_release:
+            return True, None
+        if not card.spec.container:
+            # 未配置容器名无法重启，只能完成控制面卸载
+            return True, None
+        if await self._restart_container(card):
+            return True, None
+        return False, "full_release_restart_failed"
+
+    async def _unload_and_confirm_full(
+        self, card: CardState, timeout: float, *, force_restart_on_fail: bool = False
+    ) -> tuple[bool, str | None, bool]:
+        """卸载并确认显存全部释放。返回 (ok, error, restarted)。"""
+        ok, err = await self._unload_model(card, timeout=timeout)
+        restarted = False
+        if not ok and force_restart_on_fail and card.spec.container:
+            if await self._restart_container(card):
+                ok, err, restarted = True, None, True
+        if not ok:
+            return False, err, restarted
+        if not restarted:
+            ok, err = await self._full_release_after_unload(card)
+            if ok:
+                restarted = bool(self.settings.full_vram_release and card.spec.container)
+            else:
+                return False, err, False
+        return True, None, restarted
 
     async def refresh_config(self):
         cfg = await self.config_client.fetch()
@@ -389,6 +485,8 @@ class MultiCardService:
     async def _fail_activation(self, card: CardState, lease: Lease, message: str) -> None:
         """加载失败/取消后的收尾：先确认模型卸载，再决定是否释放租约。"""
         ok, err = await self._unload_model(card, timeout=min(self.settings.shutdown_timeout_s, 30.0))
+        if ok and not self._shutdown.is_set():
+            ok, err = await self._full_release_after_unload(card)
         now = self._clock()
         if ok:
             released = await self._release_lease_safe(card, lease)
@@ -488,31 +586,44 @@ class MultiCardService:
             return False
 
     async def _unload_and_release(self, card: CardState, force: bool = False) -> bool:
-        async with card.lock:
-            async with self._lock:
-                if card.model_state != "ready" or card.lease is None or card.busy != 0:
-                    return False
-                if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
-                    return False
-                card.model_state = "unloading"
-            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
-            if not ok:
+        try:
+            async with card.lock:
                 async with self._lock:
-                    card.model_state = "ready"
-                    card.last_active = self._clock()
-                    card.last_error = err
-                return False
-            lease = card.lease
-            released = await self._release_lease_safe(card, lease)
+                    if card.model_state != "ready" or card.lease is None or card.busy != 0:
+                        return False
+                    if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
+                        return False
+                    card.model_state = "unloading"
+                ok, err, _ = await self._unload_and_confirm_full(
+                    card,
+                    timeout=self.settings.unload_timeout_s,
+                    force_restart_on_fail=self.settings.unload_force_fallback,
+                )
+                if not ok:
+                    # 卸载/全释放未确认：保留租约阻断调度，由 error 重试直到成功再退租
+                    async with self._lock:
+                        card.model_state = "error"
+                        card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                        card.last_error = err
+                    return False
+                lease = card.lease
+                released = await self._release_lease_safe(card, lease)
+                async with self._lock:
+                    card.model_state = "idle"
+                    if released:
+                        card.lease = None
+                        card.last_error = None
+                    else:
+                        card.last_error = "lease_release_failed"
+                        card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+                return released
+        except asyncio.CancelledError:
             async with self._lock:
-                card.model_state = "idle"
-                if released:
-                    card.lease = None
-                    card.last_error = None
-                else:
-                    card.last_error = "lease_release_failed"
-                    card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
-            return released
+                if card.model_state == "unloading":
+                    card.model_state = "error" if card.lease is not None else "idle"
+                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = "cancelled"
+            raise
 
     async def _release_lease_keep_model(self, card: CardState) -> bool:
         """干完活退租但保留显存里的模型（loaded_hot）。"""
@@ -535,58 +646,45 @@ class MultiCardService:
 
     async def _unload_model_only(self, card: CardState, force: bool = False) -> bool:
         """卸载已加载（可能未持租约）的卡；失败且允许时重启容器兜底。"""
-        async with card.lock:
-            async with self._lock:
-                if card.model_state not in ("ready", "loaded_hot") or card.busy != 0:
-                    return False
-                card.model_state = "unloading"
-            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
-            if not ok and (force or self.settings.unload_force_fallback) and card.spec.container:
-                if await self._force_restart_card(card):
-                    ok, err = True, None
-            if not ok:
+        try:
+            async with card.lock:
                 async with self._lock:
-                    card.model_state = "error"
-                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
-                    card.last_error = err
-                return False
-            lease = card.lease
-            released = True
-            if lease is not None:
-                released = await self._release_lease_safe(card, lease)
+                    if card.model_state not in ("ready", "loaded_hot") or card.busy != 0:
+                        return False
+                    card.model_state = "unloading"
+                ok, err, _ = await self._unload_and_confirm_full(
+                    card,
+                    timeout=self.settings.unload_timeout_s,
+                    force_restart_on_fail=(force or self.settings.unload_force_fallback),
+                )
+                if not ok:
+                    async with self._lock:
+                        card.model_state = "error"
+                        card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                        card.last_error = err
+                    return False
+                lease = card.lease
+                released = True
+                if lease is not None:
+                    released = await self._release_lease_safe(card, lease)
+                async with self._lock:
+                    card.model_state = "idle"
+                    card.lease = None if released else lease
+                    card.next_try_at = 0.0
+                    card.last_error = None if released else "lease_release_failed"
+                    if not released:
+                        card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+                return released
+        except asyncio.CancelledError:
             async with self._lock:
-                card.model_state = "idle"
-                card.lease = None if released else lease
-                card.next_try_at = 0.0
-                card.last_error = None if released else "lease_release_failed"
-                if not released:
-                    card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
-            return released
+                if card.model_state == "unloading":
+                    card.model_state = "error" if card.lease is not None else "idle"
+                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = "cancelled"
+            raise
 
     async def _force_restart_card(self, card: CardState) -> bool:
-        container = card.spec.container
-        if not container:
-            return False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "restart", container,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            rc = await asyncio.wait_for(proc.wait(), timeout=120.0)
-        except Exception:
-            return False
-        if rc != 0:
-            return False
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            try:
-                health = await self.control_client.health(card.spec)
-                if not health.get("model_loaded"):
-                    return True
-            except Exception:
-                pass
-            await asyncio.sleep(1.0)
-        return False
+        return await self._restart_container(card)
 
     async def unload_all(self, force: bool = False) -> tuple[int, dict[str, Any]]:
         """显式 unload 请求：全释放所有已加载卡并释放租约。
@@ -601,7 +699,7 @@ class MultiCardService:
                 c.spec.gpu for c in cards
                 if c.busy > 0
                 or c.reserved_by is not None
-                or c.model_state == "loading"
+                or c.model_state in ("loading", "unloading")
                 or (c.activation_task is not None and not c.activation_task.done())
             ]
             if busy_gpus or self.waiting > 0:
@@ -624,12 +722,11 @@ class MultiCardService:
                     if card.busy != 0 or card.model_state != "unloading":
                         results.append({"gpu": card.spec.gpu, "ok": False, "error": "busy"})
                         continue
-                ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
-                force_restarted = False
-                if not ok and (force or self.settings.unload_force_fallback) and card.spec.container:
-                    if await self._force_restart_card(card):
-                        ok, err = True, None
-                        force_restarted = True
+                ok, err, force_restarted = await self._unload_and_confirm_full(
+                    card,
+                    timeout=self.settings.unload_timeout_s,
+                    force_restart_on_fail=(force or self.settings.unload_force_fallback),
+                )
                 if not ok:
                     async with self._lock:
                         card.model_state = "error"
@@ -658,49 +755,75 @@ class MultiCardService:
         return (200 if ok_all else 500), {"ok": ok_all, "cards": results}
 
     async def handle_lease_lost(self, card: CardState, lease: Lease) -> None:
-        async with card.lock:
+        try:
+            async with card.lock:
+                async with self._lock:
+                    if card.lease is not lease:
+                        return
+                    card.model_state = "unloading"
+                ok, err, _ = await self._unload_and_confirm_full(
+                    card,
+                    timeout=self.settings.unload_timeout_s,
+                    force_restart_on_fail=self.settings.unload_force_fallback,
+                )
+                async with self._lock:
+                    card.lease = None
+                    if ok:
+                        card.model_state = "idle"
+                        card.last_error = "lease_lost"
+                    else:
+                        # 模型未确认卸载：保持 error 阻断调度，tick 重试卸载
+                        card.model_state = "error"
+                        card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                        card.last_error = f"lease_lost; {err}"
+        except asyncio.CancelledError:
             async with self._lock:
-                if card.lease is not lease:
-                    return
-                card.model_state = "unloading"
-            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
-            async with self._lock:
-                card.lease = None
-                if ok:
-                    card.model_state = "idle"
-                    card.last_error = "lease_lost"
-                else:
-                    # 模型未确认卸载：保持 error 阻断调度，tick 重试卸载
+                if card.model_state == "unloading":
                     card.model_state = "error"
                     card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
-                    card.last_error = f"lease_lost; {err}"
+                    card.last_error = "cancelled"
+            raise
 
     async def _retry_error_card(self, card: CardState, now: float) -> None:
-        async with card.lock:
-            async with self._lock:
-                if card.model_state != "error":
-                    return
-                if now < card.next_try_at:
-                    return
-            ok, err = await self._unload_model(card, timeout=self.settings.unload_timeout_s)
-            if not ok:
+        try:
+            async with card.lock:
                 async with self._lock:
-                    card.next_try_at = now + max(2.0, self.settings.retry_backoff_s)
-                    card.last_error = f"error_unload: {err}"
-                return
-            lease = card.lease
-            released = True
-            if lease is not None:
-                released = await self._release_lease_safe(card, lease)
+                    if card.model_state != "error":
+                        return
+                    if now < card.next_try_at:
+                        return
+                    card.model_state = "unloading"
+                ok, err, _ = await self._unload_and_confirm_full(
+                    card,
+                    timeout=self.settings.unload_timeout_s,
+                    force_restart_on_fail=self.settings.unload_force_fallback,
+                )
+                if not ok:
+                    async with self._lock:
+                        card.model_state = "error"
+                        card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                        card.last_error = err
+                    return
+                lease = card.lease
+                released = True
+                if lease is not None:
+                    released = await self._release_lease_safe(card, lease)
+                async with self._lock:
+                    card.lease = None if released else lease
+                    card.model_state = "idle"
+                    card.next_try_at = 0.0
+                    if released:
+                        card.last_error = None
+                    else:
+                        card.last_error = "lease_release_failed"
+                        card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+        except asyncio.CancelledError:
             async with self._lock:
-                card.lease = None if released else lease
-                card.model_state = "idle"
-                card.next_try_at = 0.0
-                if released:
-                    card.last_error = None
-                else:
-                    card.last_error = "lease_release_failed"
-                    card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+                if card.model_state == "unloading":
+                    card.model_state = "error"
+                    card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                    card.last_error = "cancelled"
+            raise
 
     # ── 后台循环 ────────────────────────────────────────────────
     async def _config_loop(self) -> None:
@@ -771,12 +894,26 @@ class MultiCardService:
         return await self._api_http.get(url)
 
     async def _tick_loop(self) -> None:
+        """每卡独立 tick 任务：某卡卸载/重启耗时不阻塞其它卡的续租与空闲释放。"""
         while not self._shutdown.is_set():
             await asyncio.sleep(0.5)
-            try:
-                await self.tick_once()
-            except Exception:
-                pass
+            now = self._clock()
+            for card in list(self.cards.values()):
+                task = card.tick_task
+                if task is not None and not task.done():
+                    continue
+                card.tick_task = asyncio.create_task(
+                    self._tick_card_isolated(card, now),
+                    name=f"mineru-ctrl-tick-{card.spec.gpu}",
+                )
+
+    async def _tick_card_isolated(self, card: CardState, now: float) -> None:
+        try:
+            await self._tick_card(card, now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
 
     async def tick_once(self) -> None:
         now = self._clock()
@@ -851,8 +988,12 @@ class MultiCardService:
                 and now - card.last_active >= self.settings.idle_grace_s
             ):
                 await self._unload_and_release(card, force=disallowed)
-            elif self.settings.auto_release_lease and now >= card.last_active + self.settings.lease_release_grace_s:
-                # 干完活：退租但保留显存里的模型
+            elif (
+                not self.settings.auto_unload
+                and self.settings.auto_release_lease
+                and now >= card.last_active + self.settings.lease_release_grace_s
+            ):
+                # 兼容旧模式（仅当关闭空闲自动卸载时）：退租但保留显存里的模型
                 await self._release_lease_keep_model(card)
 
     async def aclose(self) -> None:

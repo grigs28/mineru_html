@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.2.47] - 2026-12-19
+
+### ✨ 空闲 15 秒后全部释放显存并退租（按 GPU 组独立）
+- 策略改为：每张卡（GPU 组）任务结束后保持 ready + 租约 15 秒；期间来新任务直接复用已加载模型
+- 满 15 秒空闲：先 `/control/unload` 卸载模型，再 `docker restart` 该卡容器并确认控制面 `model_loaded=false/state=unloaded`（清掉主进程约 256MiB CUDA 上下文，显存全部释放），最后才向中心释放该 GPU 组租约
+- 卸载/重启失败保留租约并进入 error 退避重试，确认显存全部释放前不退租；兜底重启失败不会提前放锁
+- 按卡独立计时：70 上 GPU0 空闲 15 秒释放不影响仍在工作的 GPU1；71 与 70 控制器各自独立
+- `AUTO_UNLOAD` 默认改为 1；`AUTO_RELEASE_LEASE`（退租保模型 loaded_hot）仅在 `AUTO_UNLOAD=0` 时生效，避免 0 秒提前退租
+- 新增 `MINERU_CTRL_FULL_VRAM_RELEASE`（默认 1）与 `MINERU_CTRL_FULL_RELEASE_TIMEOUT_S`（默认 120）
+- 注意：容器重启会丢失该卡内存任务列表（结果文件保留在输出目录），下次任务需冷加载；未配置 `container` 的卡只能控制面卸载（残留约 256MiB）
+
 ## [1.2.46] - 2026-12-19
 
 ### 🛡️ /file_parse 任务登记安全加固

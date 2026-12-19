@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,7 +31,7 @@ class Settings:
     engine: str = "mineru"
     config_ttl_s: float = 60.0
     idle_grace_s: float = 15.0
-    auto_unload: bool = False
+    auto_unload: bool = True
     auto_release_lease: bool = False
     lease_release_grace_s: float = 0.0
     cleanup_enabled: bool = True
@@ -40,6 +41,8 @@ class Settings:
     cleanup_wait_s: float = 30.0
     cleanup_force: bool = True
     unload_force_fallback: bool = True
+    full_vram_release: bool = True
+    full_release_timeout_s: float = 120.0
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
@@ -66,7 +69,7 @@ class Settings:
             engine=os.getenv("MINERU_CTRL_ENGINE", "mineru"),
             config_ttl_s=float(os.getenv("MINERU_CTRL_CONFIG_TTL_S", "60")),
             idle_grace_s=float(os.getenv("MINERU_CTRL_IDLE_GRACE_S", "15")),
-            auto_unload=os.getenv("MINERU_CTRL_AUTO_UNLOAD", "0").strip().lower() in ("1", "true", "yes", "on"),
+            auto_unload=os.getenv("MINERU_CTRL_AUTO_UNLOAD", "1").strip().lower() in ("1", "true", "yes", "on"),
             auto_release_lease=os.getenv("MINERU_CTRL_AUTO_RELEASE_LEASE", "0").strip().lower() in ("1", "true", "yes", "on"),
             lease_release_grace_s=float(os.getenv("MINERU_CTRL_LEASE_RELEASE_GRACE_S", "0")),
             cleanup_enabled=os.getenv("MINERU_CTRL_CLEANUP_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on"),
@@ -76,6 +79,8 @@ class Settings:
             cleanup_wait_s=float(os.getenv("MINERU_CTRL_CLEANUP_WAIT_S", "30")),
             cleanup_force=os.getenv("MINERU_CTRL_CLEANUP_FORCE", "1").strip().lower() in ("1", "true", "yes", "on"),
             unload_force_fallback=os.getenv("MINERU_CTRL_UNLOAD_FORCE_FALLBACK", "1").strip().lower() in ("1", "true", "yes", "on"),
+            full_vram_release=os.getenv("MINERU_CTRL_FULL_VRAM_RELEASE", "1").strip().lower() in ("1", "true", "yes", "on"),
+            full_release_timeout_s=float(os.getenv("MINERU_CTRL_FULL_RELEASE_TIMEOUT_S", "120")),
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),
@@ -122,7 +127,7 @@ def load_cards(path: str | Path) -> dict[int, CardSpec]:
         if not token:
             raise ValueError(f"cards[{key}].control_token 不能为空")
         container = str(value.get("container") or "").strip()
-        if container and not all(ch.isalnum() or ch in "_.-" for ch in container):
+        if container and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", container):
             raise ValueError(f"cards[{key}].container 非法")
         cards[gpu] = CardSpec(
             gpu=gpu, api_url=api_url, control_url=control_url,
