@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import shutil
+import stat
 from contextlib import asynccontextmanager
 import mimetypes
 import os
@@ -39,7 +40,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.50")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.51")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -336,17 +337,29 @@ def _cached_result_info(task_id: str) -> tuple[Path, str] | None:
 
 
 def _source_file_in_root(root: Path) -> Path | None:
-    src_dir = root / "source"
+    """在 root/source 下查找源文件；解析符号链接并强制包含在 source 目录内。"""
+    try:
+        root_resolved = root.resolve()
+        src_dir = (root_resolved / "source").resolve()
+        src_dir.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
     if not src_dir.is_dir():
         return None
+    candidates = []
     try:
-        files = [
-            item for item in src_dir.iterdir()
-            if item.is_file() and item.suffix.lower() in UPLOAD_EXTS
-        ]
+        for item in src_dir.iterdir():
+            if not item.is_file() or item.suffix.lower() not in UPLOAD_EXTS:
+                continue
+            try:
+                resolved = item.resolve()
+                resolved.relative_to(src_dir)
+            except (OSError, ValueError):
+                continue
+            candidates.append(resolved)
     except OSError:
         return None
-    return sorted(files)[0] if files else None
+    return sorted(candidates)[0] if candidates else None
 
 
 def _cached_source_info(task_id: str) -> Path | None:
@@ -368,6 +381,9 @@ def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
                     return False
                 parts = Path(name).parts
                 if any(part in ("", "..") for part in parts):
+                    return False
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    # 不允许缓存目录出现符号链接
                     return False
                 target = (dest / name).resolve()
                 try:

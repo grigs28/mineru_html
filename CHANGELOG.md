@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.54] - 2026-12-19
+
+### 🛡️ 安全审查修复：符号链接包含与控制器 inflight 状态
+- 08 `_source_file_in_root` 解析目录/文件真实路径并强制包含在任务缓存目录内；`_extract_zip_safely` 拒绝 ZIP 中符号链接条目
+- `persist_task_source` 校验 `result_dir/source` 及目标文件非符号链接并强制包含；写内容使用 `O_NOFOLLOW`
+- 控制器 `/health` 暴露每卡 `inflight` 与顶层 `inflight_total`；`serving` 计入尚未映射到任务状态的 inflight 请求，`state` 在存在 inflight 时不会误报 idle（/file_parse 排队/处理仍准确显示 running=2/queued=2）
+- UI 版本 1.0.51；测试同步
+
 ## [1.2.53] - 2026-12-19
 
 ### ✨ 每卡统一队列（2 运行、其余等待）+ API 源 PDF 存到 08

@@ -399,3 +399,32 @@ def test_external_cache_ttl_prune_removes_old_entries(monkeypatch, tmp_path):
     assert removed == 1
     assert old_tid not in ui.EXTERNAL_CACHE and new_tid in ui.EXTERNAL_CACHE
     assert not (tmp_path / "external_results" / old_tid).exists()
+
+
+def test_extract_zip_rejects_symlink_entries(monkeypatch, tmp_path):
+    import io, stat, zipfile
+    import mineru_ui.app as ui
+    monkeypatch.setattr(ui, "EXTERNAL_ZIP_MAX_BYTES", 1024 * 1024)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        info = zipfile.ZipInfo("rel/source/evil.pdf")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, "/etc/passwd")
+    dest = tmp_path / "x"
+    dest.mkdir()
+    assert ui._extract_zip_safely(buf.getvalue(), dest) is False
+
+
+def test_source_file_in_root_rejects_symlink_outside(tmp_path):
+    import mineru_ui.app as ui
+    root = tmp_path / "cache" / "rel"
+    (root / "source").mkdir(parents=True)
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(b"%PDF-outside")
+    link = root / "source" / "evil.pdf"
+    link.symlink_to(outside)
+    assert ui._source_file_in_root(root) is None
+    real = root / "source" / "ok.pdf"
+    real.write_bytes(b"%PDF-ok")
+    found = ui._source_file_in_root(root)
+    assert found is not None and found == real.resolve()

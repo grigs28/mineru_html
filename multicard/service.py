@@ -1224,7 +1224,12 @@ class MultiCardService:
             state = "serving"
         elif any(c["model_state"] in ("ready", "loaded_hot") for c in cards):
             state = "ready"
-        serving = running_total
+        inflight_total = sum(int(c["inflight"]) for c in cards)
+        # 已转发但引擎任务状态尚未被轮询到的在途请求不能漏报（避免误判 idle）
+        unrepresented_inflight = max(0, inflight_total - running_total - queued_total)
+        serving = running_total + unrepresented_inflight
+        if state != "loading" and serving > 0:
+            state = "serving"
         waiting = len(self._waiter_since) + queued_total
         now = self._clock()
         wait_since = list(self._waiter_since.values())
@@ -1241,6 +1246,7 @@ class MultiCardService:
             "state": state,
             "serving": serving,
             "waiting": waiting,
+            "inflight_total": inflight_total,
             "oldest_wait_s": round(oldest, 3),
             "server_id": self.config.server_id,
             "allowed_gpus": list(self.config.allowed_gpus),

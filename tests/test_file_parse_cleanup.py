@@ -301,3 +301,15 @@ def test_persist_task_source_sanitizes_name_and_stays_in_source_dir(tmp_path):
         assert persist_task_source(str(target), name, content=b"x") is True
         files = list((target / "source").iterdir())
         assert len(files) == 1 and files[0].suffix == ".pdf", (name, files)
+
+
+def test_persist_task_source_rejects_symlink_source_dir(tmp_path):
+    from src.file.handler import persist_task_source
+
+    result_dir = tmp_path / "res"
+    result_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (result_dir / "source").symlink_to(outside)
+    assert persist_task_source(str(result_dir), "a.pdf", content=b"x") is False
+    assert not (outside / "a.pdf").exists()

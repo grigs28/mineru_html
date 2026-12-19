@@ -1121,3 +1121,17 @@ def test_health_reports_running_and_queued_per_card():
         # 队列中还有任务时 busy 仍 >0，不能触发空闲停止
         assert card.busy >= 4
     asyncio.run(run())
+
+
+def test_health_counts_inflight_and_never_reports_idle():
+    async def run():
+        service, lease, control, _ = _make_service()
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.inflight = 1
+        h = service.health()
+        assert h["state"] == "serving"
+        assert h["serving"] >= 1
+        assert h["inflight_total"] == 1
+        assert h["cards"][0]["inflight"] == 1
+    asyncio.run(run())

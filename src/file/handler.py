@@ -134,13 +134,27 @@ def persist_task_source(result_dir: str, filename: str | None, *, source_path: s
     if safe_stem == "unnamed":
         safe_stem = "source"
     safe = f"{safe_stem}{suffix}"
-    source_dir = Path(result_dir) / "source"
     try:
+        result_root = Path(result_dir).resolve()
+        source_dir = result_root / "source"
+        if source_dir.is_symlink():
+            return False
         source_dir.mkdir(parents=True, exist_ok=True)
-        target = (source_dir / safe).resolve()
-        target.relative_to(source_dir.resolve())
+        if source_dir.is_symlink():
+            return False
+        src_root = source_dir.resolve()
+        src_root.relative_to(result_root)
+        target = (src_root / safe).resolve()
+        target.relative_to(src_root)
+        if target.is_symlink():
+            return False
         if content is not None:
-            target.write_bytes(content)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(target, flags, 0o644)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
         elif source_path:
             shutil.copy2(source_path, target)
         else:
