@@ -77,3 +77,19 @@ def test_merge_and_retention_aggregation():
     assert agg["settings"] == {"output_days": 30}
     assert agg["stats"] == {"dirs": 5, "files": 5, "bytes": 300}
     assert aggregate_retention([{"error": "x"}]) is None
+
+
+def test_router_settings_no_size_cap_but_disk_guard(monkeypatch):
+    from mineru_router.config import Settings
+    monkeypatch.delenv("MINERU_ROUTER_MAX_BODY_BYTES", raising=False)
+    monkeypatch.delenv("MINERU_ROUTER_MIN_FREE_BYTES", raising=False)
+    s = Settings.from_env()
+    assert s.max_body_bytes == 0
+    assert s.min_free_bytes == 1024 ** 3
+    assert s.body_timeout_s >= 1
+
+
+def test_router_spool_disk_free_helper(monkeypatch, tmp_path):
+    import mineru_router.app as app
+    monkeypatch.setattr(app.shutil, "disk_usage", lambda p: type("D", (), {"free": 123})())
+    assert app._spool_disk_free(str(tmp_path)) == 123

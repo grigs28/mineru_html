@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import logging
 import secrets
 import shutil
@@ -60,6 +61,20 @@ class _SpooledBody:
             self.file.close()
         except Exception:
             pass
+
+
+class _BodyError(Exception):
+    def __init__(self, status: int, error: str):
+        super().__init__(error)
+        self.status = status
+        self.error = error
+
+
+def _spool_disk_free(spool_dir: str | None) -> int:
+    try:
+        return int(shutil.disk_usage(spool_dir or tempfile.gettempdir()).free)
+    except Exception:
+        return -1
 
 
 def request_upstream(
@@ -136,78 +151,123 @@ class RouterHandler(BaseHTTPRequestHandler):
         try:
             super().finish()
         finally:
-            spool = getattr(self, "_spool", None)
-            if spool is not None:
+            self._close_spool()
+
+    def _close_spool(self):
+        spool = getattr(self, "_spool", None)
+        if spool is not None:
+            try:
                 spool.close()
-                self._spool = None
+            except Exception:
+                pass
+            self._spool = None
 
     def _new_spool(self):
         max_mem = 8 * 1024 * 1024
-        spool_dir = None
+        spool_dir = self.server.settings.spool_dir or None
+        if spool_dir and not os.path.isdir(spool_dir):
+            try:
+                os.makedirs(spool_dir, exist_ok=True)
+            except Exception:
+                raise _BodyError(507, "insufficient_storage")
         try:
             spool = tempfile.SpooledTemporaryFile(max_size=max_mem, mode="w+b", dir=spool_dir)
         except Exception:
-            return None
+            raise _BodyError(507, "insufficient_storage")
         self._spool = spool
         return spool
 
-    def _read_body(self):
-        """读取请求体到内存/临时文件（大文件自动落盘），不设固定大小上限。"""
-        max_body = int(self.server.settings.max_body_bytes or 0)
-        te = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in te:
-            spool = self._new_spool()
-            if spool is None:
-                return None
-            total = 0
-            while True:
-                line = self.rfile.readline(64)
-                if not line:
-                    return None
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    return None
-                if size == 0:
-                    while True:
-                        trailer = self.rfile.readline(4096)
-                        if trailer in (b"\r\n", b"\n", b""):
-                            break
-                    break
-                if max_body > 0 and total + size > max_body:
-                    return None
-                remaining = size
-                while remaining > 0:
-                    chunk = self.rfile.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        return None
-                    spool.write(chunk)
-                    total += len(chunk)
-                    remaining -= len(chunk)
-                self.rfile.read(2)
-            spool.seek(0)
-            return _SpooledBody(spool, total)
-        raw_len = self.headers.get("Content-Length")
+    def _write_spool_chunk(self, spool, chunk: bytes, total: int, last_check: int) -> tuple[int, int]:
+        settings = self.server.settings
+        spool_dir = settings.spool_dir or None
+        min_free = int(settings.min_free_bytes or 0)
+        total += len(chunk)
+        if min_free > 0 and (total - last_check >= 16 * 1024 * 1024 or last_check == 0):
+            last_check = total
+            free = _spool_disk_free(spool_dir)
+            if free < 0 or free <= min_free + len(chunk):
+                raise _BodyError(507, "insufficient_storage")
         try:
-            length = int(raw_len or 0)
-        except ValueError:
-            return None
-        if length < 0 or (max_body > 0 and length > max_body):
-            return None
-        if length == 0:
-            return b""
-        spool = self._new_spool()
-        if spool is None:
-            return None
-        remaining = length
-        while remaining > 0:
-            chunk = self.rfile.read(min(1024 * 1024, remaining))
-            if not chunk:
-                return None
             spool.write(chunk)
-            remaining -= len(chunk)
-        spool.seek(0)
-        return _SpooledBody(spool, length)
+        except OSError:
+            raise _BodyError(507, "insufficient_storage")
+        return total, last_check
+
+    def _read_body(self):
+        """读取请求体到内存/临时文件（大文件自动落盘）；不设固定大小上限，但保护内存/磁盘并带空闲超时。"""
+        self._close_spool()
+        settings = self.server.settings
+        max_body = int(settings.max_body_bytes or 0)
+        min_free = int(settings.min_free_bytes or 0)
+        if min_free > 0:
+            free = _spool_disk_free(settings.spool_dir or None)
+            if free < 0 or free <= min_free:
+                raise _BodyError(507, "insufficient_storage")
+        try:
+            self.connection.settimeout(float(settings.body_timeout_s))
+        except Exception:
+            pass
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        try:
+            if "chunked" in te:
+                spool = self._new_spool()
+                total = last_check = 0
+                while True:
+                    line = self.rfile.readline(64)
+                    if not line:
+                        raise _BodyError(400, "invalid_request_body")
+                    try:
+                        size = int(line.split(b";", 1)[0].strip(), 16)
+                    except ValueError:
+                        raise _BodyError(400, "invalid_request_body")
+                    if size == 0:
+                        while True:
+                            trailer = self.rfile.readline(4096)
+                            if trailer in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    if max_body > 0 and total + size > max_body:
+                        raise _BodyError(413, "request_body_too_large")
+                    remaining = size
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise _BodyError(400, "invalid_request_body")
+                        total, last_check = self._write_spool_chunk(spool, chunk, total, last_check)
+                        remaining -= len(chunk)
+                    self.rfile.read(2)
+                spool.seek(0)
+                return _SpooledBody(spool, total)
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len or 0)
+            except ValueError:
+                raise _BodyError(400, "invalid_request_body")
+            if length < 0:
+                raise _BodyError(400, "invalid_request_body")
+            if max_body > 0 and length > max_body:
+                raise _BodyError(413, "request_body_too_large")
+            if length == 0:
+                return b""
+            spool = self._new_spool()
+            remaining = length
+            total = last_check = 0
+            while remaining > 0:
+                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise _BodyError(400, "invalid_request_body")
+                total, last_check = self._write_spool_chunk(spool, chunk, total, last_check)
+                remaining -= len(chunk)
+            spool.seek(0)
+            return _SpooledBody(spool, length)
+        except (TimeoutError, OSError) as exc:
+            self._close_spool()
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise _BodyError(408, "request_body_timeout")
+            raise _BodyError(400, "invalid_request_body")
+        except _BodyError:
+            self._close_spool()
+            raise
 
     def _headers_for(self, spec: ServerSpec | None = None, *, maintenance: bool = False) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -384,18 +444,21 @@ class RouterHandler(BaseHTTPRequestHandler):
             })
             return
 
-        body = self._read_body()
-        if body is None:
-            self._send_json(413, {"error": "request_body_too_large_or_invalid"})
-            return
-
-        # 维护接口：先校验本路由令牌，再用各服务器自己的维护令牌转发
+        # 维护接口：先校验本路由令牌（在读请求体之前），再用各服务器自己的维护令牌转发
         if path in TOKEN_PATHS:
             expected = settings.maintenance_token
             got = self.headers.get("X-Maintenance-Token") or ""
             if not expected or not got or not secrets.compare_digest(got, expected):
                 self._send_json(401, {"detail": "unauthorized"})
                 return
+
+        try:
+            body = self._read_body()
+        except _BodyError as exc:
+            self._send_json(exc.status, {"error": exc.error})
+            return
+
+        if path in TOKEN_PATHS:
             if path == "/api/retention" and method in ("GET", "HEAD"):
                 self._retention_get()
                 return

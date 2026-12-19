@@ -26,6 +26,9 @@ class Settings:
     short_timeout_s: float = 10.0
     poll_interval_s: float = 1.0
     max_body_bytes: int = 0  # 0 = 不限制请求体大小（大文件上传）
+    min_free_bytes: int = 1024 ** 3  # 暂存磁盘保留余量，默认 1GiB
+    spool_dir: str = ""  # 请求体落盘目录，留空用系统临时目录
+    body_timeout_s: float = 300.0  # 请求体分块读取空闲超时（秒）
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -38,6 +41,9 @@ class Settings:
             short_timeout_s=float(os.getenv("MINERU_ROUTER_SHORT_TIMEOUT_S", "10")),
             poll_interval_s=float(os.getenv("MINERU_ROUTER_POLL_INTERVAL_S", "1.0")),
             max_body_bytes=max(0, int(os.getenv("MINERU_ROUTER_MAX_BODY_BYTES", "0"))),
+            min_free_bytes=max(0, int(os.getenv("MINERU_ROUTER_MIN_FREE_BYTES", str(1024 ** 3)))),
+            spool_dir=os.getenv("MINERU_ROUTER_SPOOL_DIR", "").strip(),
+            body_timeout_s=max(1.0, float(os.getenv("MINERU_ROUTER_BODY_TIMEOUT_S", "300"))),
         )
 
 
