@@ -1060,3 +1060,40 @@ def test_start_container_runs_docker_start_when_stopped(monkeypatch):
         assert await service._start_container(service.cards[0]) is True
         assert calls and calls[0][:3] == ("docker", "start", "--")
     asyncio.run(run())
+
+
+def test_confirm_vram_released_requires_stopped_and_no_container_gpu_procs():
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        card = service.cards[0]
+        cid = "a" * 64
+        outputs = {
+            "Id": (0, cid + "\n"),
+            "State.Running": (0, "false\n"),
+            "apps": (0, "123, 256 MiB\n456, 128 MiB\n"),
+        }
+
+        async def fake_exec(cmd, timeout=10.0):
+            if cmd[:2] == ["docker", "inspect"]:
+                if "{{.Id}}" in cmd:
+                    return outputs["Id"]
+                return outputs["State.Running"]
+            return outputs["apps"]
+
+        service._exec_capture = fake_exec
+        service._proc_cgroup = lambda pid: f"0::/docker/{cid}" if pid == 123 else "0::/system.slice/other"
+        # 仍有一个属于该容器的 GPU 进程 → 未确认
+        assert await service._confirm_vram_released(card) is False
+        # 其它进程不算
+        service._proc_cgroup = lambda pid: "0::/system.slice/other"
+        assert await service._confirm_vram_released(card) is True
+        # 容器仍在运行 → 未确认
+        outputs["State.Running"] = (0, "true\n")
+        assert await service._confirm_vram_released(card) is False
+        outputs["State.Running"] = (0, "false\n")
+        # nvidia-smi 查询失败 → fail-closed
+        outputs["apps"] = (1, "")
+        assert await service._confirm_vram_released(card) is False
+    asyncio.run(run())

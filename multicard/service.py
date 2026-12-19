@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -297,8 +298,90 @@ class MultiCardService:
             await asyncio.sleep(1.0)
         return False
 
+    async def _exec_capture(self, cmd: list[str], timeout: float = 10.0) -> tuple[int, str] | None:
+        """执行命令并捕获 stdout；超时/取消时终止子进程；失败返回 None。"""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout))
+            return proc.returncode, (out or b"").decode("utf-8", errors="replace")
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _proc_cgroup(pid: int) -> str | None:
+        try:
+            return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    async def _container_id(self, container: str) -> str | None:
+        res = await self._exec_capture(
+            ["docker", "inspect", "--format", "{{.Id}}", "--", container], timeout=10.0
+        )
+        if res is None:
+            return None
+        rc, out = res
+        if rc != 0:
+            return None
+        cid = out.strip().lower()
+        if len(cid) < 12 or len(cid) > 64 or any(ch not in "0123456789abcdef" for ch in cid):
+            return None
+        return cid
+
+    async def _confirm_vram_released(self, card: CardState) -> bool:
+        """确认该卡容器已停止且 nvidia-smi 计算进程中不再有属于它的进程（显存全部释放）。
+
+        查询失败按未确认处理（fail-closed），不清空租约。
+        """
+        container = card.spec.container
+        if not container:
+            return True
+        cid = await self._container_id(container)
+        if not cid:
+            return False
+        res = await self._exec_capture(
+            ["docker", "inspect", "--format", "{{.State.Running}}", "--", container], timeout=10.0
+        )
+        if res is None or res[0] != 0 or res[1].strip().lower() != "false":
+            return False
+        apps = await self._exec_capture(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
+            timeout=10.0,
+        )
+        if apps is None or apps[0] != 0:
+            return False
+        for line in apps[1].splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if not parts or not parts[0].isdigit():
+                continue
+            cgroup = self._proc_cgroup(int(parts[0]))
+            if cgroup and cid in cgroup.lower():
+                return False
+        return True
+
     async def _stop_container(self, card: CardState) -> bool:
-        """docker stop 卡容器：进程退出后其全部 GPU 显存（含主进程 CUDA 上下文）释放。"""
+        """docker stop 卡容器并确认显存已彻底释放（进程全部退出且 GPU 上无其进程）。"""
         container = card.spec.container
         if not container:
             return False
@@ -328,7 +411,15 @@ class MultiCardService:
             return False
         except Exception:  # noqa: BLE001
             return False
-        return rc == 0
+        if rc != 0:
+            return False
+        # 显存确认：未确认前不返回成功（调用方因此不会释放租约）
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if await self._confirm_vram_released(card):
+                return True
+            await asyncio.sleep(1.0)
+        return False
 
     async def _start_container(self, card: CardState) -> bool:
         """确保卡容器已运行（停机后首次接活时 docker start；已运行/loaded_hot 直接复用）。"""

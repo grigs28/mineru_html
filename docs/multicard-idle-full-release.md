@@ -1,4 +1,4 @@
-# 多卡控制器空闲全释放显存与退租（v1.2.48）
+# 多卡控制器空闲全释放显存与退租（v1.2.49）
 
 本文说明 70（以及复用同款控制器的 71）多卡控制器在任务结束后“空闲 15 秒 → 卸载 → 全释放显存 → 退租”的策略、链路、失败处理、限制与验证方法。代码位于 `multicard/service.py`、`multicard/config.py`。
 
@@ -43,7 +43,8 @@ MINERU_CTRL_FULL_RELEASE_TIMEOUT_S=120
         ▼
         │ ② FULL_VRAM_RELEASE=1 且 cards.json 该卡配置了 container：
         │    docker stop -t 10 -- <container>
-        │    进程退出后释放该容器全部 GPU 显存（含主进程约 256MiB CUDA 上下文）
+        │    显存确认：容器 Running=false 且 nvidia-smi 计算进程无该容器 cgroup PID
+        │    （容器进程退出后含主进程约 256MiB CUDA 上下文在内的显存全部释放）
         │    （命令受 FULL_RELEASE_TIMEOUT_S 限制，默认 120s）
         ▼
         │ ③ 显存确认全部释放后，向中心释放该卡租约
@@ -54,7 +55,7 @@ MINERU_CTRL_FULL_RELEASE_TIMEOUT_S=120
 
 说明：
 
-- 步骤 ② 用于清掉 MinerU 主进程约 256MiB 的残留 CUDA 上下文；容器停止后进程退出，其占用的全部 GPU 显存释放。
+- 步骤 ② 用于清掉 MinerU 主进程约 256MiB 的残留 CUDA 上下文；`docker stop` 后通过 `docker inspect State.Running=false` + `nvidia-smi --query-compute-apps` 核对没有属于该容器 cgroup 的进程，任一不满足或查询失败（fail-closed）都视为未确认，不释放租约。
 - 下次该卡接活时重新 `docker start -- <container>`，并轮询 `/control/health` 确认 `ok=true`、`model_loaded=false`、`state=unloaded`，再调用 `/control/load` 加载模型。
 - 若 `MINERU_CTRL_FULL_VRAM_RELEASE=0`，则只做步骤 ① 控制面卸载，然后直接退租。
 - 若该卡未配置 `container`，即使 `FULL_VRAM_RELEASE=1` 也无法停止容器，只能完成控制面卸载后退租（约 256MiB 残留无法清）。

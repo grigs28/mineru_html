@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.49] - 2026-12-19
+
+### 🛡️ 退租前显式确认显存已全部释放
+- `docker stop` 卡容器后增加显存确认：`docker inspect State.Running=false` 且 `nvidia-smi --query-compute-apps` 中没有属于该容器 cgroup 的进程；查询失败/仍有进程视为未确认（fail-closed），不释放租约
+- 未确认时卡进入 `error` 保留租约退避重试，确认显存释放成功后再释放租约回到 `idle`
+- 实测经 50 路由 6 并发 `/file_parse`：全部 200（71 3 个、70 GPU0 2 个、70 GPU1 1 个），5 个小任务 39.6–49.7s，溢出到 70 GPU1 的 1 个 138.7s；三卡分别在空闲 15 秒后卸载→停容器→退租，结束后三容器 Exited、租约全空、显存回落至 0（71 GPU0 1MiB，70 GPU0 7MiB/GPU1 1MiB）
+- 文档同步；188 tests
+
 ## [1.2.48] - 2026-12-19
 
 ### 🔧 全释放方式修正为 docker stop / docker start

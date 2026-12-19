@@ -8,7 +8,7 @@
 - 已有就绪卡满载且还有允许的空闲卡时，为后续并发请求再申请另一张卡租约并加载；
 - **默认空闲策略（按卡/GPU 组独立）**：任务结束后保持 `ready` + 租约 `MINERU_CTRL_IDLE_GRACE_S=15` 秒，期间来新任务直接复用已加载模型；满 15 秒仍空闲则依次执行：
   1. 调该卡 `/control/unload` 卸载模型；
-  2. 若 `MINERU_CTRL_FULL_VRAM_RELEASE=1`（默认）且 `cards.json` 该卡配置了 `container`，执行 `docker stop -t 10 -- <container>`，进程退出后释放该容器全部 GPU 显存（包括主进程约 256MiB CUDA 上下文）；
+  2. 若 `MINERU_CTRL_FULL_VRAM_RELEASE=1`（默认）且 `cards.json` 该卡配置了 `container`，执行 `docker stop -t 10 -- <container>`，并确认容器 `State.Running=false` 且 `nvidia-smi` 计算进程中没有该容器 cgroup 的 PID（查询失败按未确认处理），确认后该容器全部 GPU 显存（包括主进程约 256MiB CUDA 上下文）才视为释放；
   3. 确认全释放后再向中心释放该卡租约（`group_id=mineru-gpu-<gpu>`）。
   下次该卡接活时：拿租约 → 清卡器 → `docker start -- <container>` 并轮询 `/control/health` 直到 `ok=true`、`model_loaded=false`、`state=unloaded`（超时 `MINERU_CTRL_FULL_RELEASE_TIMEOUT_S=120`）→ `/control/load` 加载模型。
   GPU0 空闲释放不影响仍在工作/驻留的 GPU1；71 与 70 控制器各自独立计时和释放；控制器每卡独立 tick，某卡卸载/停止耗时不会阻塞其它卡续租/空闲释放。
