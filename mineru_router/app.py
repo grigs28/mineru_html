@@ -7,6 +7,7 @@ import os
 import logging
 import secrets
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -152,8 +153,21 @@ class RouterServer(ThreadingHTTPServer):
         self._slots = threading.BoundedSemaphore(max(1, int(settings.max_concurrent)))
 
     def process_request(self, request, client_address):
-        # 并发上限：满时阻塞 accept（由内核 backlog 排队），不无限创建线程
-        self._slots.acquire()
+        # 并发上限：满时立即拒绝并关闭连接，不阻塞 accept 也不无限创建线程
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                )
+            except Exception:
+                pass
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
         try:
             super().process_request(request, client_address)
         except Exception:
@@ -173,10 +187,54 @@ class RouterHandler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
+        self._watchdog_timer = None
+        self._watchdog_event = None
         try:
             self.connection.settimeout(float(self.server.settings.header_timeout_s))
         except Exception:
             pass
+
+    def _arm_watchdog(self, seconds: float):
+        """绝对截止时间看门狗：到点 shutdown 连接，强制打断阻塞中的 read/readline。"""
+        self._cancel_watchdog()
+        hit = threading.Event()
+        self._watchdog_event = hit
+
+        def _fire():
+            hit.set()
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+
+        timer = threading.Timer(max(0.1, float(seconds)), _fire)
+        timer.daemon = True
+        timer.start()
+        self._watchdog_timer = timer
+        return hit
+
+    def _cancel_watchdog(self):
+        timer = getattr(self, "_watchdog_timer", None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        self._watchdog_timer = None
+
+    def parse_request(self):
+        hit = self._arm_watchdog(float(self.server.settings.header_timeout_s))
+        try:
+            ok = super().parse_request()
+        except Exception:
+            self.close_connection = True
+            return False
+        finally:
+            self._cancel_watchdog()
+        if hit.is_set():
+            self.close_connection = True
+            return False
+        return ok
 
     def log_message(self, fmt, *args):
         log.info("%s - " + fmt, self.address_string(), *args)
@@ -249,22 +307,34 @@ class RouterHandler(BaseHTTPRequestHandler):
         return total + len(chunk), last_check
 
     def _read_body(self):
-        """读取请求体到内存/临时文件（大文件自动落盘）；不设大小上限，受总时限/空闲超时/共享磁盘额度保护。"""
+        """读取请求体到内存/临时文件（大文件自动落盘）；不设大小上限，受总时限看门狗/空闲超时/共享磁盘额度保护。"""
         self._close_spool()
         self._spool_reserved = 0
         settings = self.server.settings
         max_body = int(settings.max_body_bytes or 0)
         idle_timeout = float(settings.body_timeout_s)
         deadline = time.monotonic() + float(settings.body_total_timeout_s)
+        hit = self._arm_watchdog(float(settings.body_total_timeout_s))
 
         def _apply_timeout():
             remaining_total = deadline - time.monotonic()
-            if remaining_total <= 0:
+            if remaining_total <= 0 or hit.is_set():
                 raise _BodyError(408, "request_body_timeout")
             try:
                 self.connection.settimeout(max(0.1, min(idle_timeout, remaining_total)))
             except Exception:
                 pass
+
+        def _read_exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                _apply_timeout()
+                # read1：每次只做一次底层 recv，不会因为对端缓慢滴流而越过绝对 deadline
+                part = self.rfile.read1(min(n - len(buf), 1024 * 1024))
+                if not part:
+                    raise _BodyError(400, "invalid_request_body")
+                buf.extend(part)
+            return bytes(buf)
 
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         try:
@@ -292,14 +362,12 @@ class RouterHandler(BaseHTTPRequestHandler):
                         raise _BodyError(413, "request_body_too_large")
                     remaining = size
                     while remaining > 0:
-                        _apply_timeout()
-                        chunk = self.rfile.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            raise _BodyError(400, "invalid_request_body")
+                        chunk = _read_exact(min(1024 * 1024, remaining))
                         total, last_check = self._write_spool_chunk(spool, chunk, total, last_check)
                         remaining -= len(chunk)
                     _apply_timeout()
-                    self.rfile.read(2)
+                    if self.rfile.read(2) != b"\r\n":
+                        raise _BodyError(400, "invalid_request_body")
                 spool.seek(0)
                 return _SpooledBody(spool, total)
             raw_len = self.headers.get("Content-Length")
@@ -317,22 +385,21 @@ class RouterHandler(BaseHTTPRequestHandler):
             remaining = length
             total = last_check = 0
             while remaining > 0:
-                _apply_timeout()
-                chunk = self.rfile.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    raise _BodyError(400, "invalid_request_body")
+                chunk = _read_exact(min(1024 * 1024, remaining))
                 total, last_check = self._write_spool_chunk(spool, chunk, total, last_check)
                 remaining -= len(chunk)
             spool.seek(0)
             return _SpooledBody(spool, length)
         except (TimeoutError, OSError) as exc:
             self._close_spool()
-            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            if hit.is_set() or isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
                 raise _BodyError(408, "request_body_timeout")
             raise _BodyError(400, "invalid_request_body")
         except _BodyError:
             self._close_spool()
             raise
+        finally:
+            self._cancel_watchdog()
 
     def _headers_for(self, spec: ServerSpec | None = None, *, maintenance: bool = False) -> dict[str, str]:
         out: dict[str, str] = {}
