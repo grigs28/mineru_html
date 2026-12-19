@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.68] - 2026-12-19
+
+### ✨ 中心按卡分发落地准备：控制器详情对象映射 + 08 中心模式
+- 50 旧 `mineru-router` 停止并 disable，任务入口切换为 Aster `/ocr/mineru/*` 按卡轮转 placement
+- 控制器：中心模式任务详情注入 `_center`（task/zip/output 对象映射与中心 URL）；兼容 `/api/download_zip?object_id=<local_id>` 与 `/output/raw/<top>/...` 对象重写路径；只读请求在途计数 `read_refs` 期间不触发空闲卸载/退租，避免大文件传输中被停容器
+- 08：新增 `MINERU_UI_CENTER_MODE`：分页读中心 `/api/tasks`，`X-Api-Key` 注入（单 `mineru-ui-08` Key，不做用户隔离，禁重定向）；详情/结果按全局对象定位；ZIP 用 `object_id` 流式下载并缓存；08 自上传任务与外部任务统一缓存；markdown/asset/源 PDF/下载优先本地缓存并按需回填；下载/批量下载流式临时 ZIP；中心模式跳过未登记 `/api/queue/*`、`/api/retention`
+- 文档：`docs/center-placement-adaptation.md` 更新；共享文档追加 §17 MinerU 切换申请（BFF OCR skip、71 concurrency=2、nginx 收口、对象/路由确认、验收/回滚）
+
 ## [1.2.67] - 2026-12-19
 
 ### 🛡️ 映射淘汰/终态上报/流总时限/清理幂等加固

@@ -44,6 +44,7 @@ class CardState:
     tick_task: asyncio.Task | None = None
     reserved_by: object | None = None
     placement_refs: int = 0
+    read_refs: int = 0  # 在途只读请求（任务详情/结果/ZIP 下载），期间不触发空闲卸载
     yield_requested: bool = False
     yield_lease_id: str | None = None
     yield_lease_epoch: object | None = None
@@ -79,6 +80,7 @@ class CardState:
             "queued_tasks": self.queued_tasks,
             "inflight": self.inflight,
             "placement_refs": self.placement_refs,
+            "read_refs": self.read_refs,
             "yield_requested": self.yield_requested,
             "lease": bool(lease),
             "lease_id": lease.lease_id if lease else None,
@@ -853,6 +855,7 @@ class MultiCardService:
                         or card.lease is None
                         or card.busy != 0
                         or card.placement_refs != 0
+                        or card.read_refs != 0
                     ):
                         return False
                     if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
@@ -894,7 +897,12 @@ class MultiCardService:
         """干完活退租但保留显存里的模型（loaded_hot）。"""
         async with card.lock:
             async with self._lock:
-                if card.model_state != "ready" or card.lease is None or card.busy != 0:
+                if (
+                    card.model_state != "ready"
+                    or card.lease is None
+                    or card.busy != 0
+                    or card.read_refs != 0
+                ):
                     return False
                 lease = card.lease
                 card.model_state = "loaded_hot"
@@ -1277,6 +1285,8 @@ class MultiCardService:
                     card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
                 return
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
+            if card.read_refs > 0:
+                return
             if disallowed or card.yield_requested:
                 await self._unload_model_only(card, force=True)
             elif (
@@ -1322,7 +1332,13 @@ class MultiCardService:
         if card.model_state == "error":
             await self._retry_error_card(card, now)
             return
-        if card.model_state == "ready" and lease is not None and card.busy == 0 and card.placement_refs == 0:
+        if (
+            card.model_state == "ready"
+            and lease is not None
+            and card.busy == 0
+            and card.placement_refs == 0
+            and card.read_refs == 0
+        ):
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if disallowed or card.yield_requested:
                 await self._unload_and_release(card, force=True)
@@ -1347,6 +1363,67 @@ class MultiCardService:
         if self._api_http is not None:
             await self._api_http.aclose()
             self._api_http = None
+
+    # ── 只读请求在途/对象映射辅助 ─────────────────────────────
+    async def begin_read(self, gpu: int) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if card is not None:
+                card.read_refs += 1
+                card.last_active = self._clock()
+
+    async def end_read(self, gpu: int) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if card is not None:
+                card.read_refs = max(0, card.read_refs - 1)
+                card.last_active = self._clock()
+
+    async def center_task_links(self, tid: str) -> dict[str, str]:
+        """中心模式下任务详情附带的对象映射（供 08 定位 zip/output 对象）。"""
+        if not self.settings.center_placement or not tid:
+            return {}
+        async with self._lock:
+            links: dict[str, str] = {}
+            task_oid = self.task_objects.get(tid)
+            zip_oid = self.zip_objects.get(tid)
+            top = self._task_output_top.get(tid)
+            out_oid = self.output_objects.get(top) if top else None
+            if task_oid:
+                links["task_object_id"] = task_oid
+            if zip_oid:
+                links["zip_object_id"] = zip_oid
+                links["zip_url"] = f"/ocr/mineru/api/download_zip?object_id={zip_oid}"
+            if out_oid:
+                links["output_object_id"] = out_oid
+                links["output_url"] = f"/ocr/mineru/output/raw/{out_oid}"
+                if top:
+                    links["output_top"] = top
+            return links
+
+    async def task_for_object_id(self, oid: str) -> str | None:
+        if not oid:
+            return None
+        async with self._lock:
+            tid = self._object_to_tid.get(oid)
+            if tid:
+                return tid
+            for tid, z in self.zip_objects.items():
+                if z == oid:
+                    return tid
+            for tid, top in self._task_output_top.items():
+                if self.output_objects.get(top) == oid:
+                    return tid
+        return None
+
+    async def task_for_output_top(self, top: str) -> str | None:
+        if not top:
+            return None
+        async with self._lock:
+            for tid, v in self._task_output_top.items():
+                if v == top:
+                    return tid
+        return None
 
     # ── 中心 placement / 心跳 / 对象注册 ───────────────────────
     async def register_placement_objects(self, placement_id: str, task_ids: list[str]) -> list[dict[str, str]]:

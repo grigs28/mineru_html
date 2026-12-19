@@ -446,3 +446,252 @@ def test_external_cache_stops_on_disk_reserve_and_actual_bytes(monkeypatch, tmp_
     monkeypatch.setattr(ui, "_disk_free_bytes", lambda p: 10**12)
     monkeypatch.setattr(ui, "EXTERNAL_ZIP_MAX_BYTES", 1000)
     assert ui._extract_zip_safely(buf.getvalue(), dest) is False
+
+
+def test_center_mode_auth_and_pagination(monkeypatch):
+    import asyncio
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "ASTER_API_KEY", "test-key-123")
+    monkeypatch.setattr(ui, "MINERU_API", "https://center.example/ocr/mineru")
+    seen_headers = []
+    seen_calls = []
+
+    class Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            seen_headers.append(dict(kw.get("headers") or {}))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None, timeout=None, **kw):
+            seen_calls.append((url, dict(params or {})))
+            offset = int((params or {}).get("offset", 0))
+            all_tasks = [
+                {"object_id": "obj_" + "a" * 32, "task_id": "obj_" + "a" * 32,
+                 "local_id": "l1", "status": "queued", "created_at": 1.0},
+                {"object_id": "obj_" + "b" * 32, "task_id": "obj_" + "b" * 32,
+                 "local_id": "l2", "status": "completed", "created_at": 2.0},
+                {"object_id": "obj_" + "c" * 32, "task_id": "obj_" + "c" * 32,
+                 "local_id": "l3", "status": "failed", "created_at": 3.0},
+            ]
+            page = all_tasks[offset: offset + 2]
+            return Resp(200, {"ok": True, "tasks": page, "total": 3, "limit": 2, "offset": offset})
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    client = ui._client()
+    assert seen_headers[-1].get("X-Api-Key") == "test-key-123"
+    tasks = asyncio.run(ui._fetch_center_task_list(client))
+    assert [t["local_id"] for t in tasks] == ["l1", "l2", "l3"]
+    assert seen_calls[0][1] == {"limit": ui.CENTER_PAGE_LIMIT, "offset": 0}
+    assert seen_calls[1][1] == {"limit": ui.CENTER_PAGE_LIMIT, "offset": 2}
+
+
+def test_center_cache_local_and_external_and_serve(monkeypatch, tmp_path):
+    import asyncio
+    import io
+    import json
+    import zipfile
+    import mineru_ui.app as ui
+    from fastapi.testclient import TestClient
+
+    gid_local = "obj_" + "1" * 32
+    gid_ext = "obj_" + "2" * 32
+    zip_local = "obj_" + "3" * 32
+    zip_ext = "obj_" + "4" * 32
+    rel = f"file_parse_{'d' * 32}/doc/vlm"
+
+    def make_zip(prefix):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"{rel}/structured_content.json", json.dumps({"pages": [{"page_idx": 0, "blocks": []}]}))
+            zf.writestr(f"{rel}/doc.md", f"# {prefix}")
+            zf.writestr(f"{rel}/images/a.png", b"\x89PNG\r\n\x1a\n")
+            zf.writestr(f"{rel}/source/x.pdf", b"%PDF-1.4 source")
+        return buf.getvalue()
+
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "ASTER_API_KEY", "k")
+    monkeypatch.setattr(ui, "MINERU_API", "https://center/ocr/mineru")
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "_save_external_cache", lambda: None)
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    src = tmp_path / "local.pdf"
+    src.write_bytes(b"%PDF-1.4 local")
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {"id": "local-1", "filename": "local.pdf", "size": 12,
+                    "source": str(src), "created_at": 10.0, "phase": "submitted",
+                    "upstream_id": gid_local},
+    })
+
+    async def fake_download(tid, dest):
+        dest.write_bytes(make_zip("local" if tid == gid_local else "ext"))
+        return True
+
+    monkeypatch.setattr(ui, "_download_external_zip_to_file", fake_download)
+
+    async def fake_list(_client):
+        return [
+            {"object_id": gid_local, "task_id": gid_local, "local_id": "L1",
+             "status": "completed", "created_at": 10.0},
+            {"object_id": gid_ext, "task_id": gid_ext, "local_id": "L2",
+             "status": "completed", "created_at": 20.0},
+        ]
+
+    async def fake_detail(_client, tid):
+        if tid == gid_local:
+            return {"task_id": tid, "filename": "local.pdf", "size": 12, "status": "completed",
+                    "result_path": f"./output/{rel}",
+                    "_center": {"task_object_id": gid_local, "zip_object_id": zip_local}}
+        return {"task_id": tid, "filename": "ext.pdf", "size": 99, "status": "completed",
+                "result_path": f"./output/{rel}",
+                "_center": {"task_object_id": tid, "zip_object_id": zip_ext}}
+
+    monkeypatch.setattr(ui, "_fetch_center_task_list", fake_list)
+    monkeypatch.setattr(ui, "_fetch_center_detail", fake_detail)
+
+    asyncio.run(ui._center_cache_once(None))
+    assert ui._ZIP_OBJECT_IDS[gid_local] == zip_local
+    assert ui._ZIP_OBJECT_IDS[gid_ext] == zip_ext
+    assert gid_local in ui.EXTERNAL_CACHE and gid_ext in ui.EXTERNAL_CACHE
+    assert ui.EXTERNAL_CACHE[gid_local]["external"] is False
+    assert ui.EXTERNAL_CACHE[gid_ext]["external"] is True
+    assert (tmp_path / "external_results" / gid_ext / rel / "source" / "x.pdf").is_file()
+
+    class Resp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None, **kw):
+            if url.endswith("/api/tasks"):
+                return Resp({"ok": True, "total": 2, "limit": 200, "offset": 0,
+                             "tasks": [
+                                 {"object_id": gid_local, "task_id": gid_local, "local_id": "L1", "status": "completed"},
+                                 {"object_id": gid_ext, "task_id": gid_ext, "local_id": "L2", "status": "completed"},
+                             ]})
+            return Resp({})
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    client = TestClient(ui.app)
+    tasks = client.get("/api/tasks").json()["tasks"]
+    by_id = {t["task_id"]: t for t in tasks}
+    assert "local-1" in by_id and gid_ext in by_id
+    assert by_id["local-1"]["result_cached"] is True
+    assert by_id[gid_ext]["result_cached"] is True
+    assert by_id[gid_ext]["source_available"] is True
+
+    # 本机任务容器停后仍从 08 本地缓存提供预览/源文件/下载
+    r = client.get("/api/task/local-1/markdown")
+    assert r.status_code == 200 and r.json()["md_content"] == "# local"
+    r = client.get("/api/task/local-1/asset", params={"path": "structured_content.json"})
+    assert r.status_code == 200 and r.json()["pages"]
+    r = client.get("/api/task/local-1/source")
+    assert r.status_code == 200 and r.content == b"%PDF-1.4 local"
+    r = client.get("/api/task/local-1/download")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/zip")
+    r = client.get(f"/api/task/{gid_ext}/markdown")
+    assert r.status_code == 200 and r.json()["md_content"] == "# ext"
+    r = client.get(f"/api/task/{gid_ext}/download")
+    assert r.status_code == 200
+
+
+def test_center_submit_skips_unregistered_queue_endpoints(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    gid = "obj_" + "9" * 32
+    zip_id = "obj_" + "8" * 32
+    src = tmp_path / "a.pdf"
+    src.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "ASTER_API_KEY", "k")
+    monkeypatch.setattr(ui, "MINERU_API", "https://center/ocr/mineru")
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {"id": "local-1", "filename": "a.pdf", "size": 8,
+                    "source": str(src), "phase": "uploaded", "upstream_id": None},
+    })
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    calls = []
+
+    class Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"task_ids": [gid], "zip_ids": [zip_id], "urls": [f"/ocr/mineru/api/task/{gid}"]}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, *a, **kw):
+            calls.append(("GET", url))
+            raise AssertionError("中心模式上传不应调用未登记 GET 接口")
+
+        async def post(self, url, *a, **kw):
+            calls.append(("POST", url))
+            return Resp()
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert meta["upstream_id"] == gid
+    assert meta["zip_object_id"] == zip_id
+    assert ui._ZIP_OBJECT_IDS[gid] == zip_id
+    assert [u for _m, u in calls] == ["https://center/ocr/mineru/api/upload_with_progress"]
+
+
+def test_center_zip_url_and_delete_obj_id(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+    from fastapi.testclient import TestClient
+
+    tid = "obj_" + "7" * 32
+    zid = "obj_" + "6" * 32
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "MINERU_API", "https://center/ocr/mineru")
+    monkeypatch.setattr(ui, "_ZIP_OBJECT_IDS", {tid: zid})
+    assert ui._zip_download_url(tid) == f"https://center/ocr/mineru/api/download_zip?object_id={zid}"
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "DISMISSED_FILE", tmp_path / "dismissed.json")
+    client = TestClient(ui.app)
+    r = client.delete(f"/api/task/{tid}")
+    assert r.status_code == 200 and tid in ui.DISMISSED
+    assert ui._require_upstream(tid) == tid

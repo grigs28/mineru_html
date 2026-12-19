@@ -1503,3 +1503,95 @@ def test_stale_task_reports_failed_once_and_not_overwrite_terminal_pending():
         await service._poll_card(0, card)
         assert service._report_pending.get(tid) == "failed"
     asyncio.run(run())
+
+
+def test_extract_task_id_supports_center_object_id_query():
+    assert extract_task_id("/api/download_zip", "object_id=tid-9") == "tid-9"
+    assert extract_task_id("/api/download_zip", "task_id=tid-8") == "tid-8"
+    assert extract_task_id("/api/tasks", "object_id=x") is None
+
+
+def test_center_task_links_and_read_refs_hold_unload():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L0", epoch=3, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.read_refs = 1
+        clock["t"] += 100
+        assert await service._unload_and_release(card) is False
+        assert card.model_state == "ready"
+
+        await service.begin_read(0)
+        assert card.read_refs == 2
+        await service.end_read(0)
+        await service.end_read(0)
+        assert card.read_refs == 0
+        card.last_active = clock["t"]
+
+        service.task_objects["tid-1"] = "obj_task1"
+        service._object_to_tid["obj_task1"] = "tid-1"
+        service.zip_objects["tid-1"] = "obj_zip1"
+        service._task_output_top["tid-1"] = "file_parse_abc"
+        service.output_objects["file_parse_abc"] = "obj_out1"
+        links = await service.center_task_links("tid-1")
+        assert links["task_object_id"] == "obj_task1"
+        assert links["zip_object_id"] == "obj_zip1"
+        assert links["zip_url"] == "/ocr/mineru/api/download_zip?object_id=obj_zip1"
+        assert links["output_object_id"] == "obj_out1"
+        assert links["output_url"] == "/ocr/mineru/output/raw/obj_out1"
+        assert await service.task_for_object_id("obj_zip1") == "tid-1"
+        assert await service.task_for_output_top("file_parse_abc") == "tid-1"
+        # 非中心模式不返回映射
+        service.settings = _settings(center_placement=False)
+        assert await service.center_task_links("tid-1") == {}
+    asyncio.run(run())
+
+
+def test_proxy_injects_center_links_and_routes_object_id_and_output():
+    import httpx
+    from fastapi.testclient import TestClient
+    from multicard.app import create_app
+
+    async def run():
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        settings = _settings(center_placement=True, workers=2)
+        service.map_task("tid-1", 0)
+        service.task_objects["tid-1"] = "obj_task1"
+        service._object_to_tid["obj_task1"] = "tid-1"
+        service.zip_objects["tid-1"] = "obj_zip1"
+        service._task_output_top["tid-1"] = "file_parse_abc"
+        service.output_objects["file_parse_abc"] = "obj_out1"
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path, request.url.query.decode()))
+            if request.url.path == "/api/task/tid-1":
+                return httpx.Response(200, json={"task_id": "tid-1", "status": "completed",
+                                                 "result_path": "./output/file_parse_abc/doc/vlm"})
+            return httpx.Response(200, content=b"DATA", headers={"content-type": "application/octet-stream"})
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.get("/api/task/tid-1")
+                assert r.status_code == 200
+                data = r.json()
+                assert data["_center"]["zip_object_id"] == "obj_zip1"
+                assert data["_center"]["zip_url"] == "/ocr/mineru/api/download_zip?object_id=obj_zip1"
+                assert data["_center"]["output_object_id"] == "obj_out1"
+                assert service.cards[0].read_refs == 0
+
+                r = await client.get("/api/download_zip?object_id=tid-1")
+                assert r.status_code == 200 and r.content == b"DATA"
+                assert seen[-1][1] == "/api/download_zip"
+                assert seen[-1][2] == "object_id=tid-1"
+
+                r = await client.get("/output/raw/file_parse_abc/doc/vlm/doc.md")
+                assert r.status_code == 200 and r.content == b"DATA"
+                assert seen[-1][1] == "/output/raw/file_parse_abc/doc/vlm/doc.md"
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())

@@ -41,6 +41,7 @@ HOP_HEADERS = {
     "accept-encoding", "x-control-token",
 }
 TASK_PATH_RE = re.compile(r"^/api/task/([^/]+)(?:/|$)")
+TASK_DETAIL_PATH_RE = re.compile(r"^/api/task/([^/]+)$")
 TASK_ID_PATH_RE = re.compile(r"^/download_progress/([^/]+)(?:/|$)")
 
 
@@ -50,8 +51,12 @@ def extract_task_id(path: str, query: str) -> str | None:
     m = TASK_PATH_RE.match(path) or TASK_ID_PATH_RE.match(path)
     if m:
         return unquote(m.group(1))
-    values = parse_qs(query).get("task_id") or []
-    return values[0] if values and values[0] else None
+    qs = parse_qs(query)
+    for key in ("task_id", "object_id"):
+        values = qs.get(key) or []
+        if values and values[0]:
+            return values[0]
+    return None
 
 
 def task_id_from_output_path(path: str, task_map: dict[str, int]) -> str | None:
@@ -358,6 +363,15 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             await _cleanup_once()
             raise
 
+    async def _forward_task_read(card: CardState, request: Request, path: str, body: bytes) -> Response:
+        """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。"""
+        await service.begin_read(card.spec.gpu)
+        try:
+            resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+            return resp
+        finally:
+            await service.end_read(card.spec.gpu)
+
     def _primary_card() -> CardState:
         allowed = service.allowed_cards()
         if allowed:
@@ -514,18 +528,42 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
 
         # 3) 按 task_id 回原卡（状态、Markdown、下载、输出文件）
         task_id = extract_task_id(path, request.url.query)
+        if task_id and task_id.startswith("obj_"):
+            task_id = await service.task_for_object_id(task_id) or task_id
         if not task_id:
             task_id = task_id_from_output_path(path, service.task_map)
+        if not task_id and path.startswith("/output/raw/"):
+            first = unquote(path[len("/output/raw/"):]).split("/", 1)[0]
+            task_id = await service.task_for_output_top(first)
         if task_id:
             card = await _resolve_task_card(task_id)
             if card is not None:
-                resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+                if request.method in ("GET", "HEAD"):
+                    resp = await _forward_task_read(card, request, path, body)
+                else:
+                    resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+                m_detail = TASK_DETAIL_PATH_RE.match(path)
+                if (
+                    settings.center_placement
+                    and request.method == "GET"
+                    and m_detail is not None
+                    and resp.status_code == 200
+                ):
+                    try:
+                        data = json.loads(resp.body)
+                    except Exception:
+                        data = None
+                    if isinstance(data, dict):
+                        links = await service.center_task_links(unquote(m_detail.group(1)))
+                        if links:
+                            data["_center"] = links
+                            return JSONResponse(content=data, status_code=200)
                 return resp
             # 未知 task：若是只读 GET，依次试两张卡，返回第一个非 404
             if request.method in ("GET", "HEAD"):
                 last_resp = None
                 for candidate in service.cards.values():
-                    resp, _ = await _forward(candidate, request, path, body, settings.forward_timeout_s)
+                    resp = await _forward_task_read(candidate, request, path, body)
                     if resp.status_code != 404:
                         return resp
                     last_resp = resp
