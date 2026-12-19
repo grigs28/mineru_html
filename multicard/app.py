@@ -1,16 +1,19 @@
 """MinerU 多卡控制器 HTTP 入口：对外保持原 MinerU API，内部按卡转发。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, quote, unquote
 
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from . import __version__
 from .config import Settings
@@ -243,11 +246,26 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         headers["Accept-Encoding"] = "identity"
         return url, headers
 
+    async def _guarded_request_stream(request: Request):
+        """客户端请求体流：空闲超时 + 总时限，避免 slowloris 长时间占用卡名额。"""
+        idle = max(1.0, float(settings.body_idle_timeout_s))
+        deadline = time.monotonic() + float(settings.forward_timeout_s)
+        it = request.stream().__aiter__()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request_body_total_timeout")
+            try:
+                chunk = await asyncio.wait_for(it.__anext__(), timeout=min(idle, remaining))
+            except StopAsyncIteration:
+                break
+            yield chunk
+
     async def _forward_upload_stream(card: CardState, request: Request, path: str) -> tuple[Response, httpx.Response | None]:
         """upload_with_progress：请求体流式转发，响应为小 JSON（需解析 task_ids/注册对象）。"""
         url, headers = _forward_headers(card, request, path)
         timeout = httpx.Timeout(connect=5.0, read=settings.forward_timeout_s, write=settings.forward_timeout_s, pool=10.0)
-        req = proxy_client.build_request(request.method, url, headers=headers, content=request.stream(), timeout=timeout)
+        req = proxy_client.build_request(request.method, url, headers=headers, content=_guarded_request_stream(request), timeout=timeout)
         try:
             r = await proxy_client.send(req)
         except httpx.TimeoutException:
@@ -266,42 +284,67 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         return resp, r
 
     async def _forward_file_parse_stream(card: CardState, request: Request, path: str, cleanup):
-        """file_parse：请求体和 ZIP 响应都流式转发，流结束/异常时执行 cleanup。"""
+        """file_parse：请求体和 ZIP 响应都流式转发；cleanup 幂等且保证执行（流未消费/取消也清理）。"""
         url, headers = _forward_headers(card, request, path)
         timeout = httpx.Timeout(connect=5.0, read=settings.forward_timeout_s, write=settings.forward_timeout_s, pool=10.0)
-        req = proxy_client.build_request(request.method, url, headers=headers, content=request.stream(), timeout=timeout)
+        cleaned = False
+
+        async def _cleanup_once():
+            nonlocal cleaned
+            if cleaned:
+                return
+            cleaned = True
+            await cleanup()
+
+        r = None
         try:
+            req = proxy_client.build_request(
+                request.method, url, headers=headers, content=_guarded_request_stream(request), timeout=timeout
+            )
             r = await proxy_client.send(req, stream=True)
         except httpx.TimeoutException:
-            await cleanup()
+            await _cleanup_once()
             return JSONResponse({"error": "upstream_timeout"}, status_code=504)
+        except asyncio.CancelledError:
+            await _cleanup_once()
+            raise
         except Exception as exc:  # noqa: BLE001
             log.warning("forward to gpu %s failed: %s", card.spec.gpu, type(exc).__name__)
-            await cleanup()
+            await _cleanup_once()
             return JSONResponse({"error": "upstream_unreachable"}, status_code=502)
-        resp_headers = {}
-        for k, v in r.headers.items():
-            lk = k.lower()
-            if lk in HOP_HEADERS or lk in ("content-encoding", "content-length"):
-                continue
-            resp_headers[k] = v
+        try:
+            resp_headers = {}
+            for k, v in r.headers.items():
+                lk = k.lower()
+                if lk in HOP_HEADERS or lk in ("content-encoding", "content-length"):
+                    continue
+                resp_headers[k] = v
 
-        async def _body():
-            try:
-                async for chunk in r.aiter_raw():
-                    yield chunk
-            finally:
+            async def _body():
+                try:
+                    async for chunk in r.aiter_raw():
+                        yield chunk
+                finally:
+                    try:
+                        await r.aclose()
+                    finally:
+                        await _cleanup_once()
+
+            return StreamingResponse(
+                _body(),
+                status_code=r.status_code,
+                headers=resp_headers,
+                media_type=r.headers.get("content-type"),
+                background=BackgroundTask(_cleanup_once),
+            )
+        except BaseException:
+            if r is not None:
                 try:
                     await r.aclose()
-                finally:
-                    await cleanup()
-
-        return StreamingResponse(
-            _body(),
-            status_code=r.status_code,
-            headers=resp_headers,
-            media_type=r.headers.get("content-type"),
-        )
+                except Exception:  # noqa: BLE001
+                    pass
+            await _cleanup_once()
+            raise
 
     def _primary_card() -> CardState:
         allowed = service.allowed_cards()
@@ -371,7 +414,15 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     async def proxy(full_path: str, request: Request):
         path = "/" + full_path
         body = None
-        if path not in WORK_PATHS:
+        if path == "/api/queue/start":
+            # 小请求：先读完（带空闲超时），再拿卡，避免 slowloris 占着卡名额
+            try:
+                body = await asyncio.wait_for(
+                    request.body(), timeout=max(1.0, float(settings.body_idle_timeout_s))
+                )
+            except asyncio.TimeoutError:
+                return JSONResponse({"error": "request_body_timeout"}, status_code=408)
+        elif path not in WORK_PATHS:
             body = await request.body()
 
         # 1) 触发工作的路径：选卡/租约/加载后转发
@@ -436,8 +487,7 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                     return resp
                 finally:
                     await _cleanup()
-            # /api/queue/start（小请求）
-            body = await request.body()
+            # /api/queue/start（小请求，body 已在拿卡前读取）
             try:
                 resp, raw = await _forward(card, request, path, body, settings.forward_timeout_s)
                 return resp

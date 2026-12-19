@@ -189,6 +189,8 @@ class MultiCardService:
         self.task_placements: dict[str, str] = {}
         self._report_pending: dict[str, str] = {}
         self._reported_status: dict[str, str] = {}
+        self._object_to_tid: dict[str, str] = {}
+        self._drop_after_report: set[str] = set()
         self._output_reg_pending: list[dict[str, str]] = []
         self._output_reg_seen: set[str] = set()
 
@@ -1163,6 +1165,13 @@ class MultiCardService:
                     card.task_since.pop(tid, None)
                     if self.task_map.get(tid) == gpu:
                         self.task_map.pop(tid, None)
+                    if (
+                        self.settings.center_placement
+                        and tid in self.task_objects
+                        and self._reported_status.get(tid) not in ("completed", "failed", "cancelled")
+                    ):
+                        self._report_pending[tid] = "failed"
+                        self._drop_after_report.add(tid)
             if card.busy > 0:
                 card.last_active = now
             elif was_busy > 0:
@@ -1317,6 +1326,7 @@ class MultiCardService:
                 if t_oid:
                     self.task_objects[tid] = t_oid
                     self._task_object_urls[tid] = t_url
+                    self._object_to_tid[t_oid] = tid
                     self._reported_status[tid] = "queued"
                     self.task_placements[tid] = placement_id
                 if z_oid:
@@ -1327,6 +1337,30 @@ class MultiCardService:
                     "zip_object_id": z_oid, "zip_url": z_url,
                 })
         return mapped
+
+    def _forget_task_objects(self, tid: str) -> None:
+        oid = self.task_objects.pop(tid, None)
+        if oid:
+            self._object_to_tid.pop(oid, None)
+        self._task_object_urls.pop(tid, None)
+        self.zip_objects.pop(tid, None)
+        self._zip_object_urls.pop(tid, None)
+        self.task_placements.pop(tid, None)
+        self._report_pending.pop(tid, None)
+        self._reported_status.pop(tid, None)
+        self._drop_after_report.discard(tid)
+
+    def _prune_task_objects(self, max_items: int = 5000) -> None:
+        # 有界保留：超过上限时淘汰最早且不在待上报的任务映射
+        while len(self.task_objects) > max_items:
+            victim = None
+            for tid in self.task_objects:
+                if tid not in self._report_pending and tid not in self._drop_after_report:
+                    victim = tid
+                    break
+            if victim is None:
+                break
+            self._forget_task_objects(victim)
 
     @staticmethod
     def _output_top(result_path: str) -> str:
@@ -1361,14 +1395,17 @@ class MultiCardService:
                     ok = False
                 if ok:
                     async with self._lock:
-                        oid_to_tid = {oid: tid for tid, oid in self.task_objects.items()}
                         for item in objects:
-                            tid = oid_to_tid.get(item["object_id"])
+                            tid = self._object_to_tid.get(item["object_id"])
                             if tid is None:
                                 continue
                             if self._report_pending.get(tid) == item["status"]:
                                 self._report_pending.pop(tid, None)
                             self._reported_status[tid] = item["status"]
+                        for tid in list(self._drop_after_report):
+                            if tid not in self._report_pending:
+                                self._forget_task_objects(tid)
+                        self._prune_task_objects()
         for item in out_pending:
             tid = item["tid"]
             top = item["top"]

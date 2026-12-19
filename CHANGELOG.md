@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.64] - 2026-12-19
+
+### 🛡️ 控制器流式代理慢流/清理/对象映射加固
+- `/api/queue/start` 请求体在拿卡前读取（带超时 408），避免占用卡名额；所有已拿卡分支保证 finally 释放 inflight/placement_ref
+- 请求体流转发增加空闲超时 `MINERU_CTRL_BODY_IDLE_TIMEOUT_S`（默认 60s）与总时限（forward_timeout_s），慢客户端超时/断连时释放卡与租约引用
+- `/file_parse` 流式响应 cleanup 幂等化并挂 `BackgroundTask` + `try/except BaseException`，流未消费/取消/构造异常也关闭上游并释放名额
+- 对象映射有界：object_id→task 反向索引消除全表扫描；终态/过期任务上报 failed 后清理映射，超过 5000 条淘汰非待上报旧映射
+- 测试全量通过
+
 ## [1.2.63] - 2026-12-19
 
 ### ✨ 中心对象补全：zip 对象 + 完成后 output 对象

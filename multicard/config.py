@@ -48,6 +48,7 @@ class Settings:
     mem_budget_mb: int = 0
     heartbeat_interval_s: float = 5.0
     max_queue_per_card: int = 100
+    body_idle_timeout_s: float = 60.0
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
@@ -91,6 +92,7 @@ class Settings:
             mem_budget_mb=max(0, int(os.getenv("MINERU_CTRL_MEM_BUDGET_MB", "0"))),
             heartbeat_interval_s=max(1.0, float(os.getenv("MINERU_CTRL_HEARTBEAT_INTERVAL_S", "5"))),
             max_queue_per_card=max(1, int(os.getenv("MINERU_CTRL_MAX_QUEUE_PER_CARD", "100"))),
+            body_idle_timeout_s=max(1.0, float(os.getenv("MINERU_CTRL_BODY_IDLE_TIMEOUT_S", "60"))),
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),
