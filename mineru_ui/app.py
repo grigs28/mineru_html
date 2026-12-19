@@ -41,7 +41,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.57")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.58")
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
@@ -246,6 +246,17 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MinerU UI", version=UI_VERSION, lifespan=_lifespan)
+
+@app.middleware("http")
+async def _guard_ingest_auth(request: Request, call_next):
+    """内部 ingest 接口在解析 multipart/读请求体之前先校验令牌（拒绝未鉴权大文件占磁盘）。"""
+    if request.url.path == "/internal/ingest/task":
+        if not INGEST_TOKEN:
+            return Response(content=json.dumps({"detail": "ingest 未配置"}), media_type="application/json", status_code=503)
+        got = request.headers.get("x-ingest-token") or ""
+        if not got or not secrets.compare_digest(got, INGEST_TOKEN):
+            return Response(content=json.dumps({"detail": "unauthorized"}), media_type="application/json", status_code=401)
+    return await call_next(request)
 
 
 @app.middleware("http")

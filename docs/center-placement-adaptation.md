@@ -19,7 +19,7 @@
   - 任务只读请求（详情/结果/源文件/ZIP/asset）在途引用计数 `read_refs`：期间不触发空闲卸载/退租，避免大文件下载中途容器被停；读结束刷新空闲计时重新给 15s 宽限；最长推迟 `MINERU_CTRL_READ_HOLD_MAX_S`（默认 300s）；连续只读最多把空闲计时延长 `MINERU_CTRL_READ_TOUCH_MAX_S`（默认 120s，自最近真实工作算起），避免被只读请求无限占卡。
 - 宿主机持久化只读（v1.2.74）：`MINERU_CTRL_STATE_FILE`（默认 `/var/lib/mineru-controller/state.json`）保存任务元数据与 task/zip/output 对象映射；`cards.json` 的 `host_output_dir` 指向宿主机 `/app/output` 挂载。容器空闲停止/重启后，控制器仍可只读返回 `/api/task/{id}`（含 `_center`）、`/api/download_zip`（支持 `task_id=<local>` 及中心改写后的 `object_id=<local>`）、`/output/raw/<top>/...`，不启动 GPU 容器。
 - 08 主动交付（v1.2.76）：08 提供内部接口 `POST /internal/ingest/task`（`X-Ingest-Token`，env `MINERU_UI_INGEST_TOKEN`，流式落盘/无大小上限/磁盘余量/安全解压/幂等）；控制器任务 completed/failed 后推送元数据+结果 ZIP+源文件到 08（`MINERU_CTRL_INGEST_URL/TOKEN`），失败退避重试，推送状态持久化（重启续推），**08 ACK 前禁止空闲卸载/退租**；08 将 `ingested` 数据作为权威副本长期保存（不自动 TTL/条数淘汰），upload 与同步 `/file_parse` 任务均可在 08 本地查看/下载源文件和结果。
-- 08 相关 env：`MINERU_UI_INGEST_TOKEN`（与控制器共享）、可选 `MINERU_UI_INGEST_MAX_BYTES=0`、`MINERU_UI_INGEST_MIN_FREE_BYTES`（默认 1GiB）。
+- 08 ingest 鉴权：中间件在 multipart 解析前校验 `X-Ingest-Token`，未鉴权不落盘；env：`MINERU_UI_INGEST_TOKEN`（与控制器共享）、可选 `MINERU_UI_INGEST_MAX_BYTES=0`、`MINERU_UI_INGEST_MIN_FREE_BYTES`（默认 1GiB）。
 - 切换配置：
 ```dotenv
 MINERU_CTRL_CENTER_PLACEMENT=1

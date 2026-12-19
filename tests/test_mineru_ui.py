@@ -793,7 +793,9 @@ def test_ingest_endpoint_auth_and_store(monkeypatch, tmp_path):
         "result_rel": rel, "upload_time": "2026-12-19T21:00:00",
     }
     client = TestClient(ui.app)
-    # 鉴权失败
+    # 鉴权失败（含完全不带表单/body 的请求，必须在解析 body 前 401）
+    r = client.post("/internal/ingest/task")
+    assert r.status_code == 401
     r = client.post("/internal/ingest/task", data={"meta": json.dumps(meta)},
                     files={"result": ("r.zip", buf.getvalue(), "application/zip")})
     assert r.status_code == 401
