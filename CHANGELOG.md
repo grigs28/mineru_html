@@ -1,5 +1,10 @@
 # 更新日志
 
+## [1.2.80] - 2026-12-20
+
+### 🛡️ 外部调用示例脚本安全加固
+- `examples/mineru_api_example.sh`：移除 `eval` 与 cwd 导入风险（`python3 -I` 显式取字段）；API Key 写入 0600 临时 curl 配置文件，不再出现在进程 argv；下载写临时文件并拒绝覆盖已存在/符号链接目标；明文 HTTP 8088 输出警告并支持 `MINERU_API_BASE`/`MINERU_CA_CERT` 切 HTTPS
+
 ## [1.2.79] - 2026-12-20
 
 ### 📚 外部 API 说明改版（8088 入口 + Aster API Key + WebUI 管理结果）
