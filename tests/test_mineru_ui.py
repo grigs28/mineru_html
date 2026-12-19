@@ -429,3 +429,20 @@ def test_source_file_in_root_rejects_symlink_outside(tmp_path):
     real.write_bytes(b"%PDF-ok")
     found = ui._source_file_in_root(root)
     assert found is not None and found == real.resolve()
+
+
+def test_external_cache_stops_on_disk_reserve_and_actual_bytes(monkeypatch, tmp_path):
+    import io, zipfile
+    import mineru_ui.app as ui
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("rel/a.bin", b"x" * 5000)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.setattr(ui, "_disk_free_bytes", lambda p: 0)
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_MIN_FREE_BYTES", 1)
+    assert ui._extract_zip_safely(buf.getvalue(), dest) is False
+    monkeypatch.setattr(ui, "_disk_free_bytes", lambda p: 10**12)
+    monkeypatch.setattr(ui, "EXTERNAL_ZIP_MAX_BYTES", 1000)
+    assert ui._extract_zip_safely(buf.getvalue(), dest) is False

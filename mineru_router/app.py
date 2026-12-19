@@ -5,6 +5,8 @@ import http.client
 import json
 import logging
 import secrets
+import shutil
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,12 +45,29 @@ HOP_HEADERS = {
 POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mineru-router")
 
 
+class _SpooledBody:
+    """请求体落盘暂存（>内存阈值自动转临时文件），避免大文件占满内存。"""
+
+    def __init__(self, file_obj, length: int):
+        self.file = file_obj
+        self.length = length
+
+    def rewind(self) -> None:
+        self.file.seek(0)
+
+    def close(self) -> None:
+        try:
+            self.file.close()
+        except Exception:
+            pass
+
+
 def request_upstream(
     spec: ServerSpec,
     method: str,
     path: str,
     headers: dict[str, str],
-    body: bytes,
+    body,
     timeout: float,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
     parts = urlsplit(spec.url)
@@ -57,7 +76,16 @@ def request_upstream(
     cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     conn = cls(host, port, timeout=timeout)
     try:
-        conn.request(method, path, body=body, headers=headers)
+        if isinstance(body, _SpooledBody):
+            body.rewind()
+            req_headers = dict(headers)
+            req_headers["Content-Length"] = str(body.length)
+            if body.length:
+                conn.request(method, path, body=body.file, headers=req_headers, encode_chunked=False)
+            else:
+                conn.request(method, path, body=b"", headers=req_headers)
+        else:
+            conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         data = resp.read()
         return resp.status, resp.getheaders(), data
@@ -104,14 +132,38 @@ class RouterHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_body(self) -> bytes | None:
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            spool = getattr(self, "_spool", None)
+            if spool is not None:
+                spool.close()
+                self._spool = None
+
+    def _new_spool(self):
+        max_mem = 8 * 1024 * 1024
+        spool_dir = None
+        try:
+            spool = tempfile.SpooledTemporaryFile(max_size=max_mem, mode="w+b", dir=spool_dir)
+        except Exception:
+            return None
+        self._spool = spool
+        return spool
+
+    def _read_body(self):
+        """读取请求体到内存/临时文件（大文件自动落盘），不设固定大小上限。"""
+        max_body = int(self.server.settings.max_body_bytes or 0)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
-            chunks = bytearray()
+            spool = self._new_spool()
+            if spool is None:
+                return None
+            total = 0
             while True:
                 line = self.rfile.readline(64)
                 if not line:
-                    break
+                    return None
                 try:
                     size = int(line.split(b";", 1)[0].strip(), 16)
                 except ValueError:
@@ -122,21 +174,40 @@ class RouterHandler(BaseHTTPRequestHandler):
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
-                max_body = int(self.server.settings.max_body_bytes or 0)
-                if max_body > 0 and len(chunks) + size > max_body:
+                if max_body > 0 and total + size > max_body:
                     return None
-                chunks.extend(self.rfile.read(size))
+                remaining = size
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        return None
+                    spool.write(chunk)
+                    total += len(chunk)
+                    remaining -= len(chunk)
                 self.rfile.read(2)
-            return bytes(chunks)
+            spool.seek(0)
+            return _SpooledBody(spool, total)
         raw_len = self.headers.get("Content-Length")
         try:
             length = int(raw_len or 0)
         except ValueError:
             return None
-        max_body = int(self.server.settings.max_body_bytes or 0)
         if length < 0 or (max_body > 0 and length > max_body):
             return None
-        return self.rfile.read(length) if length else b""
+        if length == 0:
+            return b""
+        spool = self._new_spool()
+        if spool is None:
+            return None
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(1024 * 1024, remaining))
+            if not chunk:
+                return None
+            spool.write(chunk)
+            remaining -= len(chunk)
+        spool.seek(0)
+        return _SpooledBody(spool, length)
 
     def _headers_for(self, spec: ServerSpec | None = None, *, maintenance: bool = False) -> dict[str, str]:
         out: dict[str, str] = {}

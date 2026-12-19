@@ -40,7 +40,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.52")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.53")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -50,6 +50,7 @@ EXTERNAL_CACHE_FILE = DATA_DIR / "external_tasks.json"
 EXTERNAL_CACHE_INTERVAL_S = float(os.getenv("MINERU_UI_EXTERNAL_CACHE_INTERVAL_S", "3"))
 EXTERNAL_CACHE_MAX = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_MAX", "500")))
 EXTERNAL_ZIP_MAX_BYTES = max(0, int(os.getenv("MINERU_UI_EXTERNAL_ZIP_MAX_BYTES", "0")))  # 0=不限制
+EXTERNAL_CACHE_MIN_FREE_BYTES = max(0, int(os.getenv("MINERU_UI_EXTERNAL_MIN_FREE_BYTES", str(1024 ** 3))))
 EXTERNAL_CACHE_TTL_DAYS = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_TTL_DAYS", "30")))
 EXTERNAL_CACHE_RETRY_MAX_S = max(5.0, float(os.getenv("MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S", "300")))
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
@@ -370,9 +371,17 @@ def _cached_source_info(task_id: str) -> Path | None:
     return _source_file_in_root(root)
 
 
+def _disk_free_bytes(path: Path) -> int:
+    try:
+        return int(shutil.disk_usage(str(path)).free)
+    except Exception:
+        return -1
+
+
 def _extract_zip_safely(zip_source, dest: Path) -> bool:
     dest_root = dest.resolve()
     total = 0
+    last_disk_check = 0
     try:
         zf_obj = zipfile.ZipFile(zip_source) if isinstance(zip_source, (str, Path)) else zipfile.ZipFile(io.BytesIO(zip_source))
         with zf_obj as zf:
@@ -394,22 +403,36 @@ def _extract_zip_safely(zip_source, dest: Path) -> bool:
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
-                total += int(info.file_size or 0)
-                if EXTERNAL_ZIP_MAX_BYTES > 0 and total > EXTERNAL_ZIP_MAX_BYTES:
-                    return False
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, open(target, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if EXTERNAL_ZIP_MAX_BYTES > 0 and total > EXTERNAL_ZIP_MAX_BYTES:
+                            return False
+                        # 防 zip 炸弹/磁盘耗尽：按实际写入字节计量并保留磁盘空间
+                        if total - last_disk_check >= 16 * 1024 * 1024:
+                            last_disk_check = total
+                            free = _disk_free_bytes(dest_root)
+                            if free < 0 or free <= EXTERNAL_CACHE_MIN_FREE_BYTES + len(chunk):
+                                return False
+                        out.write(chunk)
+                free = _disk_free_bytes(dest_root)
+                if free < 0 or free <= EXTERNAL_CACHE_MIN_FREE_BYTES:
+                    return False
     except Exception:
         return False
     return True
 
 
 async def _download_external_zip_to_file(task_id: str, dest: Path) -> bool:
-    """流式下载结果 ZIP 到本地临时文件（默认不限制大小，避免大结果占用内存）。"""
+    """流式下载结果 ZIP 到本地临时文件（默认不限制大小，保留磁盘余量并避免占用内存）。"""
     url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id, safe='')}"
     limit = EXTERNAL_ZIP_MAX_BYTES
     total = 0
+    last_disk_check = 0
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
             async with client.stream("GET", url) as r:
@@ -420,10 +443,18 @@ async def _download_external_zip_to_file(task_id: str, dest: Path) -> bool:
                         total += len(chunk)
                         if limit > 0 and total > limit:
                             return False
+                        if total - last_disk_check >= 16 * 1024 * 1024:
+                            last_disk_check = total
+                            free = _disk_free_bytes(dest.parent)
+                            if free < 0 or free <= EXTERNAL_CACHE_MIN_FREE_BYTES + len(chunk):
+                                return False
                         out.write(chunk)
     except Exception:
         return False
-    return total > 0
+    if total <= 0:
+        return False
+    free = _disk_free_bytes(dest.parent)
+    return free >= 0 and free > EXTERNAL_CACHE_MIN_FREE_BYTES
 
 
 def _prune_external_cache(now: float | None = None) -> int:

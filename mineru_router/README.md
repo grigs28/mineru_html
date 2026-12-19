@@ -16,4 +16,4 @@ systemd 与 nginx 片段见 `deploy/`。
 
 ## 请求体大小
 
-`MINERU_ROUTER_MAX_BODY_BYTES` 默认 `0` 表示不限制（配合 nginx `client_max_body_size 0` 支持大文件上传）。
+`MINERU_ROUTER_MAX_BODY_BYTES` 默认 `0` 表示不限制（配合 nginx `client_max_body_size 0` 支持大文件上传）；请求体分块读取并落盘暂存（超过 8MiB 自动转临时文件），不整体占用内存。
