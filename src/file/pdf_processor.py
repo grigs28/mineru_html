@@ -220,15 +220,15 @@ async def parse_pdf(doc_path, output_dir, end_page_id, is_ocr, formula_enable, t
                 server_url=url,
             ))
             
-            # 等待处理完成
-            await parse_task
-            
-            # 取消进度模拟器
-            progress_task.cancel()
+            # 等待处理完成；无论成功/异常都回收进度模拟器，避免任务泄漏
             try:
-                await progress_task
-            except asyncio.CancelledError:
-                pass
+                await parse_task
+            finally:
+                progress_task.cancel()
+                try:
+                    await progress_task
+                except asyncio.CancelledError:
+                    pass
         else:
             # 如果没有进度回调，直接运行处理
             await aio_do_parse(

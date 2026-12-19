@@ -200,3 +200,40 @@ def test_file_parse_failure_marks_task_failed(monkeypatch, tmp_path):
     finally:
         for tid in set(gradio_app.task_manager.tasks) - before:
             gradio_app.task_manager.tasks.pop(tid, None)
+
+
+def test_file_parse_progress_callback_ignored_after_terminal(monkeypatch, tmp_path):
+    """解析完成后的迟到进度回调不能把任务状态改回处理中。"""
+    from fastapi.testclient import TestClient
+    import asyncio
+    import gradio_app
+
+    captured = {}
+
+    async def fake_parse_pdf(**kwargs):
+        captured["cb"] = kwargs.get("progress_callback")
+        out = Path(kwargs["output_dir"]) / "doc" / "vlm"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "doc.md").write_text("# hello", encoding="utf-8")
+        return str(out), "doc_1"
+
+    monkeypatch.setattr(gradio_app, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(gradio_app, "parse_pdf", fake_parse_pdf)
+    monkeypatch.setattr(gradio_app, "_FILE_PARSE_OUTPUT_ROOT", tmp_path.resolve())
+    before = set(gradio_app.task_manager.tasks)
+    try:
+        client = TestClient(gradio_app.app)
+        r = client.post(
+            "/file_parse",
+            files={"files": ("late.pdf", b"%PDF-1.4", "application/pdf")},
+            data={"output_dir": "./output"},
+        )
+        assert r.status_code == 200
+        created = [t for tid, t in gradio_app.task_manager.tasks.items() if tid not in before]
+        assert created and created[0].status == TaskStatus.COMPLETED
+        asyncio.run(captured["cb"](50, "late progress"))
+        assert created[0].status == TaskStatus.COMPLETED
+        assert created[0].progress == 100
+    finally:
+        for tid in set(gradio_app.task_manager.tasks) - before:
+            gradio_app.task_manager.tasks.pop(tid, None)

@@ -739,7 +739,10 @@ async def parse_files(
                     sync_task_id = api_task_ids[i] if i < len(api_task_ids) else None
 
                     async def _progress(progress, message, _tid=sync_task_id):
-                        if _tid:
+                        if not _tid:
+                            return
+                        task = task_manager.get_task(_tid)
+                        if task is not None and task.status == TaskStatus.PROCESSING:
                             task_manager.update_task_status(
                                 _tid, TaskStatus.PROCESSING, progress, message
                             )
