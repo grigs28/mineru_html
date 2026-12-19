@@ -127,7 +127,8 @@ ok = False
 try:
     with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
         shutil.copyfileobj(inp, out, 1024 * 1024)
-    os.fsync(out.fileno())
+        out.flush()
+        os.fsync(out.fileno())
     ok = True
 finally:
     if not ok:
