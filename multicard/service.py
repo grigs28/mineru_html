@@ -297,35 +297,127 @@ class MultiCardService:
             await asyncio.sleep(1.0)
         return False
 
+    async def _stop_container(self, card: CardState) -> bool:
+        """docker stop 卡容器：进程退出后其全部 GPU 显存（含主进程 CUDA 上下文）释放。"""
+        container = card.spec.container
+        if not container:
+            return False
+        timeout = max(1.0, float(self.settings.full_release_timeout_s))
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "stop", "-t", "10", "--", container,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+        return rc == 0
+
+    async def _start_container(self, card: CardState) -> bool:
+        """确保卡容器已运行（停机后首次接活时 docker start；已运行/loaded_hot 直接复用）。"""
+        container = card.spec.container
+        if not container:
+            return True
+        # 控制面已健康（容器在跑，含 loaded_hot 已加载模型）时无需 docker start
+        try:
+            health = await self.control_client.health(card.spec)
+            if health.get("ok") is True:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        timeout = max(1.0, float(self.settings.full_release_timeout_s))
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "start", "--", container,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+        if rc != 0:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                health = await self.control_client.health(card.spec)
+                state = str(health.get("state") or "")
+                if (
+                    health.get("ok") is True
+                    and health.get("model_loaded") is False
+                    and state == "unloaded"
+                ):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(1.0)
+        return False
+
     async def _full_release_after_unload(self, card: CardState) -> tuple[bool, str | None]:
-        """在模型已卸载后执行“全部释放显存”：配置了容器则重启以清掉主进程 CUDA 上下文。"""
+        """在模型已卸载后执行“全部释放显存”：停止该卡容器以清掉主进程 CUDA 上下文。"""
         if not self.settings.full_vram_release:
             return True, None
         if not card.spec.container:
-            # 未配置容器名无法重启，只能完成控制面卸载
+            # 未配置容器名无法停止/重启，只能完成控制面卸载
             return True, None
-        if await self._restart_container(card):
+        if await self._stop_container(card):
             return True, None
-        return False, "full_release_restart_failed"
+        return False, "full_release_stop_failed"
 
     async def _unload_and_confirm_full(
         self, card: CardState, timeout: float, *, force_restart_on_fail: bool = False
     ) -> tuple[bool, str | None, bool]:
-        """卸载并确认显存全部释放。返回 (ok, error, restarted)。"""
+        """卸载并确认显存全部释放。返回 (ok, error, container_recycled)。"""
         ok, err = await self._unload_model(card, timeout=timeout)
-        restarted = False
+        recycled = False
         if not ok and force_restart_on_fail and card.spec.container:
-            if await self._restart_container(card):
-                ok, err, restarted = True, None, True
+            if self.settings.full_vram_release:
+                # 全释放模式：直接停容器即可释放其全部显存（比 restart 更彻底）
+                if await self._stop_container(card):
+                    ok, err, recycled = True, None, True
+            elif await self._restart_container(card):
+                ok, err, recycled = True, None, True
         if not ok:
-            return False, err, restarted
-        if not restarted:
+            return False, err, recycled
+        if not recycled:
             ok, err = await self._full_release_after_unload(card)
-            if ok:
-                restarted = bool(self.settings.full_vram_release and card.spec.container)
-            else:
+            if not ok:
                 return False, err, False
-        return True, None, restarted
+            recycled = bool(self.settings.full_vram_release and card.spec.container)
+        return True, None, recycled
 
     async def refresh_config(self):
         cfg = await self.config_client.fetch()
@@ -535,6 +627,10 @@ class MultiCardService:
                             card.last_error = f"cleanup: {clean.error}"
                         acquired = None
                         return
+                if not await self._start_container(card):
+                    await self._fail_activation(card, acquired, "container_start_failed")
+                    acquired = None
+                    return
                 try:
                     await self.control_client.load(card.spec)
                 except asyncio.CancelledError:

@@ -725,14 +725,21 @@ def test_idle_grace_15s_then_full_release_and_lease_release():
         clock = {"t": 1000.0}
         service, lease, control = _make_full_release_service(order, clock)
         restarts = []
+        starts = []
 
-        async def fake_restart(card):
+        async def fake_start(card):
+            starts.append(card.spec.gpu)
+            order.append(f"start:{card.spec.gpu}")
+            return True
+
+        async def fake_stop(card):
             restarts.append(card.spec.gpu)
-            order.append(f"restart:{card.spec.gpu}")
+            order.append(f"stop:{card.spec.gpu}")
             control.loaded.discard(card.spec.gpu)
             return True
 
-        service._restart_container = fake_restart
+        service._start_container = fake_start
+        service._stop_container = fake_stop
         card = await service.acquire_for_work()
         await service.release_inflight(0)
         card.tasks["t1"] = "completed"
@@ -753,8 +760,14 @@ def test_idle_grace_15s_then_full_release_and_lease_release():
         assert lease.released == [0]
         assert card.model_state == "idle" and card.lease is None
         assert [x for x in order if x.endswith(":0")] == [
-            "lease:0", "load:0", "unload:0", "restart:0", "release:0"
+            "lease:0", "start:0", "load:0", "unload:0", "stop:0", "release:0"
         ]
+        # 下次任务：重新拿租约 → docker start → load
+        again = await service.acquire_for_work()
+        assert again is card and card.model_state == "ready"
+        assert lease.acquired == [0, 0]
+        assert starts == [0, 0]
+        await service.release_inflight(0)
     asyncio.run(run())
 
 
@@ -765,11 +778,15 @@ def test_new_work_within_grace_cancels_idle_release():
         service, lease, control = _make_full_release_service(order, clock)
         restarts = []
 
-        async def fake_restart(card):
+        async def fake_start(card):
+            return True
+
+        async def fake_stop(card):
             restarts.append(card.spec.gpu)
             return True
 
-        service._restart_container = fake_restart
+        service._start_container = fake_start
+        service._stop_container = fake_stop
         card = await service.acquire_for_work()
         await service.release_inflight(0)
         card.tasks["t1"] = "completed"
@@ -823,12 +840,16 @@ def test_multi_card_idle_release_independent():
         )
         restarts = []
 
-        async def fake_restart(card):
+        async def fake_start(card):
+            return True
+
+        async def fake_stop(card):
             restarts.append(card.spec.gpu)
             control.loaded.discard(card.spec.gpu)
             return True
 
-        service._restart_container = fake_restart
+        service._start_container = fake_start
+        service._stop_container = fake_stop
         # 并发两个任务，分别落在 GPU0 / GPU1
         c0 = await service.acquire_for_work()
         await service.register_tasks(0, ["t0"])
@@ -857,11 +878,15 @@ def test_full_release_restart_failure_keeps_lease_until_retry():
         service, lease, control = _make_full_release_service(order, clock)
         attempts = []
 
-        async def flaky_restart(card):
+        async def fake_start(card):
+            return True
+
+        async def flaky_stop(card):
             attempts.append(card.spec.gpu)
             return len(attempts) > 1
 
-        service._restart_container = flaky_restart
+        service._start_container = fake_start
+        service._stop_container = flaky_stop
         card = await service.acquire_for_work()
         await service.release_inflight(0)
         card.tasks["t1"] = "completed"
@@ -872,7 +897,7 @@ def test_full_release_restart_failure_keeps_lease_until_retry():
         assert control.unloads == [0]
         assert lease.released == []
         assert card.model_state == "error" and card.lease is not None
-        assert "full_release" in (card.last_error or "")
+        assert "full_release_stop_failed" in (card.last_error or "")
         # 重试成功后才释放租约
         clock["t"] += 5
         await service.tick_once()
@@ -982,4 +1007,56 @@ def test_restart_container_requires_explicit_unloaded_health(monkeypatch):
         assert calls and calls[0][:3] == ("docker", "restart", "--")
         assert idx["i"] == 5
 
+    asyncio.run(run())
+
+
+def test_start_container_skips_docker_when_control_healthy(monkeypatch):
+    """loaded_hot/运行中的容器控制面已健康时，不能误跑 docker start 或等待 unloaded。"""
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        control.loaded.add(0)  # 模拟 loaded_hot：模型已在显存
+
+        async def fail_exec(*args, **kwargs):
+            raise AssertionError("should not run docker start")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_exec)
+        assert await service._start_container(service.cards[0]) is True
+    asyncio.run(run())
+
+
+def test_start_container_runs_docker_start_when_stopped(monkeypatch):
+    async def run():
+        order = []
+        clock = {"t": 1000.0}
+        service, lease, control = _make_full_release_service(order, clock)
+        control.loaded.discard(0)
+        calls = []
+        started = {"v": False}
+
+        class Proc:
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            started["v"] = True
+            return Proc()
+
+        async def health(spec):
+            if not started["v"]:
+                raise RuntimeError("connection refused")
+            return {"ok": True, "model_loaded": False, "state": "unloaded"}
+
+        async def fake_sleep(_s):
+            return None
+
+        control.health = health
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        assert await service._start_container(service.cards[0]) is True
+        assert calls and calls[0][:3] == ("docker", "start", "--")
     asyncio.run(run())
