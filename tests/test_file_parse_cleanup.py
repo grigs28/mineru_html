@@ -4,6 +4,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 import gradio_app
+from src.task.models import TaskStatus
 
 
 def _client(monkeypatch, tmp_path):
@@ -133,3 +134,69 @@ def test_file_parse_returns_503_when_control_rejects(monkeypatch, tmp_path):
     assert r.status_code == 503
     assert r.json() == {"ok": False, "error": "control_unloaded"}
     assert list(tmp_path.glob("file_parse_*")) == []
+
+
+def test_file_parse_registers_api_tasks_in_task_list(monkeypatch, tmp_path):
+    """通过 /file_parse 直接调用的 API 请求也要出现在任务列表里。"""
+    from fastapi.testclient import TestClient
+    import gradio_app
+
+    async def fake_parse_pdf(**kwargs):
+        out = Path(kwargs["output_dir"]) / "doc" / "vlm"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "doc.md").write_text("# hello", encoding="utf-8")
+        return str(out), "doc_1"
+
+    monkeypatch.setattr(gradio_app, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(gradio_app, "parse_pdf", fake_parse_pdf)
+    monkeypatch.setattr(gradio_app, "_FILE_PARSE_OUTPUT_ROOT", tmp_path.resolve())
+    before = set(gradio_app.task_manager.tasks)
+    try:
+        client = TestClient(gradio_app.app)
+        r = client.post(
+            "/file_parse",
+            files=[
+                ("files", ("api-a.pdf", b"%PDF-1.4", "application/pdf")),
+                ("files", ("api-b.pdf", b"%PDF-1.4", "application/pdf")),
+            ],
+            data={"output_dir": "./output"},
+        )
+        assert r.status_code == 200
+        new_tasks = {
+            tid: t for tid, t in gradio_app.task_manager.tasks.items() if tid not in before
+        }
+        assert len(new_tasks) == 2
+        assert sorted(t.filename for t in new_tasks.values()) == ["api-a.pdf", "api-b.pdf"]
+        assert all(t.origin == "api" and t.status == TaskStatus.COMPLETED for t in new_tasks.values())
+        assert all(t.size == len(b"%PDF-1.4") for t in new_tasks.values())
+    finally:
+        for tid in set(gradio_app.task_manager.tasks) - before:
+            gradio_app.task_manager.tasks.pop(tid, None)
+
+
+def test_file_parse_failure_marks_task_failed(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import gradio_app
+
+    async def fake_parse_pdf(**kwargs):
+        return None
+
+    monkeypatch.setattr(gradio_app, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(gradio_app, "parse_pdf", fake_parse_pdf)
+    monkeypatch.setattr(gradio_app, "_FILE_PARSE_OUTPUT_ROOT", tmp_path.resolve())
+    before = set(gradio_app.task_manager.tasks)
+    try:
+        client = TestClient(gradio_app.app)
+        r = client.post(
+            "/file_parse",
+            files={"files": ("bad.pdf", b"%PDF-1.4", "application/pdf")},
+            data={"output_dir": "./output"},
+        )
+        assert r.status_code == 200
+        new_tasks = [t for tid, t in gradio_app.task_manager.tasks.items() if tid not in before]
+        assert len(new_tasks) == 1
+        assert new_tasks[0].origin == "api"
+        assert new_tasks[0].status == TaskStatus.FAILED
+    finally:
+        for tid in set(gradio_app.task_manager.tasks) - before:
+            gradio_app.task_manager.tasks.pop(tid, None)

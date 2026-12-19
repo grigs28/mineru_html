@@ -37,7 +37,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.46")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.47")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -255,12 +255,17 @@ def _save_dismissed() -> None:
         tmp.replace(DISMISSED_FILE)
 
 
+MAX_DISMISSED = 5000
+
+
 def _dismiss_upstream(task_id: str) -> None:
-    """把外部任务 id 记入本 UI 的隐藏列表。"""
+    """把外部任务 id 记入本 UI 的隐藏列表（有上限，防止状态文件无限增长）。"""
     if not task_id or not EXTERNAL_ID_RE.match(task_id):
         return
     if task_id in DISMISSED:
         return
+    while len(DISMISSED) >= MAX_DISMISSED:
+        DISMISSED.pop()
     DISMISSED.add(task_id)
     _save_dismissed()
 

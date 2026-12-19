@@ -480,7 +480,11 @@ async function selectTask(taskId) {
       jobs.push(loadPdf(taskId).catch((e) => clearPdf(`PDF 加载失败：${e.message}`)))
     }
     if (task.status === 'completed') {
-      jobs.push(loadResult(taskId).catch(() => {}))
+      if (task.result_path) {
+        jobs.push(loadResult(taskId).catch(() => {}))
+      } else {
+        setResultMessage(task.message || '该任务的结果未保留，无法预览')
+      }
     } else if (task.status === 'lost') {
       setResultMessage('引擎已重启，任务记录已丢失；结果目录可能仍在磁盘，但当前接口无法定位。需要的话请重新上传解析。')
     } else if (task.status === 'failed') {

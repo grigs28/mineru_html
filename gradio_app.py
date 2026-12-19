@@ -648,6 +648,7 @@ async def parse_files(
 ):
     """处理文件转换"""
     out_dir = None
+    api_task_ids: List[str] = []
     try:
         # parse_method 只接受已知值，且不作为输出路径
         if parse_method not in {"auto", "ocr", "txt", "vlm"}:
@@ -706,6 +707,16 @@ async def parse_files(
                 except FileNotFoundError:
                     pass
         
+        # /file_parse 直接调用的 API 请求也登记到任务列表，便于 WebUI/监控查看
+        for idx, pdf_name in enumerate(pdf_file_names):
+            display_name = sanitize_filename(file_paths[idx].name) if idx < len(file_paths) else pdf_name
+            tid = task_manager.create_task(display_name, origin="api")
+            task = task_manager.get_task(tid)
+            if task is not None:
+                task.size = len(pdf_bytes_list[idx]) if idx < len(pdf_bytes_list) else 0
+            task_manager.update_task_status(tid, TaskStatus.PROCESSING, 20, "API 解析中")
+            api_task_ids.append(tid)
+
         # 设置语言列表
         actual_lang_list = lang_list
         if len(actual_lang_list) != len(pdf_file_names):
@@ -725,6 +736,14 @@ async def parse_files(
                 try:
                     # 使用parse_pdf函数进行转换（v0.9.0: 与队列共享全局 GPU 槽位，总并发 2）
                     is_ocr = parse_method == 'ocr'
+                    sync_task_id = api_task_ids[i] if i < len(api_task_ids) else None
+
+                    async def _progress(progress, message, _tid=sync_task_id):
+                        if _tid:
+                            task_manager.update_task_status(
+                                _tid, TaskStatus.PROCESSING, progress, message
+                            )
+
                     async with task_manager.api_slots:
                         result = await parse_pdf(
                             doc_path=str(temp_path),
@@ -735,13 +754,23 @@ async def parse_files(
                             table_enable=table_enable,
                             language=actual_lang_list[i] if i < len(actual_lang_list) else actual_lang_list[0],
                             backend=backend,
-                            url=server_url
+                            url=server_url,
+                            progress_callback=_progress,
                         )
                     
                     if result is None:
                         logger.error(f"转换文件失败: {pdf_name}")
+                        if sync_task_id:
+                            task_manager.update_task_status(
+                                sync_task_id, TaskStatus.FAILED, 0, "解析失败", "解析过程中出现错误"
+                            )
                     else:
                         parsed_dirs[i] = result[0]
+                        if sync_task_id:
+                            task_manager.update_task_status(
+                                sync_task_id, TaskStatus.COMPLETED, 100,
+                                "转换完成（API 同步返回，结果未保留）"
+                            )
                     
                 finally:
                     # 清理临时文件
@@ -945,6 +974,13 @@ async def parse_files(
             content={"error": f"处理文件失败: {str(e)}"}
         )
     finally:
+        # 异常/降级分支里仍未结束的 /file_parse 任务标记失败，避免永远停在解析中
+        for tid in api_task_ids:
+            task = task_manager.get_task(tid)
+            if task is not None and task.status == TaskStatus.PROCESSING:
+                task_manager.update_task_status(
+                    tid, TaskStatus.FAILED, 0, "解析失败", "解析未完成"
+                )
         # ZIP/JSON 内容都已生成到独立文件（ZIP 用 zip_path），可安全回收请求目录；
         # 避免 per-request 目录长期堆积占满磁盘
         if out_dir is not None:
