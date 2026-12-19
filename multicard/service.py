@@ -182,8 +182,15 @@ class MultiCardService:
         self._heartbeat_error: str | None = None
         self.task_objects: dict[str, str] = {}
         self._task_object_urls: dict[str, str] = {}
+        self.zip_objects: dict[str, str] = {}
+        self._zip_object_urls: dict[str, str] = {}
+        self.output_objects: dict[str, str] = {}
+        self._output_object_urls: dict[str, str] = {}
+        self.task_placements: dict[str, str] = {}
         self._report_pending: dict[str, str] = {}
         self._reported_status: dict[str, str] = {}
+        self._output_reg_pending: list[dict[str, str]] = []
+        self._output_reg_seen: set[str] = set()
 
     # ── 生命周期 ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -1133,6 +1140,20 @@ class MultiCardService:
                         and status != self._reported_status.get(tid)
                     ):
                         self._report_pending[tid] = status
+                    if (
+                        self.settings.center_placement
+                        and status == "completed"
+                        and tid in self.task_objects
+                        and tid not in self._output_reg_seen
+                        and tid not in {x["tid"] for x in self._output_reg_pending}
+                    ):
+                        top = self._output_top(str(task.get("result_path") or ""))
+                        placement_id = self.task_placements.get(tid)
+                        if top and placement_id:
+                            self._output_reg_seen.add(tid)
+                            self._output_reg_pending.append(
+                                {"tid": tid, "top": top, "placement_id": placement_id}
+                            )
             # 上游任务消失（如容器重启/任务被删）：超过缓冲时间后清掉，避免 busy 永远 >0
             for tid in list(card.tasks.keys()):
                 if tid in seen:
@@ -1271,57 +1292,104 @@ class MultiCardService:
 
     # ── 中心 placement / 心跳 / 对象注册 ───────────────────────
     async def register_placement_objects(self, placement_id: str, task_ids: list[str]) -> list[dict[str, str]]:
-        """把 upload_with_progress 创建的任务注册为全局对象，返回 [{local_id,object_id,url}]。"""
-        objects = [
-            {"kind": "task", "local_id": tid, "local_path": f"/api/task/{tid}", "status": "queued"}
-            for tid in task_ids
-        ]
+        """注册 upload 任务的 task + zip 全局对象，返回每任务的全局 ID/URL 映射。"""
+        objects = []
+        for tid in task_ids:
+            objects.append({"kind": "task", "local_id": tid, "local_path": f"/api/task/{tid}", "status": "queued"})
+            objects.append({
+                "kind": "zip", "local_id": tid,
+                "local_path": f"/api/download_zip?task_id={tid}", "status": "done",
+            })
         returned = await self.lease_client.register_objects(placement_id, objects)
-        by_local = {
-            str(item.get("local_id")): item
-            for item in returned
-            if isinstance(item, dict) and item.get("local_id")
-        }
+        by_key = {}
+        for item in returned:
+            if isinstance(item, dict) and item.get("local_id"):
+                by_key[(str(item.get("kind") or ""), str(item.get("local_id")))] = item
         mapped: list[dict[str, str]] = []
         async with self._lock:
             for tid in task_ids:
-                item = by_local.get(tid) or {}
-                oid = str(item.get("object_id") or "")
-                url = str(item.get("url") or "")
-                if oid:
-                    self.task_objects[tid] = oid
-                    self._task_object_urls[tid] = url
+                t_item = by_key.get(("task", tid)) or {}
+                z_item = by_key.get(("zip", tid)) or {}
+                t_oid = str(t_item.get("object_id") or "")
+                t_url = str(t_item.get("url") or "")
+                z_oid = str(z_item.get("object_id") or "")
+                z_url = str(z_item.get("url") or "")
+                if t_oid:
+                    self.task_objects[tid] = t_oid
+                    self._task_object_urls[tid] = t_url
                     self._reported_status[tid] = "queued"
-                mapped.append({"local_id": tid, "object_id": oid, "url": url})
+                    self.task_placements[tid] = placement_id
+                if z_oid:
+                    self.zip_objects[tid] = z_oid
+                    self._zip_object_urls[tid] = z_url
+                mapped.append({
+                    "local_id": tid, "object_id": t_oid, "url": t_url,
+                    "zip_object_id": z_oid, "zip_url": z_url,
+                })
         return mapped
+
+    @staticmethod
+    def _output_top(result_path: str) -> str:
+        rel = str(result_path or "").replace("\\", "/")
+        for prefix in ("./output/", "/app/output/", "output/", "/output/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+        rel = rel.strip("/")
+        if not rel:
+            return ""
+        top = rel.split("/", 1)[0]
+        if not top or top in (".", "..") or "/" in top or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", top):
+            return ""
+        return top
+
+    async def _flush_reports_and_objects(self) -> None:
+        async with self._lock:
+            pending = list(self._report_pending.items())[:100]
+            out_pending = list(self._output_reg_pending)
+        if pending:
+            objects = []
+            for tid, status in pending:
+                oid = self.task_objects.get(tid)
+                if not oid:
+                    continue
+                objects.append({"object_id": oid, "status": status, "local_path": f"/api/task/{tid}"})
+            if objects:
+                try:
+                    ok = await self.lease_client.report_objects(objects)
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if ok:
+                    async with self._lock:
+                        oid_to_tid = {oid: tid for tid, oid in self.task_objects.items()}
+                        for item in objects:
+                            tid = oid_to_tid.get(item["object_id"])
+                            if tid is None:
+                                continue
+                            if self._report_pending.get(tid) == item["status"]:
+                                self._report_pending.pop(tid, None)
+                            self._reported_status[tid] = item["status"]
+        for item in out_pending:
+            tid = item["tid"]
+            top = item["top"]
+            placement_id = item["placement_id"]
+            obj = {"kind": "output", "local_id": top, "local_path": f"/output/raw/{top}", "status": "done"}
+            try:
+                returned = await self.lease_client.register_objects(placement_id, [obj])
+            except Exception:  # noqa: BLE001
+                returned = []
+            async with self._lock:
+                self._output_reg_pending = [x for x in self._output_reg_pending if x is not item]
+                self._output_reg_seen.add(tid)
+                for r_obj in returned or []:
+                    if isinstance(r_obj, dict) and r_obj.get("local_id") == top and r_obj.get("object_id"):
+                        self.output_objects[top] = str(r_obj["object_id"])
+                        self._output_object_urls[top] = str(r_obj.get("url") or "")
 
     async def _report_loop(self) -> None:
         while not self._shutdown.is_set():
             try:
-                async with self._lock:
-                    pending = list(self._report_pending.items())[:100]
-                if pending:
-                    objects = []
-                    for tid, status in pending:
-                        oid = self.task_objects.get(tid)
-                        if not oid:
-                            continue
-                        objects.append({
-                            "object_id": oid,
-                            "status": status,
-                            "local_path": f"/api/task/{tid}",
-                        })
-                    if objects:
-                        ok = await self.lease_client.report_objects(objects)
-                        if ok:
-                            async with self._lock:
-                                for item in objects:
-                                    for tid, oid in self.task_objects.items():
-                                        if oid == item["object_id"]:
-                                            if self._report_pending.get(tid) == item["status"]:
-                                                self._report_pending.pop(tid, None)
-                                            self._reported_status[tid] = item["status"]
-                                            break
+                await self._flush_reports_and_objects()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

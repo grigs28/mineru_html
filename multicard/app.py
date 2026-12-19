@@ -430,6 +430,8 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                             payload["task_ids"] = global_ids
                             payload["object_ids"] = global_ids
                             payload["urls"] = [m["url"] for m in mapped]
+                            payload["zip_ids"] = [m.get("zip_object_id", "") for m in mapped]
+                            payload["zip_urls"] = [m.get("zip_url", "") for m in mapped]
                             return JSONResponse(payload, status_code=raw.status_code)
                     return resp
                 finally:

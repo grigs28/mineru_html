@@ -1333,6 +1333,7 @@ def test_controller_app_center_placement_adopt_and_strip_headers():
             assert data["task_ids"] == ["obj_t1"]  # 返回前注册并替换为全局 ID
             assert data["object_ids"] == ["obj_t1"]
             assert data["urls"] == ["/ocr/mineru/api/task/obj_t1"]
+            assert data["zip_ids"] == ["obj_t1"] and len(data["zip_urls"]) == 1
             assert lease.adopt_calls and lease.adopt_calls[0]["placement_id"] == "plc_app1"
             assert lease.acquired == []  # 不调用旧 acquire
             assert seen_headers and not any(k.lower().startswith("x-aster-") for k in seen_headers[0])
@@ -1386,4 +1387,42 @@ def test_post_adopt_lease_mismatch_releases_new_lease_and_keeps_existing():
         assert card.lease is existing
         # 未安装的新 adopt 租约已尽力归还
         assert lease.released == [0]
+    asyncio.run(run())
+
+
+def test_placement_zip_and_output_object_registration():
+    async def run():
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        service._start_container = lambda card: _truthy()
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_obj1"))
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
+        mapped = await service.register_placement_objects("plc_obj1", ["tid-1"])
+        assert mapped[0]["object_id"] == "obj_tid-1"
+        assert "tid-1" in service.zip_objects
+        regs = lease.registered[-1]["objects"]
+        assert [o["kind"] for o in regs] == ["task", "zip"]
+        assert regs[0]["local_path"] == "/api/task/tid-1"
+        assert regs[1]["local_path"] == "/api/download_zip?task_id=tid-1"
+
+        class Resp:
+            def json(self):
+                return [{
+                    "task_id": "tid-1", "status": "completed",
+                    "result_path": "./output/file_parse_abc/doc/vlm",
+                }]
+
+        async def fake_get(_url):
+            return Resp()
+
+        service.control_client_http_get = fake_get
+        await service._poll_card(0, card)
+        assert "tid-1" in service._report_pending
+        assert service._output_reg_pending and service._output_reg_pending[0]["top"] == "file_parse_abc"
+        await service._flush_reports_and_objects()
+        assert lease.reported and lease.reported[-1][0]["status"] == "completed"
+        out_regs = [o for call in lease.registered for o in call["objects"] if o["kind"] == "output"]
+        assert out_regs and out_regs[-1]["local_path"] == "/output/raw/file_parse_abc"
+        assert "file_parse_abc" in service.output_objects
     asyncio.run(run())

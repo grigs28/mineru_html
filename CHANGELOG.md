@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.63] - 2026-12-19
+
+### ✨ 中心对象补全：zip 对象 + 完成后 output 对象
+- 中心模式 `/api/upload_with_progress` 返回前同时注册 `kind=task` 与 `kind=zip`（`local_path=/api/download_zip?task_id=<local_id>`），响应附 `zip_ids`/`zip_urls`
+- 任务完成轮询到 `result_path` 后，用原 placement_id 注册 `kind=output`（`local_id=<输出顶层目录>`，`local_path=/output/raw/<top>`，覆盖结果文件与 `source/` 源 PDF），映射保存在控制器内供后续使用；超过 placement 600s 宽限注册失败按失败处理不阻断任务上报
+- 测试覆盖任务/zip/output 注册、状态上报；全量测试通过
+
 ## [1.2.62] - 2026-12-19
 
 ### 🛡️ placement 租约状态/泄漏/yield_leases 加固
