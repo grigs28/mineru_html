@@ -1104,3 +1104,20 @@ def test_confirm_vram_released_requires_stopped_and_no_container_gpu_procs():
         service._proc_cgroup = lambda pid: None
         assert await service._confirm_vram_released(card) is False
     asyncio.run(run())
+
+
+def test_health_reports_running_and_queued_per_card():
+    async def run():
+        service, lease, control, _ = _make_service()
+        card = await service.acquire_for_work()
+        await service.release_inflight(0)
+        card.tasks.update({"t1": "processing", "t2": "processing", "t3": "queued", "t4": "queued"})
+        h = service.health()
+        assert h["serving"] == 2
+        assert h["waiting"] >= 2
+        c = h["cards"][0]
+        assert c["running_tasks"] == 2 and c["queued_tasks"] == 2
+        assert c["active"] == 2
+        # 队列中还有任务时 busy 仍 >0，不能触发空闲停止
+        assert card.busy >= 4
+    asyncio.run(run())

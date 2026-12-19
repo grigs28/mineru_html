@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.2.53] - 2026-12-19
+
+### ✨ 每卡统一队列（2 运行、其余等待）+ API 源 PDF 存到 08
+- 引擎每卡（每容器）合并 UI/API 槽位为单一 `card_slots=Semaphore(2)`：UI 上传、`/api/upload_with_progress`、`/file_parse` 统一共用，最多 2 个解析并发，其余排队等待；不再出现 UI+API 4 并发
+- `/file_parse` 任务先登记为 `queued`（“等待GPU槽位”，有 `queue_position`），拿到槽位才转 `processing`；`direct` 任务不会被 upload worker 误取；worker 无队列任务时不再空占槽位
+- 控制器 `PER_CARD_CAPACITY` 默认改为 2；健康/状态新增每卡 `running_tasks`（执行中=processing）与 `queued_tasks`（等待=pending/queued），`serving` 为实际执行数、`waiting` 含排队任务；队列未清空时 `busy>0` 不会触发空闲停容器
+- 源 PDF 到 08：
+  - 引擎 `/file_parse` 成功结果与队列任务解析结果均在结果目录下保存 `source/<文件名>`（含上传原文件），随结果 ZIP 下载
+  - 08 外部结果缓存解压后自动包含源文件，元数据标记 `source_available=true`；`/api/task/{id}/source` 从本地缓存提供 PDF；前端外部缓存任务左栏正常加载源 PDF
+- 文档与测试同步（196 tests）；UI 版本 1.0.50、静态资源 v=1028
+
 ## [1.2.52] - 2026-12-19
 
 ### 🛡️ 外部任务缓存与保留策略安全加固

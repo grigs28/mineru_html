@@ -294,6 +294,7 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
         zf.writestr(f"{rel}/structured_content.json", json.dumps({"pages": [{"page_idx": 0, "blocks": []}]}))
         zf.writestr(f"{rel}/doc.md", "# hello")
         zf.writestr(f"{rel}/images/a.png", b"\x89PNG\r\n\x1a\n")
+        zf.writestr(f"{rel}/source/x.pdf", b"%PDF-1.4 source")
     zip_bytes = buf.getvalue()
 
     monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
@@ -319,7 +320,9 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
     meta = ui.EXTERNAL_CACHE[tid]
     assert meta["result_cached"] is True
     assert meta["cached_rel"] == rel
+    assert meta["source_available"] is True
     assert (tmp_path / "external_results" / tid / rel / "structured_content.json").is_file()
+    assert (tmp_path / "external_results" / tid / rel / "source" / "x.pdf").is_file()
 
     class FakeResp:
         status_code = 200
@@ -344,6 +347,7 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
     tasks = asyncio.run(ui.list_tasks())["tasks"]
     assert [t["task_id"] for t in tasks] == [tid]
     assert tasks[0]["result_cached"] is True
+    assert tasks[0]["source_available"] is True
 
     client = TestClient(ui.app)
     assert client.get(f"/api/task/{tid}").json()["result_path"].endswith(rel)
@@ -353,6 +357,9 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
     assert r.status_code == 200 and r.json()["md_content"] == "# hello"
     r = client.get(f"/api/task/{tid}/download")
     assert r.status_code == 200 and r.headers["content-type"].startswith("application/zip")
+    r = client.get(f"/api/task/{tid}/source")
+    assert r.status_code == 200 and r.content == b"%PDF-1.4 source"
+    assert r.headers["content-type"] == "application/pdf"
     r = client.get(f"/api/task/{tid}/asset", params={"path": "../evil.json"})
     assert r.status_code == 400
 

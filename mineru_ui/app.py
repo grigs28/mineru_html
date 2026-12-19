@@ -39,7 +39,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.49")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.50")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -335,6 +335,28 @@ def _cached_result_info(task_id: str) -> tuple[Path, str] | None:
     return None
 
 
+def _source_file_in_root(root: Path) -> Path | None:
+    src_dir = root / "source"
+    if not src_dir.is_dir():
+        return None
+    try:
+        files = [
+            item for item in src_dir.iterdir()
+            if item.is_file() and item.suffix.lower() in UPLOAD_EXTS
+        ]
+    except OSError:
+        return None
+    return sorted(files)[0] if files else None
+
+
+def _cached_source_info(task_id: str) -> Path | None:
+    info = _cached_result_info(task_id)
+    if not info:
+        return None
+    root, _rel = info
+    return _source_file_in_root(root)
+
+
 def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
     dest_root = dest.resolve()
     total = 0
@@ -440,11 +462,12 @@ async def _cache_external_task(task: dict) -> bool:
     finally:
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
+    source_available = _source_file_in_root(dest / rel) is not None
     meta = dict(task)
     meta.update({
         "task_id": tid,
         "external": True,
-        "source_available": False,
+        "source_available": source_available,
         "status": "completed",
         "result_cached": True,
         "cached_rel": rel,
@@ -876,7 +899,7 @@ async def list_tasks():
             if tid in EXTERNAL_CACHE:
                 item = dict(EXTERNAL_CACHE[tid])
                 item["external"] = True
-                item["source_available"] = False
+                item["source_available"] = _cached_source_info(tid) is not None
                 item["result_cached"] = True
             else:
                 item = _public_result_path(dict(task))
@@ -890,7 +913,7 @@ async def list_tasks():
                 continue
             item = dict(cached)
             item["external"] = True
-            item["source_available"] = False
+            item["source_available"] = _cached_source_info(tid) is not None
             item["result_cached"] = True
             out.append(item)
     return {"tasks": out}
@@ -906,7 +929,7 @@ async def _merged_status(local_id: str) -> dict:
             data = dict(cached)
             data["task_id"] = local_id
             data["external"] = True
-            data["source_available"] = False
+            data["source_available"] = _cached_source_info(local_id) is not None
             data["result_cached"] = True
             return data
         # 外部 API 任务：直接只读查询 71
@@ -932,7 +955,23 @@ async def task_status(task_id: str):
 async def task_source(task_id: str):
     meta = STATE.get(task_id)
     if not meta:
-        raise HTTPException(status_code=404, detail="外部 API 任务没有本地源文件")
+        src = None
+        if EXTERNAL_ID_RE.match(task_id or ""):
+            src = _cached_source_info(task_id)
+        if src is None:
+            raise HTTPException(status_code=404, detail="外部 API 任务没有本地源文件")
+        display_name = src.name
+        suffix = src.suffix.lower()
+        mime = SOURCE_MEDIA.get(suffix, "application/octet-stream")
+        return FileResponse(
+            str(src),
+            media_type=mime,
+            headers={
+                "Content-Disposition": f"attachment; filename={quote(display_name)}; filename*=UTF-8''{quote(display_name)}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=604800, immutable",
+            },
+        )
     src = Path(meta.get("source", ""))
     if not src.is_file():
         raise HTTPException(status_code=404, detail="源文件不存在")

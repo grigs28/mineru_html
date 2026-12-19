@@ -46,7 +46,7 @@ class Settings:
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
-    per_card_capacity: int = 1
+    per_card_capacity: int = 2
     load_timeout_s: float = 300.0
     unload_timeout_s: float = 90.0
     shutdown_timeout_s: float = 20.0
@@ -84,7 +84,7 @@ class Settings:
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),
-            per_card_capacity=max(1, int(os.getenv("MINERU_CTRL_PER_CARD_CAPACITY", "1"))),
+            per_card_capacity=max(1, int(os.getenv("MINERU_CTRL_PER_CARD_CAPACITY", "2"))),
             load_timeout_s=float(os.getenv("MINERU_CTRL_LOAD_TIMEOUT_S", "300")),
             unload_timeout_s=float(os.getenv("MINERU_CTRL_UNLOAD_TIMEOUT_S", "90")),
             shutdown_timeout_s=float(os.getenv("MINERU_CTRL_SHUTDOWN_TIMEOUT_S", "20")),

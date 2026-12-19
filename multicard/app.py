@@ -105,6 +105,8 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                 "gpu": c["gpu"],
                 "model_state": c["model_state"],
                 "active": c["active"],
+                "running_tasks": c.get("running_tasks", c["active"]),
+                "queued_tasks": c.get("queued_tasks", 0),
                 "lease": c["lease"],
                 "last_error": c["last_error"],
             })

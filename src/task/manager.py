@@ -22,15 +22,37 @@ class TaskManager:
         self.queue_status = QueueStatus.IDLE
         self.current_processing_task = None          # 兼容旧单值字段（=最近开始处理的任务）
         self.current_processing_tasks: List[str] = []  # v0.9.0: 并发处理中的任务列表
-        self.max_concurrent_per_lane = 2              # v0.9.2: 每道(UI/API)各 2 并发
-        # 双道槽位：UI 与 API 各占 2，互不影响（总并发 4）；/file_parse 走 api_slots
-        self.ui_slots = asyncio.Semaphore(self.max_concurrent_per_lane)
-        self.api_slots = asyncio.Semaphore(self.max_concurrent_per_lane)
+        self.max_concurrent_per_lane = 2              # 每卡统一 2 并发（UI/API/file_parse 共用）
+        # 每卡一个统一队列/槽位：2 运行，其余等待；不再区分 UI/API 两道
+        self.card_slots = asyncio.Semaphore(self.max_concurrent_per_lane)
+        self.ui_slots = self.card_slots
+        self.api_slots = self.card_slots
         self._workers_started = False
 
     def lane_slots(self, lane: str) -> asyncio.Semaphore:
-        """按任务来源取槽位（未知来源归 api 道）"""
-        return self.ui_slots if lane == "ui" else self.api_slots
+        """统一返回每卡共享槽位（保留接口兼容）"""
+        return self.card_slots
+
+    def _pick_next_task(self, lane: str) -> Optional[str]:
+        """取出本道最早的可执行队列任务并标记 PROCESSING（排除同步 direct 任务）。"""
+        queued = [tid for tid in self.get_queue_tasks()
+                  if (self.tasks[tid].origin or "api") == lane
+                  and getattr(self.tasks[tid], "kind", "task") != "direct"]
+        if not queued:
+            return None
+        task_id = queued[0]
+        task = self.tasks[task_id]
+        task.status = TaskStatus.PROCESSING
+        task.message = "开始处理文件"
+        return task_id
+
+    def _has_queued(self, lane: str) -> bool:
+        return any(
+            t.status == TaskStatus.QUEUED
+            and (t.origin or "api") == lane
+            and getattr(t, "kind", "task") != "direct"
+            for t in self.tasks.values()
+        )
 
     def create_task(self, filename: str, origin: str = "api") -> str:
         """创建新任务"""
@@ -230,32 +252,22 @@ class TaskManager:
                 asyncio.create_task(self._worker(f"{lane}{i}", lane))
         logger.info(f"已启动队列工人: ui×{self.max_concurrent_per_lane} + api×{self.max_concurrent_per_lane}")
 
-    def _pick_next_task(self, lane: str) -> Optional[str]:
-        """原子取出本道最早的排队任务并标记 PROCESSING。
-
-        事件循环内检查与改状态之间无 await，同道工人不会取到同一任务；
-        按道过滤避免队头阻塞（他道任务占满不影响本道）。
-        """
-        queued = [tid for tid in self.get_queue_tasks()
-                  if (self.tasks[tid].origin or "api") == lane]
-        if not queued:
-            return None
-        task_id = queued[0]
-        task = self.tasks[task_id]
-        task.status = TaskStatus.PROCESSING
-        task.message = "等待GPU槽位"
-        return task_id
-
     async def _worker(self, worker_id: str, lane: str):
         """队列工人：持本道槽位期间处理一个本道任务，完成立即取下一个"""
         slots = self.lane_slots(lane)
         while self.queue_status == QueueStatus.RUNNING:
-            # 先抢本道槽位再取任务，避免任务卡在 PROCESSING 等槽位
+            if not self._has_queued(lane):
+                await asyncio.sleep(0.5)
+                continue
+            # 先抢每卡共享槽位再取任务，确保 PROCESSING 只在真正运行时出现
             await slots.acquire()
+            if self.queue_status != QueueStatus.RUNNING:
+                slots.release()
+                break
             task_id = self._pick_next_task(lane)
             if not task_id:
                 slots.release()
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
                 continue
 
             self.current_processing_tasks.append(task_id)
@@ -343,8 +355,11 @@ class TaskManager:
             local_md_dir, file_name = result
             self.update_task_status(task_id, TaskStatus.PROCESSING, 80, "处理完成，生成结果文件")
             
-            # 保存结果路径
+            # 保存结果路径，并把源文件随结果目录保留（供 08 缓存源 PDF）
             task.result_path = local_md_dir
+            from src.file.handler import persist_task_source
+            persist_task_source(local_md_dir, task.filename or os.path.basename(uploaded_file),
+                                source_path=uploaded_file)
             self.update_task_status(task_id, TaskStatus.COMPLETED, 100, "转换完成", None)
             
             # 输出output目录信息

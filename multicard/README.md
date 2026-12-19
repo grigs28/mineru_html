@@ -36,7 +36,7 @@
 | `MINERU_CTRL_FULL_RELEASE_TIMEOUT_S` | `120` | 容器 stop/start 超时及启动后 `/control/health` 就绪确认超时（秒） |
 | `MINERU_CTRL_UNLOAD_FORCE_FALLBACK` | `1` | 卸载失败且配置了 `container` 时兜底：`FULL_VRAM_RELEASE=1` 直接 `docker stop`，`=0` 用 `docker restart` |
 | `MINERU_CTRL_LEASE_TTL_S` | `900` | 中心租约 TTL（秒），按 `MINERU_CTRL_LEASE_RENEW_RATIO` 提前续租 |
-| `MINERU_CTRL_PER_CARD_CAPACITY` | `1` | 每卡并发容量 |
+| `MINERU_CTRL_PER_CARD_CAPACITY` | `2` | 每卡并发容量（引擎每卡统一 2 槽位，其余排队） |
 | `MINERU_CTRL_TOKEN` | 无 | 控制器状态/控制令牌（`/status`、`/control/*`），未设置则控制面拒绝 |
 
 部署示例（70）：

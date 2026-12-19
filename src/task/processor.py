@@ -62,8 +62,11 @@ async def process_tasks_background(task_manager: TaskManager, task_ids: List[str
                 local_md_dir, file_name = result
                 task_manager.update_task_status(task_id, TaskStatus.PROCESSING, 80, "处理完成，生成结果文件")
                 
-                # 保存结果路径
+                # 保存结果路径，并把源文件随结果目录保留（供 08 缓存源 PDF）
                 task.result_path = local_md_dir
+                from src.file.handler import persist_task_source
+                persist_task_source(local_md_dir, task.filename or os.path.basename(uploaded_file),
+                                    source_path=uploaded_file)
                 task_manager.update_task_status(task_id, TaskStatus.COMPLETED, 100, "转换完成", None)
                 
                 # 输出output目录信息

@@ -268,11 +268,36 @@ def test_file_parse_keeps_result_dir_for_task_and_zip_lookup(monkeypatch, tmp_pa
         task = new_tasks[0]
         assert task.status == TaskStatus.COMPLETED
         assert task.result_path and Path(task.result_path).is_dir()
+        src_file = Path(task.result_path) / "source" / "keep.pdf"
+        assert src_file.read_bytes() == b"%PDF-1.4"
         assert list((tmp_path / "output").glob("file_parse_*")), "成功结果目录应保留"
         # download_zip 能按 task_id（经 task.result_path）定位 file_parse 目录
         r2 = client.get("/api/download_zip", params={"task_id": task.task_id})
         assert r2.status_code == 200
         assert r2.headers["content-type"].startswith("application/zip")
+        # /file_parse 同步返回的 ZIP 也必须包含 source/
+        import io, zipfile
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            names = zf.namelist()
+            src_entries = [n for n in names if "/source/" in n]
+            assert src_entries, names
+            assert zf.read(src_entries[0]) == b"%PDF-1.4"
     finally:
         for tid in set(gradio_app.task_manager.tasks) - before:
             gradio_app.task_manager.tasks.pop(tid, None)
+
+
+def test_persist_task_source_sanitizes_name_and_stays_in_source_dir(tmp_path):
+    from src.file.handler import persist_task_source
+
+    result_dir = tmp_path / "res"
+    assert persist_task_source(str(result_dir), "../../evil.pdf", content=b"data") is True
+    saved = result_dir / "source" / "evil.pdf"
+    assert saved.read_bytes() == b"data"
+    assert list(result_dir.rglob("*.pdf")) == [saved]
+    # 连续点号/隐藏文件也必须保留 .pdf 后缀，08 才识别为源文件
+    for idx, name in enumerate(("a..pdf", "...pdf", ".hidden.pdf")):
+        target = tmp_path / f"res2-{idx}"
+        assert persist_task_source(str(target), name, content=b"x") is True
+        files = list((target / "source").iterdir())
+        assert len(files) == 1 and files[0].suffix == ".pdf", (name, files)

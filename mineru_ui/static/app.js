@@ -474,7 +474,7 @@ async function selectTask(taskId) {
     if (S.selected !== taskId) return
     el.sourceTitle.textContent = task.filename || taskId
     const jobs = []
-    if (task.external) {
+    if (task.external && !task.source_available) {
       clearPdf(task.result_cached
         ? '外部 API 任务没有本地源文件；解析结果已缓存到 08，可在右侧查看'
         : '外部 API 任务没有本地源文件，可在右侧查看解析结果')

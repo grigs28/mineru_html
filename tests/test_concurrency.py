@@ -1,6 +1,6 @@
 """v0.9.x 队列并发测试（无 GPU 降级模式，走模拟处理路径）
 
-v0.9.0: 2 工人模型；v0.9.2: UI/API 双道各 2 并发（总 4）
+v0.9.0: 2 工人模型；v0.9.2: UI/API 双道各 2；v1.2.53: 每卡统一队列 2 并发（UI/API 共用）
 """
 import asyncio
 import os
@@ -59,8 +59,8 @@ def test_two_workers_overlap():
     print(f"✅ 同道 2 并发：墙钟 {wall:.1f}s，API 道最大并行 {overlap['api']}")
 
 
-def test_lanes_isolated():
-    """双道隔离：API 道占满 2 个时，UI 任务仍立即开始（总并行 3）"""
+def test_unified_card_queue_limit_two():
+    """每卡统一队列：UI+API 共用 2 个运行槽位，其余等待，不再出现 3/4 并发"""
     old_cwd = os.getcwd()
     os.chdir(REPO_ROOT)
     try:
@@ -75,9 +75,20 @@ def test_lanes_isolated():
         os.chdir(old_cwd)
 
     assert all(t.status == TaskStatus.COMPLETED for t in tm.tasks.values())
-    assert overlap["api"] == 2 and overlap["ui"] == 1, f"双道应同时跑，实际 {overlap}"
-    assert overlap["total"] == 3, f"API 占满时 UI 应并行，实际总并行 {overlap['total']}"
-    print(f"✅ 双道隔离：{overlap}，墙钟 {wall:.1f}s")
+    assert overlap["total"] == 2, f"每卡统一上限应为 2，实际 {overlap['total']}"
+    assert wall < 10, f"2 并发 4 任务约 6s，实际 {wall:.1f}s"
+    print(f"✅ 每卡统一 2 并发：{overlap}，墙钟 {wall:.1f}s")
+
+
+def test_direct_file_parse_tasks_not_picked_by_upload_workers():
+    """同步 /file_parse 的 direct 任务只等槽位，不能被 upload worker 当成上传任务取走"""
+    tm = _make_tm()
+    tid = tm.create_task("direct.pdf", origin="api")
+    tm.tasks[tid].kind = "direct"
+    tm.tasks[tid].status = TaskStatus.QUEUED
+    assert tm._pick_next_task("api") is None
+    assert tm._has_queued("api") is False
+    assert tm.get_queue_position(tid) == 1
 
 
 def test_pick_next_task_atomic():
@@ -113,5 +124,6 @@ def test_stop_queue_resets_workers_flag():
 if __name__ == "__main__":
     test_stop_queue_resets_workers_flag()
     test_pick_next_task_atomic()
-    test_lanes_isolated()
+    test_unified_card_queue_limit_two()
+    test_direct_file_parse_tasks_not_picked_by_upload_workers()
     test_two_workers_overlap()

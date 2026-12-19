@@ -39,7 +39,7 @@ from src.task.models import TaskStatus, QueueStatus, TaskInfo
 from src.task.manager import TaskManager
 from src.task.processor import process_tasks_background
 from src.file.manager import load_server_file_list, save_server_file_list
-from src.file.handler import sanitize_filename, image_to_base64, replace_image_with_base64, cleanup_file, load_task_markdown_content, safe_stem, decode_filename
+from src.file.handler import sanitize_filename, image_to_base64, replace_image_with_base64, cleanup_file, load_task_markdown_content, safe_stem, decode_filename, persist_task_source
 from src.file.pdf_processor import parse_pdf, to_pdf
 from src.utils.vram import cleanup_vram, check_vram_available
 from src.utils.helpers import _ensure_output_dir
@@ -715,7 +715,9 @@ async def parse_files(
             task = task_manager.get_task(tid)
             if task is not None:
                 task.size = len(pdf_bytes_list[idx]) if idx < len(pdf_bytes_list) else 0
-            task_manager.update_task_status(tid, TaskStatus.PROCESSING, 20, "API 解析中")
+                task.kind = "direct"
+            # 先进入每卡统一队列等待槽位；拿到槽位后才置 PROCESSING
+            task_manager.update_task_status(tid, TaskStatus.QUEUED, 0, "等待GPU槽位")
             api_task_ids.append(tid)
 
         # 设置语言列表
@@ -748,7 +750,14 @@ async def parse_files(
                                 _tid, TaskStatus.PROCESSING, progress, message
                             )
 
-                    async with task_manager.api_slots:
+                    # 每卡统一队列：UI/API/file_parse 共用 2 个槽位，其余在此等待
+                    async with task_manager.card_slots:
+                        if sync_task_id:
+                            queued_task = task_manager.get_task(sync_task_id)
+                            if queued_task is not None and queued_task.status == TaskStatus.QUEUED:
+                                task_manager.update_task_status(
+                                    sync_task_id, TaskStatus.PROCESSING, 20, "开始处理文件"
+                                )
                         result = await parse_pdf(
                             doc_path=str(temp_path),
                             output_dir=str(out_dir),
@@ -775,6 +784,11 @@ async def parse_files(
                             task_obj = task_manager.get_task(sync_task_id)
                             if task_obj is not None:
                                 task_obj.result_path = result[0]
+                            persist_task_source(
+                                result[0],
+                                file_paths[i].name if i < len(file_paths) else f"{pdf_name}{suffix}",
+                                content=pdf_bytes,
+                            )
                             task_manager.update_task_status(
                                 sync_task_id, TaskStatus.COMPLETED, 100, "转换完成"
                             )
@@ -849,6 +863,19 @@ async def parse_files(
                                             safe_pdf_name, "images", os.path.basename(image_path)
                                         ),
                                     )
+
+                    # 写入源 PDF/图片（/file_parse 同步 ZIP 也包含源文件）
+                    source_dir = os.path.join(parse_dir, "source")
+                    if os.path.exists(source_dir):
+                        source_paths = glob.glob(os.path.join(glob.escape(source_dir), "*"))
+                        for source_path in source_paths:
+                            if os.path.isfile(source_path):
+                                zf.write(
+                                    source_path,
+                                    arcname=os.path.join(
+                                        safe_pdf_name, "source", os.path.basename(source_path)
+                                    ),
+                                )
         
         # 根据参数决定返回格式
         if response_format_zip:
@@ -984,7 +1011,7 @@ async def parse_files(
         # 异常/降级分支里仍未结束的 /file_parse 任务标记失败，避免永远停在解析中
         for tid in api_task_ids:
             task = task_manager.get_task(tid)
-            if task is not None and task.status == TaskStatus.PROCESSING:
+            if task is not None and task.status in (TaskStatus.QUEUED, TaskStatus.PROCESSING):
                 task_manager.update_task_status(
                     tid, TaskStatus.FAILED, 0, "解析失败", "解析未完成"
                 )
@@ -1866,6 +1893,9 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
             # 检查是否已经有相同文件名的任务，且状态不是completed或failed
             existing_task = None
             for task in task_manager.tasks.values():
+                # 同步 /file_parse 的 direct 任务不入上传队列，不能被同名上传复用
+                if getattr(task, "kind", "task") == "direct":
+                    continue
                 if task.filename == file.filename and task.status not in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
                     existing_task = task
                     break

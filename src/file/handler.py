@@ -3,6 +3,7 @@
 import os
 import re
 import base64
+import shutil
 from pathlib import Path
 from typing import Tuple
 from urllib.parse import unquote
@@ -119,3 +120,32 @@ def safe_stem(file_path):
     stem = Path(file_path).stem
     # 只保留字母、数字、下划线、点和中文字符，其他字符替换为下划线
     return re.sub(r'[^\w.\u4e00-\u9fff]', '_', stem)
+
+
+def persist_task_source(result_dir: str, filename: str | None, *, source_path: str | None = None, content: bytes | None = None) -> bool:
+    """把任务源文件保存到结果目录的 source/ 子目录（随结果 ZIP 提供给 08 缓存）。"""
+    if not result_dir:
+        return False
+    raw_name = Path(filename or "source").name
+    suffix_match = re.search(r"(\.[A-Za-z0-9]{1,12})$", raw_name)
+    suffix = suffix_match.group(1).lower() if suffix_match else ""
+    stem = raw_name[: -len(suffix)] if suffix else raw_name
+    safe_stem = sanitize_filename(stem)
+    if safe_stem == "unnamed":
+        safe_stem = "source"
+    safe = f"{safe_stem}{suffix}"
+    source_dir = Path(result_dir) / "source"
+    try:
+        source_dir.mkdir(parents=True, exist_ok=True)
+        target = (source_dir / safe).resolve()
+        target.relative_to(source_dir.resolve())
+        if content is not None:
+            target.write_bytes(content)
+        elif source_path:
+            shutil.copy2(source_path, target)
+        else:
+            return False
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"保存任务源文件失败: {type(exc).__name__}")
+        return False

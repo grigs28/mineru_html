@@ -47,6 +47,16 @@ class CardState:
         return sum(1 for status in self.tasks.values() if status in ACTIVE_TASK_STATUSES)
 
     @property
+    def running_tasks(self) -> int:
+        """正在实际解析的任务数（engine status=processing）。"""
+        return sum(1 for status in self.tasks.values() if status == "processing")
+
+    @property
+    def queued_tasks(self) -> int:
+        """排队等待槽位的任务数（engine status=pending/queued）。"""
+        return sum(1 for status in self.tasks.values() if status in ("pending", "queued"))
+
+    @property
     def busy(self) -> int:
         return self.inflight + self.active_tasks
 
@@ -55,8 +65,10 @@ class CardState:
         return {
             "gpu": self.spec.gpu,
             "model_state": self.model_state,
-            "active": self.busy,
+            "active": self.running_tasks,
             "active_tasks": self.active_tasks,
+            "running_tasks": self.running_tasks,
+            "queued_tasks": self.queued_tasks,
             "inflight": self.inflight,
             "lease": bool(lease),
             "lease_id": lease.lease_id if lease else None,
@@ -1203,17 +1215,24 @@ class MultiCardService:
     # ── 状态输出 ────────────────────────────────────────────────
     def health(self) -> dict[str, Any]:
         cards = [card.snapshot() for card in self.cards.values()]
+        running_total = sum(int(c["running_tasks"]) for c in cards)
+        queued_total = sum(int(c["queued_tasks"]) for c in cards)
         state = "idle"
         if any(c["model_state"] == "loading" for c in cards):
             state = "loading"
-        elif any(c["model_state"] == "ready" and c["active"] > 0 for c in cards):
+        elif running_total > 0:
             state = "serving"
         elif any(c["model_state"] in ("ready", "loaded_hot") for c in cards):
             state = "ready"
-        serving = sum(int(c["active"]) for c in cards)
-        waiting = len(self._waiter_since)
+        serving = running_total
+        waiting = len(self._waiter_since) + queued_total
         now = self._clock()
-        oldest = max(0.0, now - min(self._waiter_since.values())) if self._waiter_since else 0.0
+        wait_since = list(self._waiter_since.values())
+        for card in self.cards.values():
+            for tid, status in card.tasks.items():
+                if status in ("pending", "queued"):
+                    wait_since.append(card.task_since.get(tid, now))
+        oldest = max(0.0, now - min(wait_since)) if wait_since else 0.0
         return {
             "ok": True,
             "controller": "mineru-multicard",
