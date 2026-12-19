@@ -9,6 +9,7 @@ import secrets
 import shutil
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlsplit
@@ -77,6 +78,34 @@ def _spool_disk_free(spool_dir: str | None) -> int:
         return -1
 
 
+class _DiskReserver:
+    """并发请求共享的暂存磁盘额度预留，避免 TOCTOU 把磁盘写满。"""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._lock = threading.Lock()
+        self.reserved = 0
+
+    def reserve(self, n: int) -> bool:
+        min_free = int(self.settings.min_free_bytes or 0)
+        if min_free <= 0:
+            return True
+        with self._lock:
+            free = _spool_disk_free(self.settings.spool_dir or None)
+            if free < 0:
+                return False
+            if free - min_free - self.reserved < n:
+                return False
+            self.reserved += n
+            return True
+
+    def release(self, n: int) -> None:
+        if n <= 0:
+            return
+        with self._lock:
+            self.reserved = max(0, self.reserved - n)
+
+
 def request_upstream(
     spec: ServerSpec,
     method: str,
@@ -119,11 +148,35 @@ class RouterServer(ThreadingHTTPServer):
         super().__init__(addr, RouterHandler)
         self.settings = settings
         self.state = state
+        self.disk_reserver = _DiskReserver(settings)
+        self._slots = threading.BoundedSemaphore(max(1, int(settings.max_concurrent)))
+
+    def process_request(self, request, client_address):
+        # 并发上限：满时阻塞 accept（由内核 backlog 排队），不无限创建线程
+        self._slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class RouterHandler(BaseHTTPRequestHandler):
     server: RouterServer
     protocol_version = "HTTP/1.0"
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(float(self.server.settings.header_timeout_s))
+        except Exception:
+            pass
 
     def log_message(self, fmt, *args):
         log.info("%s - " + fmt, self.address_string(), *args)
@@ -161,6 +214,13 @@ class RouterHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._spool = None
+        reserved = int(getattr(self, "_spool_reserved", 0) or 0)
+        if reserved:
+            try:
+                self.server.disk_reserver.release(reserved)
+            except Exception:
+                pass
+        self._spool_reserved = 0
 
     def _new_spool(self):
         max_mem = 8 * 1024 * 1024
@@ -178,41 +238,42 @@ class RouterHandler(BaseHTTPRequestHandler):
         return spool
 
     def _write_spool_chunk(self, spool, chunk: bytes, total: int, last_check: int) -> tuple[int, int]:
-        settings = self.server.settings
-        spool_dir = settings.spool_dir or None
-        min_free = int(settings.min_free_bytes or 0)
-        total += len(chunk)
-        if min_free > 0 and (total - last_check >= 16 * 1024 * 1024 or last_check == 0):
-            last_check = total
-            free = _spool_disk_free(spool_dir)
-            if free < 0 or free <= min_free + len(chunk):
-                raise _BodyError(507, "insufficient_storage")
+        # 先全局预留额度再写入，避免多并发请求 TOCTOU 超卖磁盘
+        if not self.server.disk_reserver.reserve(len(chunk)):
+            raise _BodyError(507, "insufficient_storage")
+        self._spool_reserved = int(getattr(self, "_spool_reserved", 0) or 0) + len(chunk)
         try:
             spool.write(chunk)
         except OSError:
             raise _BodyError(507, "insufficient_storage")
-        return total, last_check
+        return total + len(chunk), last_check
 
     def _read_body(self):
-        """读取请求体到内存/临时文件（大文件自动落盘）；不设固定大小上限，但保护内存/磁盘并带空闲超时。"""
+        """读取请求体到内存/临时文件（大文件自动落盘）；不设大小上限，受总时限/空闲超时/共享磁盘额度保护。"""
         self._close_spool()
+        self._spool_reserved = 0
         settings = self.server.settings
         max_body = int(settings.max_body_bytes or 0)
-        min_free = int(settings.min_free_bytes or 0)
-        if min_free > 0:
-            free = _spool_disk_free(settings.spool_dir or None)
-            if free < 0 or free <= min_free:
-                raise _BodyError(507, "insufficient_storage")
-        try:
-            self.connection.settimeout(float(settings.body_timeout_s))
-        except Exception:
-            pass
+        idle_timeout = float(settings.body_timeout_s)
+        deadline = time.monotonic() + float(settings.body_total_timeout_s)
+
+        def _apply_timeout():
+            remaining_total = deadline - time.monotonic()
+            if remaining_total <= 0:
+                raise _BodyError(408, "request_body_timeout")
+            try:
+                self.connection.settimeout(max(0.1, min(idle_timeout, remaining_total)))
+            except Exception:
+                pass
+
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         try:
+            _apply_timeout()
             if "chunked" in te:
                 spool = self._new_spool()
                 total = last_check = 0
                 while True:
+                    _apply_timeout()
                     line = self.rfile.readline(64)
                     if not line:
                         raise _BodyError(400, "invalid_request_body")
@@ -222,6 +283,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                         raise _BodyError(400, "invalid_request_body")
                     if size == 0:
                         while True:
+                            _apply_timeout()
                             trailer = self.rfile.readline(4096)
                             if trailer in (b"\r\n", b"\n", b""):
                                 break
@@ -230,11 +292,13 @@ class RouterHandler(BaseHTTPRequestHandler):
                         raise _BodyError(413, "request_body_too_large")
                     remaining = size
                     while remaining > 0:
+                        _apply_timeout()
                         chunk = self.rfile.read(min(1024 * 1024, remaining))
                         if not chunk:
                             raise _BodyError(400, "invalid_request_body")
                         total, last_check = self._write_spool_chunk(spool, chunk, total, last_check)
                         remaining -= len(chunk)
+                    _apply_timeout()
                     self.rfile.read(2)
                 spool.seek(0)
                 return _SpooledBody(spool, total)
@@ -253,6 +317,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             remaining = length
             total = last_check = 0
             while remaining > 0:
+                _apply_timeout()
                 chunk = self.rfile.read(min(1024 * 1024, remaining))
                 if not chunk:
                     raise _BodyError(400, "invalid_request_body")

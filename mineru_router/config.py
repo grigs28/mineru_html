@@ -29,6 +29,9 @@ class Settings:
     min_free_bytes: int = 1024 ** 3  # 暂存磁盘保留余量，默认 1GiB
     spool_dir: str = ""  # 请求体落盘目录，留空用系统临时目录
     body_timeout_s: float = 300.0  # 请求体分块读取空闲超时（秒）
+    body_total_timeout_s: float = 3600.0  # 请求体读取总时限（防 slowloris）
+    header_timeout_s: float = 30.0  # 请求行/头部读取超时
+    max_concurrent: int = 128  # 并发请求线程上限
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -44,6 +47,9 @@ class Settings:
             min_free_bytes=max(0, int(os.getenv("MINERU_ROUTER_MIN_FREE_BYTES", str(1024 ** 3)))),
             spool_dir=os.getenv("MINERU_ROUTER_SPOOL_DIR", "").strip(),
             body_timeout_s=max(1.0, float(os.getenv("MINERU_ROUTER_BODY_TIMEOUT_S", "300"))),
+            body_total_timeout_s=max(1.0, float(os.getenv("MINERU_ROUTER_BODY_TOTAL_TIMEOUT_S", "3600"))),
+            header_timeout_s=max(1.0, float(os.getenv("MINERU_ROUTER_HEADER_TIMEOUT_S", "30"))),
+            max_concurrent=max(1, int(os.getenv("MINERU_ROUTER_MAX_CONCURRENT", "128"))),
         )
 
 

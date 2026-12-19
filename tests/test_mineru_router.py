@@ -93,3 +93,32 @@ def test_router_spool_disk_free_helper(monkeypatch, tmp_path):
     import mineru_router.app as app
     monkeypatch.setattr(app.shutil, "disk_usage", lambda p: type("D", (), {"free": 123})())
     assert app._spool_disk_free(str(tmp_path)) == 123
+
+
+def test_router_disk_reserver_shared_budget(monkeypatch):
+    import mineru_router.app as app
+    from mineru_router.config import Settings
+    settings = Settings(min_free_bytes=100, spool_dir="/tmp")
+    monkeypatch.setattr(app, "_spool_disk_free", lambda p: 1000)
+    r = app._DiskReserver(settings)
+    # 可用 = 1000 - 100 = 900；并发预留不能超卖
+    assert r.reserve(500) is True
+    assert r.reserve(500) is False
+    assert r.reserve(400) is True
+    r.release(400)
+    assert r.reserve(400) is True
+    # 释放后重新可用
+    r.release(900)
+    assert r.reserved == 0
+
+
+def test_router_settings_timeouts_and_concurrency_defaults(monkeypatch):
+    from mineru_router.config import Settings
+    for k in ("MINERU_ROUTER_BODY_TIMEOUT_S", "MINERU_ROUTER_BODY_TOTAL_TIMEOUT_S",
+              "MINERU_ROUTER_HEADER_TIMEOUT_S", "MINERU_ROUTER_MAX_CONCURRENT"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings.from_env()
+    assert s.body_timeout_s == 300.0
+    assert s.body_total_timeout_s == 3600.0
+    assert s.header_timeout_s == 30.0
+    assert s.max_concurrent == 128

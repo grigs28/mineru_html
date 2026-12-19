@@ -16,4 +16,4 @@ systemd 与 nginx 片段见 `deploy/`。
 
 ## 请求体大小
 
-`MINERU_ROUTER_MAX_BODY_BYTES` 默认 `0` 表示不限制（配合 nginx `client_max_body_size 0` 支持大文件上传）；请求体分块读取并落盘暂存（超过 8MiB 自动转临时文件），不整体占用内存；`MINERU_ROUTER_MIN_FREE_BYTES`（默认 1GiB）保护磁盘余量、`MINERU_ROUTER_BODY_TIMEOUT_S`（默认 300s）为分块空闲超时、`MINERU_ROUTER_SPOOL_DIR` 可指定暂存目录。
+`MINERU_ROUTER_MAX_BODY_BYTES` 默认 `0` 表示不限制（配合 nginx `client_max_body_size 0` 支持大文件上传）；请求体分块读取并落盘暂存（超过 8MiB 自动转临时文件），不整体占用内存；`MINERU_ROUTER_MIN_FREE_BYTES`（默认 1GiB）保护磁盘余量、`MINERU_ROUTER_BODY_TIMEOUT_S`（默认 300s）为分块空闲超时、`MINERU_ROUTER_SPOOL_DIR` 可指定暂存目录；`MINERU_ROUTER_BODY_TOTAL_TIMEOUT_S`（默认 3600s）为总读取时限、`MINERU_ROUTER_HEADER_TIMEOUT_S`（默认 30s）为头读取超时、`MINERU_ROUTER_MAX_CONCURRENT`（默认 128）限制并发处理线程；并发请求共享磁盘预留额度防超卖。

@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.58] - 2026-12-19
+
+### 🛡️ 50 router 并发磁盘预留与 slowloris 防护
+- 暂存磁盘额度改为全局共享预留 `_DiskReserver`：每块写入前按 `磁盘可用 - min_free - 其他请求已预留` 原子预留，避免多并发 TOCTOU 写满磁盘；关闭/失败时释放
+- 请求体读取增加总时限 `MINERU_ROUTER_BODY_TOTAL_TIMEOUT_S`（默认 3600s）+ 分块空闲超时（默认 300s），每次读取按剩余总时限收缩 socket timeout，防 slowloris
+- 请求行/头部读取超时 `MINERU_ROUTER_HEADER_TIMEOUT_S`（默认 30s）；并发处理线程上限 `MINERU_ROUTER_MAX_CONCURRENT`（默认 128），超限阻塞 accept 不无限建线程
+- 仍默认不限制请求体大小（413 仅当运维显式设置 `MINERU_ROUTER_MAX_BODY_BYTES>0`）
+
 ## [1.2.57] - 2026-12-19
 
 ### 🛡️ 50 router 落盘暂存资源保护
