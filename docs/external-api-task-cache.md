@@ -15,8 +15,8 @@
 
 ### 08 工作台（mineru_ui）
 - 后台同步循环（`MINERU_UI_EXTERNAL_CACHE_INTERVAL_S`，默认 3 秒）拉取上游 `/api/tasks`，对状态为 `completed` 且有 `result_path` 的外部任务：
-  1. 流式下载 `/api/download_zip?task_id=<id>`（下载量硬上限同 `MINERU_UI_EXTERNAL_ZIP_MAX_BYTES`）；失败记录按任务 id + result_path 指数退避（上限 `MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S`，默认 300 秒），成功后清除失败记录；
-  2. 安全解压到 `/app/data/external_results/<task_id>/`（拒绝绝对路径/`..`/反斜杠，解压总量上限 `MINERU_UI_EXTERNAL_ZIP_MAX_BYTES`，默认 1GB）；
+  1. 流式下载 `/api/download_zip?task_id=<id>`（流式下载到临时文件；`MINERU_UI_EXTERNAL_ZIP_MAX_BYTES=0` 默认不限制大小）；失败记录按任务 id + result_path 指数退避（上限 `MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S`，默认 300 秒），成功后清除失败记录；
+  2. 安全解压到 `/app/data/external_results/<task_id>/`（拒绝绝对路径/`..`/反斜杠/符号链接；解压总量默认不限制，可通过 `MINERU_UI_EXTERNAL_ZIP_MAX_BYTES` 设置上限）；
   3. 元数据写入 `/app/data/external_tasks.json`（最多 `MINERU_UI_EXTERNAL_CACHE_MAX`，默认 500 条，超出按缓存时间淘汰）。
 - 列表接口 `/api/tasks` 与 `GET /api/task/{id}` 合并缓存任务：即使引擎容器已停止、上游任务列表为空，已缓存任务仍在 08 列表显示。
 - `GET /api/task/{id}/asset`、`GET /api/task/{id}/markdown`、`GET /api/task/{id}/download` 对外部任务优先从本地缓存提供（Markdown、structured_content.json、图片、ZIP），容器停止后仍可查看/下载。

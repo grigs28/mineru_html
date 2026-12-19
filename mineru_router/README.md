@@ -12,3 +12,8 @@
 
 环境变量见 `deploy/router.env.example`，服务器清单见 `deploy/servers.example.json`，
 systemd 与 nginx 片段见 `deploy/`。
+
+
+## 请求体大小
+
+`MINERU_ROUTER_MAX_BODY_BYTES` 默认 `0` 表示不限制（配合 nginx `client_max_body_size 0` 支持大文件上传）。

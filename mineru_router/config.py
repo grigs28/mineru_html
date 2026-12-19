@@ -25,7 +25,7 @@ class Settings:
     forward_timeout_s: float = 3600.0
     short_timeout_s: float = 10.0
     poll_interval_s: float = 1.0
-    max_body_bytes: int = 256 * 1024 * 1024
+    max_body_bytes: int = 0  # 0 = 不限制请求体大小（大文件上传）
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -37,7 +37,7 @@ class Settings:
             forward_timeout_s=float(os.getenv("MINERU_ROUTER_FORWARD_TIMEOUT_S", "3600")),
             short_timeout_s=float(os.getenv("MINERU_ROUTER_SHORT_TIMEOUT_S", "10")),
             poll_interval_s=float(os.getenv("MINERU_ROUTER_POLL_INTERVAL_S", "1.0")),
-            max_body_bytes=int(os.getenv("MINERU_ROUTER_MAX_BODY_BYTES", str(256 * 1024 * 1024))),
+            max_body_bytes=max(0, int(os.getenv("MINERU_ROUTER_MAX_BODY_BYTES", "0"))),
         )
 
 

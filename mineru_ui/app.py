@@ -40,7 +40,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.51")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.52")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -49,7 +49,7 @@ EXTERNAL_RESULTS_DIR = DATA_DIR / "external_results"
 EXTERNAL_CACHE_FILE = DATA_DIR / "external_tasks.json"
 EXTERNAL_CACHE_INTERVAL_S = float(os.getenv("MINERU_UI_EXTERNAL_CACHE_INTERVAL_S", "3"))
 EXTERNAL_CACHE_MAX = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_MAX", "500")))
-EXTERNAL_ZIP_MAX_BYTES = int(os.getenv("MINERU_UI_EXTERNAL_ZIP_MAX_BYTES", str(1024 * 1024 * 1024)))
+EXTERNAL_ZIP_MAX_BYTES = max(0, int(os.getenv("MINERU_UI_EXTERNAL_ZIP_MAX_BYTES", "0")))  # 0=不限制
 EXTERNAL_CACHE_TTL_DAYS = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_TTL_DAYS", "30")))
 EXTERNAL_CACHE_RETRY_MAX_S = max(5.0, float(os.getenv("MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S", "300")))
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
@@ -370,11 +370,12 @@ def _cached_source_info(task_id: str) -> Path | None:
     return _source_file_in_root(root)
 
 
-def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
+def _extract_zip_safely(zip_source, dest: Path) -> bool:
     dest_root = dest.resolve()
     total = 0
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        zf_obj = zipfile.ZipFile(zip_source) if isinstance(zip_source, (str, Path)) else zipfile.ZipFile(io.BytesIO(zip_source))
+        with zf_obj as zf:
             for info in zf.infolist():
                 name = info.filename
                 if not name or name.startswith("/") or "\\" in name:
@@ -394,7 +395,7 @@ def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 total += int(info.file_size or 0)
-                if total > EXTERNAL_ZIP_MAX_BYTES:
+                if EXTERNAL_ZIP_MAX_BYTES > 0 and total > EXTERNAL_ZIP_MAX_BYTES:
                     return False
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, open(target, "wb") as out:
@@ -404,23 +405,25 @@ def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
     return True
 
 
-async def _download_external_zip(task_id: str) -> bytes | None:
-    """流式下载结果 ZIP，硬性限制大小，避免异常/恶意响应占满内存。"""
+async def _download_external_zip_to_file(task_id: str, dest: Path) -> bool:
+    """流式下载结果 ZIP 到本地临时文件（默认不限制大小，避免大结果占用内存）。"""
     url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id, safe='')}"
-    limit = max(1, EXTERNAL_ZIP_MAX_BYTES)
+    limit = EXTERNAL_ZIP_MAX_BYTES
+    total = 0
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
             async with client.stream("GET", url) as r:
                 if r.status_code != 200:
-                    return None
-                buf = bytearray()
-                async for chunk in r.aiter_bytes():
-                    if len(buf) + len(chunk) > limit:
-                        return None
-                    buf.extend(chunk)
+                    return False
+                with open(dest, "wb") as out:
+                    async for chunk in r.aiter_bytes():
+                        total += len(chunk)
+                        if limit > 0 and total > limit:
+                            return False
+                        out.write(chunk)
     except Exception:
-        return None
-    return bytes(buf) if buf else None
+        return False
+    return total > 0
 
 
 def _prune_external_cache(now: float | None = None) -> int:
@@ -461,13 +464,14 @@ async def _cache_external_task(task: dict) -> bool:
     dest = EXTERNAL_RESULTS_DIR / tid
     if (dest / rel).is_dir() and tid in EXTERNAL_CACHE:
         return True
-    zip_bytes = await _download_external_zip(tid)
-    if not zip_bytes:
-        return False
+    EXTERNAL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_zip = EXTERNAL_RESULTS_DIR / f".tmpzip-{tid}-{uuid.uuid4().hex}"
     tmp = EXTERNAL_RESULTS_DIR / f".tmp-{tid}-{uuid.uuid4().hex}"
     try:
+        if not await _download_external_zip_to_file(tid, tmp_zip):
+            return False
         tmp.mkdir(parents=True, exist_ok=False)
-        if not _extract_zip_safely(zip_bytes, tmp):
+        if not _extract_zip_safely(tmp_zip, tmp):
             return False
         if not (tmp / rel).is_dir():
             # 上游 ZIP 结构可能与 result_path 不一致时不缓存，避免产生坏预览
@@ -476,6 +480,8 @@ async def _cache_external_task(task: dict) -> bool:
             shutil.rmtree(dest, ignore_errors=True)
         tmp.rename(dest)
     finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
     source_available = _source_file_in_root(dest / rel) is not None

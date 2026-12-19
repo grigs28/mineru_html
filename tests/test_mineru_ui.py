@@ -303,11 +303,12 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
     monkeypatch.setattr(ui, "STATE", {})
     monkeypatch.setattr(ui, "DISMISSED", set())
 
-    async def fake_zip(task_id):
+    async def fake_zip(task_id, dest):
         assert task_id == tid
-        return zip_bytes
+        dest.write_bytes(zip_bytes)
+        return True
 
-    monkeypatch.setattr(ui, "_download_external_zip", fake_zip)
+    monkeypatch.setattr(ui, "_download_external_zip_to_file", fake_zip)
     task = {
         "task_id": tid,
         "filename": "x.pdf",

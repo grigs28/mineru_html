@@ -122,7 +122,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
-                if len(chunks) + size > self.server.settings.max_body_bytes:
+                max_body = int(self.server.settings.max_body_bytes or 0)
+                if max_body > 0 and len(chunks) + size > max_body:
                     return None
                 chunks.extend(self.rfile.read(size))
                 self.rfile.read(2)
@@ -132,7 +133,8 @@ class RouterHandler(BaseHTTPRequestHandler):
             length = int(raw_len or 0)
         except ValueError:
             return None
-        if length < 0 or length > self.server.settings.max_body_bytes:
+        max_body = int(self.server.settings.max_body_bytes or 0)
+        if length < 0 or (max_body > 0 and length > max_body):
             return None
         return self.rfile.read(length) if length else b""
 

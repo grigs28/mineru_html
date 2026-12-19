@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.55] - 2026-12-19
+
+### ✨ 去掉 MinerU 侧文件大小上限（支持大文件）
+- 50 router `MINERU_ROUTER_MAX_BODY_BYTES` 默认改为 `0`（不限制请求体大小）；nginx `/mineru/` `client_max_body_size 0`（不限制上传）
+- 08 外部结果缓存默认不限制 ZIP 大小（`MINERU_UI_EXTERNAL_ZIP_MAX_BYTES=0`），改为流式下载到临时文件后解压，避免大结果占用内存；仍可通过环境变量配置上限
+- 文档补充：要求 Aster/Agent 链路取消 64MiB 请求、512MiB 响应限制并确认大文件/长任务超时
+
 ## [1.2.54] - 2026-12-19
 
 ### 🛡️ 安全审查修复：符号链接包含与控制器 inflight 状态
