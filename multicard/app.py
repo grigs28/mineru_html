@@ -252,7 +252,7 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     async def _guarded_request_stream(request: Request):
         """客户端请求体流：空闲超时 + 总时限，避免 slowloris 长时间占用卡名额。"""
         idle = max(1.0, float(settings.body_idle_timeout_s))
-        deadline = time.monotonic() + float(settings.forward_timeout_s)
+        deadline = time.monotonic() + max(60.0, float(settings.body_total_timeout_s))
         it = request.stream().__aiter__()
         while True:
             remaining = deadline - time.monotonic()
@@ -290,14 +290,23 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         """file_parse：请求体和 ZIP 响应都流式转发；cleanup 幂等且保证执行（流未消费/取消也清理）。"""
         url, headers = _forward_headers(card, request, path)
         timeout = httpx.Timeout(connect=5.0, read=settings.forward_timeout_s, write=settings.forward_timeout_s, pool=10.0)
-        cleaned = False
+        cleanup_task = None
+        cleanup_done = False
 
         async def _cleanup_once():
-            nonlocal cleaned
-            if cleaned:
+            nonlocal cleanup_task, cleanup_done
+            if cleanup_done:
                 return
-            cleaned = True
-            await cleanup()
+            if cleanup_task is None:
+                cleanup_task = asyncio.create_task(cleanup())
+            try:
+                await asyncio.shield(cleanup_task)
+                cleanup_done = True
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                cleanup_task = None
+                raise
 
         r = None
         try:

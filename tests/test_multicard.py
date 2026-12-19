@@ -1449,3 +1449,57 @@ def test_register_objects_ownership_conflict_and_output_cleanup():
         assert "file_parse_abc" not in service.output_objects
         assert "file_parse_abc" not in service._output_object_urls
     asyncio.run(run())
+
+
+def test_prune_task_objects_only_terminal_and_inactive():
+    service, lease, control, _ = _make_service(center_placement=True, workers=2)
+    service.config.allowed_gpus = (0,)
+    for i in range(3):
+        tid = f"tid-{i}"
+        service.task_objects[tid] = f"obj-{i}"
+        service._object_to_tid[f"obj-{i}"] = tid
+        service._reported_status[tid] = "processing"
+    # 卡上仍有活动任务：不能淘汰
+    service.cards[0].tasks["tid-0"] = "processing"
+    service._reported_status["tid-1"] = "completed"
+    service._reported_status["tid-2"] = "completed"
+    service._prune_task_objects(max_items=2)
+    assert "tid-0" in service.task_objects  # active 不淘汰
+    assert "tid-1" not in service.task_objects  # 已终态且不在卡任务中可淘汰
+    assert "tid-2" in service.task_objects
+
+
+def test_stale_task_reports_failed_once_and_not_overwrite_terminal_pending():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        tid = "tid-vanish"
+        card.tasks[tid] = "processing"
+        card.task_since[tid] = clock["t"]
+        card.task_last_seen[tid] = clock["t"]
+        service.task_objects[tid] = "obj-v"
+        service._object_to_tid["obj-v"] = tid
+        service._reported_status[tid] = "processing"
+        service._report_pending[tid] = "completed"  # 已有终态待上报，不能被 failed 覆盖
+
+        class Resp:
+            def json(self):
+                return []
+
+        async def fake_get(_url):
+            return Resp()
+
+        service.control_client_http_get = fake_get
+        clock["t"] += 10
+        await service._poll_card(0, card)
+        assert service._report_pending.get(tid) == "completed"
+        # 正常无 pending 终态时才上报 failed
+        service._report_pending.pop(tid, None)
+        card.tasks[tid] = "processing"
+        card.task_since[tid] = clock["t"]
+        card.task_last_seen[tid] = clock["t"]
+        clock["t"] += 10
+        await service._poll_card(0, card)
+        assert service._report_pending.get(tid) == "failed"
+    asyncio.run(run())

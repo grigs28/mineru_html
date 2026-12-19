@@ -33,6 +33,7 @@ class CardState:
     lease: Lease | None = None
     tasks: dict[str, str] = field(default_factory=dict)
     task_since: dict[str, float] = field(default_factory=dict)
+    task_last_seen: dict[str, float] = field(default_factory=dict)
     inflight: int = 0
     last_active: float = 0.0
     next_try_at: float = 0.0
@@ -1137,6 +1138,7 @@ class MultiCardService:
                 seen.add(tid)
                 self.task_map[tid] = gpu
                 card.task_since.setdefault(tid, now)
+                card.task_last_seen[tid] = now
                 status = str(task.get("status") or "")
                 if status:
                     previous = card.tasks.get(tid)
@@ -1166,15 +1168,23 @@ class MultiCardService:
             for tid in list(card.tasks.keys()):
                 if tid in seen:
                     continue
-                if card.task_since.get(tid, 0.0) <= stale_before:
+                last_seen = card.task_last_seen.get(tid, card.task_since.get(tid, 0.0))
+                if last_seen <= stale_before:
                     card.tasks.pop(tid, None)
                     card.task_since.pop(tid, None)
+                    card.task_last_seen.pop(tid, None)
                     if self.task_map.get(tid) == gpu:
                         self.task_map.pop(tid, None)
+                    still_active_elsewhere = any(
+                        tid in other.tasks and other.tasks.get(tid) in ACTIVE_TASK_STATUSES
+                        for other in self.cards.values()
+                    )
                     if (
                         self.settings.center_placement
                         and tid in self.task_objects
+                        and not still_active_elsewhere
                         and self._reported_status.get(tid) not in ("completed", "failed", "cancelled")
+                        and self._report_pending.get(tid) not in ("completed", "failed", "cancelled")
                     ):
                         self._report_pending[tid] = "failed"
                         self._drop_after_report.add(tid)
@@ -1403,12 +1413,22 @@ class MultiCardService:
             self.output_objects.pop(top, None)
             self._output_object_urls.pop(top, None)
 
+    def _task_active_anywhere(self, tid: str) -> bool:
+        return any(
+            card.tasks.get(tid) in ACTIVE_TASK_STATUSES for card in self.cards.values()
+        )
+
     def _prune_task_objects(self, max_items: int = 5000) -> None:
-        # 有界保留：超过上限时淘汰最早且不在待上报的任务映射
+        # 有界保留：只淘汰已上报终态且当前无活动任务引用的最早映射
         while len(self.task_objects) > max_items:
             victim = None
             for tid in self.task_objects:
-                if tid not in self._report_pending and tid not in self._drop_after_report:
+                if tid in self._report_pending:
+                    continue
+                if self._task_active_anywhere(tid):
+                    continue
+                terminal = self._reported_status.get(tid) in ("completed", "failed", "cancelled")
+                if terminal or tid in self._drop_after_report:
                     victim = tid
                     break
             if victim is None:
