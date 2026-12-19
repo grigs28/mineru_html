@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.74] - 2026-12-19
+
+### ✨ 停容器/重启后只读查询与 object_id 契约兼容
+- 控制器新增宿主机持久化状态 `MINERU_CTRL_STATE_FILE`（默认 `/var/lib/mineru-controller/state.json`）：任务元数据（filename/size/status/result_path/gpu）与 task/zip/output 对象映射原子落盘，控制器重启自动恢复；`cards.json` 新增 `host_output_dir` 指定宿主机输出挂载目录
+- 容器空闲停止或转发 5xx 时，控制器直接从宿主机状态与输出目录提供只读：`GET /api/task/{id}`（含 `_center` 对象映射）、`GET /api/download_zip`（按 task_id 或中心改写后的 `object_id=<local_id>`，流式临时 ZIP，仅打包该任务顶层目录）、`GET /output/raw/<top>/...`（严格路径/符号链接校验）
+- 兼容中心契约 `object_id=<local_id>` 查询：重启后仍能从持久化 zip/task 映射解析并改写为 `task_id=<local_id>` 转发或本地只读返回
+- 安全加固：只读续命预算与在途阻塞均以真实工作基准 `read_base_active + read_touch_max_s` 为绝对上限（新读 burst 不能重启额度；无基准不续命）；工作请求 acquire/release 只刷新空闲计时不重置基准；仅 POST 进入工作路径（GET 探测不触发租约/加载）；无基准时不使用可变 `last_active` 作为上限
+- 测试覆盖持久化重启恢复、停容器只读详情/ZIP/output 与只读预算上限，全量 233 passed
+
 ## [1.2.73] - 2026-12-19
 
 ### 🛡️ 只读续命限定任务作用域路由

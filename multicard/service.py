@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
@@ -204,6 +205,167 @@ class MultiCardService:
         self._output_reg_seen: set[str] = set()
         self._task_output_top: dict[str, str] = {}
         self._object_lock = asyncio.Lock()
+        # 宿主机持久化：任务元数据 + 对象映射，供停容器/重启后只读查询与下载
+        self.task_records: dict[str, dict] = {}
+        self._state_path: Path | None = Path(settings.state_file) if settings.state_file else None
+        self._state_dirty = False
+        self._state_last_save = 0.0
+        self._load_persisted_state()
+
+    # ── 宿主机持久化 / 停容器只读辅助 ──────────────────────────
+    def _load_persisted_state(self) -> None:
+        path = self._state_path
+        if path is None or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        recs = data.get("task_records")
+        if isinstance(recs, dict):
+            for tid, rec in recs.items():
+                if not isinstance(tid, str) or not isinstance(rec, dict):
+                    continue
+                task = rec.get("task")
+                gpu = rec.get("gpu")
+                if not isinstance(task, dict):
+                    continue
+                if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu not in self.cards:
+                    continue
+                self.task_records[tid] = {"task": dict(task), "gpu": gpu,
+                                          "updated_at": float(rec.get("updated_at") or 0)}
+                self.task_map[tid] = gpu
+        for attr, key in (
+            ("task_objects", "task_objects"),
+            ("_task_object_urls", "task_object_urls"),
+            ("zip_objects", "zip_objects"),
+            ("_zip_object_urls", "zip_object_urls"),
+            ("output_objects", "output_objects"),
+            ("_output_object_urls", "output_object_urls"),
+            ("_task_output_top", "task_output_top"),
+        ):
+            raw = data.get(key)
+            if isinstance(raw, dict):
+                target = getattr(self, attr)
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, str) and k and v:
+                        target[k] = v
+        for tid, oid in self.task_objects.items():
+            self._object_to_tid[oid] = tid
+        for tid, rec in self.task_records.items():
+            st = str((rec.get("task") or {}).get("status") or "")
+            if st:
+                self._reported_status.setdefault(tid, st)
+
+    def _persist_state(self, force: bool = False) -> None:
+        if self._state_path is None:
+            return
+        now = time.monotonic()
+        if not force and (not self._state_dirty or now - self._state_last_save < 1.0):
+            return
+        payload = {
+            "task_records": self.task_records,
+            "task_objects": self.task_objects,
+            "task_object_urls": self._task_object_urls,
+            "zip_objects": self.zip_objects,
+            "zip_object_urls": self._zip_object_urls,
+            "output_objects": self.output_objects,
+            "output_object_urls": self._output_object_urls,
+            "task_output_top": self._task_output_top,
+        }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(self._state_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._state_path)
+            self._state_dirty = False
+            self._state_last_save = now
+        except Exception:
+            pass
+
+    def task_record(self, tid: str) -> dict | None:
+        rec = self.task_records.get(tid)
+        if not isinstance(rec, dict):
+            return None
+        task = rec.get("task")
+        return dict(task) if isinstance(task, dict) else None
+
+    def _task_top_rel(self, tid: str) -> str:
+        task = self.task_record(tid) or {}
+        rel = str(task.get("result_path") or "").replace("\\", "/").strip()
+        for prefix in ("./output/", "/app/output/", "output/", "/output/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+        rel = rel.strip("/")
+        if not rel:
+            return ""
+        top = rel.split("/", 1)[0]
+        if not top or top in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", top):
+            return ""
+        return top
+
+    def task_top_dir(self, tid: str) -> Path | None:
+        rec = self.task_records.get(tid)
+        if not isinstance(rec, dict):
+            return None
+        card = self.cards.get(rec.get("gpu"))
+        if card is None or not card.spec.host_output_dir:
+            return None
+        top = self._task_top_rel(tid)
+        if not top:
+            return None
+        try:
+            root = Path(card.spec.host_output_dir).resolve()
+            target = (root / top).resolve()
+            target.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        return target if target.exists() else None
+
+    def task_output_root(self, tid: str) -> Path | None:
+        rec = self.task_records.get(tid)
+        if not isinstance(rec, dict):
+            return None
+        card = self.cards.get(rec.get("gpu"))
+        if card is None or not card.spec.host_output_dir:
+            return None
+        try:
+            return Path(card.spec.host_output_dir).resolve()
+        except OSError:
+            return None
+
+    def output_top_known(self, top: str) -> bool:
+        if not top:
+            return False
+        if top in self._task_output_top.values():
+            return True
+        for tid in self.task_records:
+            if self._task_top_rel(tid) == top:
+                return True
+        return False
+
+    def _prune_task_records_locked(self) -> None:
+        max_records = max(100, int(self.settings.max_task_records))
+        while len(self.task_records) > max_records:
+            victim = None
+            for tid, rec in self.task_records.items():
+                if tid in self._report_pending:
+                    continue
+                if self._task_active_anywhere(tid):
+                    continue
+                st = str((rec.get("task") or {}).get("status") or "")
+                if st in ("completed", "failed") or tid in self._drop_after_report:
+                    victim = tid
+                    break
+            if victim is None:
+                break
+            self.task_records.pop(victim, None)
+            self.task_map.pop(victim, None)
+            self._forget_task_objects(victim)
+            self._state_dirty = True
 
     # ── 生命周期 ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -614,7 +776,7 @@ class MultiCardService:
                             card = my_loading
                             card.reserved_by = None
                             card.inflight += 1
-                            self._mark_work_active(card)
+                            self._touch_active(card)
                             assigned = True
                             return card
                         else:
@@ -630,7 +792,7 @@ class MultiCardService:
                             if ready_existing:
                                 card = min(ready_existing, key=lambda c: (c.busy, c.spec.gpu))
                                 card.inflight += 1
-                                self._mark_work_active(card)
+                                self._touch_active(card)
                                 assigned = True
                                 return card
                         spare = [
@@ -641,7 +803,7 @@ class MultiCardService:
                         if spare:
                             card = min(spare, key=lambda c: (c.busy, c.spec.gpu))
                             card.inflight += 1
-                            self._mark_work_active(card)
+                            self._touch_active(card)
                             assigned = True
                             return card
                         now = self._clock()
@@ -679,7 +841,7 @@ class MultiCardService:
                             if ready and not loading:
                                 card = min(ready, key=lambda c: (c.busy, c.spec.gpu))
                                 card.inflight += 1
-                                self._mark_work_active(card)
+                                self._touch_active(card)
                                 assigned = True
                                 return card
                 if time.monotonic() >= deadline:
@@ -698,7 +860,7 @@ class MultiCardService:
                 return
             card.inflight = max(0, card.inflight - 1)
             if card.busy == 0:
-                self._mark_work_active(card)
+                self._touch_active(card)
 
     async def register_tasks(self, gpu: int, task_ids: list[str]) -> None:
         async with self._lock:
@@ -711,7 +873,14 @@ class MultiCardService:
                     self.task_map[tid] = gpu
                     card.tasks[tid] = "pending"
                     card.task_since[tid] = now
+                    if tid not in self.task_records:
+                        self.task_records[tid] = {
+                            "task": {"task_id": tid, "status": "pending", "result_path": None},
+                            "gpu": gpu, "updated_at": now,
+                        }
+                        self._state_dirty = True
             self._mark_work_active(card, now)
+        self._persist_state(force=True)
 
     def card_for_task(self, task_id: str) -> CardState | None:
         gpu = self.task_map.get(task_id)
@@ -1140,6 +1309,7 @@ class MultiCardService:
             return
         now = self._clock()
         stale_before = now - max(3.0, self.settings.task_poll_s * 3)
+        force_persist = False
         async with self._lock:
             was_busy = card.busy
             seen: set[str] = set()
@@ -1153,6 +1323,16 @@ class MultiCardService:
                 self.task_map[tid] = gpu
                 card.task_since.setdefault(tid, now)
                 card.task_last_seen[tid] = now
+                rec_task = dict(task)
+                prev_rec = self.task_records.get(tid)
+                prev_task = prev_rec.get("task") if isinstance(prev_rec, dict) else None
+                if prev_task != rec_task:
+                    self.task_records[tid] = {"task": rec_task, "gpu": gpu, "updated_at": now}
+                    self._state_dirty = True
+                    if str(rec_task.get("status") or "") in ("completed", "failed") and (
+                        not isinstance(prev_task, dict) or prev_task.get("status") != rec_task.get("status")
+                    ):
+                        force_persist = True
                 status = str(task.get("status") or "")
                 if status:
                     previous = card.tasks.get(tid)
@@ -1187,12 +1367,31 @@ class MultiCardService:
                     card.tasks.pop(tid, None)
                     card.task_since.pop(tid, None)
                     card.task_last_seen.pop(tid, None)
-                    if self.task_map.get(tid) == gpu:
-                        self.task_map.pop(tid, None)
                     still_active_elsewhere = any(
                         tid in other.tasks and other.tasks.get(tid) in ACTIVE_TASK_STATUSES
                         for other in self.cards.values()
                     )
+                    rec = self.task_records.get(tid)
+                    rec_task = rec.get("task") if isinstance(rec, dict) else None
+                    has_details = isinstance(rec_task, dict) and bool(
+                        rec_task.get("filename") or rec_task.get("result_path")
+                    )
+                    if isinstance(rec, dict) and has_details:
+                        if str(rec_task.get("status") or "") in ACTIVE_TASK_STATUSES and not still_active_elsewhere:
+                            rec_task = dict(rec_task)
+                            rec_task["status"] = "failed"
+                            rec_task["message"] = rec_task.get("message") or "任务中断"
+                            rec["task"] = rec_task
+                            rec["updated_at"] = now
+                            self._state_dirty = True
+                            force_persist = True
+                    else:
+                        # 无真实任务详情（仅上传占位/已删）：清占位与映射；有详情的记录保留供停容器只读
+                        if isinstance(rec, dict):
+                            self.task_records.pop(tid, None)
+                            self._state_dirty = True
+                        if self.task_map.get(tid) == gpu:
+                            self.task_map.pop(tid, None)
                     if (
                         self.settings.center_placement
                         and tid in self.task_objects
@@ -1202,10 +1401,12 @@ class MultiCardService:
                     ):
                         self._report_pending[tid] = "failed"
                         self._drop_after_report.add(tid)
+            self._prune_task_records_locked()
             if card.busy > 0:
                 self._mark_work_active(card, now)
             elif was_busy > 0:
                 self._mark_work_active(card, now)
+        self._persist_state(force=force_persist)
 
     async def control_client_http_get(self, url: str) -> httpx.Response:
         """任务轮询用的 GET（独立于 /control 客户端）。"""
@@ -1372,18 +1573,29 @@ class MultiCardService:
 
     # ── 只读请求在途/对象映射辅助 ─────────────────────────────
     def _mark_work_active(self, card: CardState, now: float | None = None) -> None:
-        """真实工作/队列活跃：刷新空闲计时并重置只读续命上限基准。"""
+        """确认真实工作/任务活跃：刷新空闲计时并重置只读续命上限基准。"""
         ts = self._clock() if now is None else now
         card.last_active = ts
         card.read_base_active = ts
 
+    def _touch_active(self, card: CardState, now: float | None = None) -> None:
+        """工作请求占用/释放只刷新空闲计时，不重置只读续命上限基准。"""
+        card.last_active = self._clock() if now is None else now
+
     def _read_block_active(self, card: CardState, now: float) -> bool:
-        """只读在途是否仍阻止卸载；单次/连续读最长推迟 read_hold_max_s，避免无限占卡。"""
+        """只读在途是否仍阻止卸载：同时受单次 read_hold_max_s 与基准+read_touch_max_s 上限约束。"""
         if card.read_refs <= 0:
             return False
-        if card.read_hold_started <= 0:
-            return True
-        return (now - card.read_hold_started) < max(1.0, float(self.settings.read_hold_max_s))
+        base = card.read_base_active
+        if base <= 0:
+            return False
+        max_touch = max(0.0, float(self.settings.read_touch_max_s))
+        if max_touch <= 0 or (now - base) >= max_touch:
+            return False
+        started = card.read_hold_started
+        if started <= 0:
+            return False
+        return (now - started) < max(1.0, float(self.settings.read_hold_max_s))
 
     async def begin_read(self, gpu: int) -> None:
         async with self._lock:
@@ -1401,12 +1613,13 @@ class MultiCardService:
                 if card.read_refs == 0:
                     card.read_hold_started = 0.0
                 if touch:
-                    now = self._clock()
-                    base = card.read_base_active if card.read_base_active > 0 else card.last_active
-                    cap = base + max(0.0, float(self.settings.read_touch_max_s))
-                    candidate = min(now, cap)
-                    if candidate > card.last_active:
-                        card.last_active = candidate
+                    base = card.read_base_active
+                    if base > 0:
+                        now = self._clock()
+                        cap = base + max(0.0, float(self.settings.read_touch_max_s))
+                        candidate = min(now, cap)
+                        if candidate > card.last_active:
+                            card.last_active = candidate
 
     async def resolve_object_reference(self, value: str) -> str | None:
         """中心重写后的对象定位值 → 本地任务 ID（支持全局 obj_ 或 zip local_id/top）。"""
@@ -1416,8 +1629,13 @@ class MultiCardService:
             for mapping in (self.task_objects, self.zip_objects):
                 if value in mapping:
                     return value
+            if value in self.task_records:
+                return value
             for tid, top in self._task_output_top.items():
                 if value == top or self.output_objects.get(top) == value:
+                    return tid
+            for tid in self.task_records:
+                if self._task_top_rel(tid) == value:
                     return tid
         return await self.task_for_object_id(value)
 
@@ -1465,6 +1683,9 @@ class MultiCardService:
             for tid, v in self._task_output_top.items():
                 if v == top:
                     return tid
+            for tid in self.task_records:
+                if self._task_top_rel(tid) == top:
+                    return tid
         return None
 
     # ── 中心 placement / 心跳 / 对象注册 ───────────────────────
@@ -1510,6 +1731,7 @@ class MultiCardService:
                     "local_id": tid, "object_id": t_oid, "url": t_url,
                     "zip_object_id": z_oid, "zip_url": z_url,
                 })
+        self._persist_state(force=True)
         return mapped
 
     def _forget_task_objects(self, tid: str) -> None:
@@ -1525,6 +1747,7 @@ class MultiCardService:
         self._drop_after_report.discard(tid)
         self._output_reg_seen.discard(tid)
         self._output_reg_pending = [x for x in self._output_reg_pending if x.get("tid") != tid]
+        self._state_dirty = True
         top = self._task_output_top.pop(tid, None)
         if top and not any(v == top for v in self._task_output_top.values()) and not any(
             x.get("top") == top for x in self._output_reg_pending
@@ -1623,11 +1846,14 @@ class MultiCardService:
                         self.output_objects[top] = str(r_obj["object_id"])
                         self._output_object_urls[top] = str(r_obj.get("url") or "")
                         self._task_output_top[tid] = top
+                        self._state_dirty = True
+                        self._persist_state(force=True)
 
     async def _report_loop(self) -> None:
         while not self._shutdown.is_set():
             try:
                 await self._flush_reports_and_objects()
+                self._persist_state()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -1873,7 +2099,7 @@ class MultiCardService:
                             card.reserved_by = None
                             card.inflight += 1
                             card.placement_refs += 1
-                            self._mark_work_active(card)
+                            self._touch_active(card)
                             assigned = True
                             return card
                         if card.model_state in ("idle", "loaded_hot", "error"):
@@ -1885,7 +2111,7 @@ class MultiCardService:
                         if card.model_state == "ready" and card.lease is not None:
                             card.inflight += 1
                             card.placement_refs += 1
-                            self._mark_work_active(card)
+                            self._touch_active(card)
                             assigned = True
                             return card
                         if (
@@ -1926,7 +2152,7 @@ class MultiCardService:
                 return
             card.placement_refs = max(0, card.placement_refs - 1)
             if card.placement_refs == 0 and card.busy == 0:
-                self._mark_work_active(card)
+                self._touch_active(card)
 
     # ── 状态输出 ────────────────────────────────────────────────
     def health(self) -> dict[str, Any]:

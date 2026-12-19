@@ -16,6 +16,7 @@ class CardSpec:
     control_url: str
     control_token: str
     container: str = ""
+    host_output_dir: str = ""  # 宿主机挂载的引擎 /app/output 目录（停容器后只读服务用）
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,8 @@ class Settings:
     forward_timeout_s: float = 3600.0
     task_poll_s: float = 1.0
     retry_backoff_s: float = 2.0
+    state_file: str = ""
+    max_task_records: int = 10000
     status_token: str = ""
 
     @classmethod
@@ -109,6 +112,8 @@ class Settings:
             forward_timeout_s=float(os.getenv("MINERU_CTRL_FORWARD_TIMEOUT_S", "3600")),
             task_poll_s=float(os.getenv("MINERU_CTRL_TASK_POLL_S", "1.0")),
             retry_backoff_s=float(os.getenv("MINERU_CTRL_RETRY_BACKOFF_S", "2.0")),
+            state_file=os.getenv("MINERU_CTRL_STATE_FILE", "/var/lib/mineru-controller/state.json").strip(),
+            max_task_records=max(100, int(os.getenv("MINERU_CTRL_MAX_TASK_RECORDS", "10000"))),
             status_token=os.getenv("MINERU_CTRL_TOKEN", "").strip(),
         )
 
@@ -147,9 +152,13 @@ def load_cards(path: str | Path) -> dict[int, CardSpec]:
         container = str(value.get("container") or "").strip()
         if container and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", container):
             raise ValueError(f"cards[{key}].container 非法")
+        host_output_dir = str(value.get("host_output_dir") or "").strip().rstrip("/")
+        if host_output_dir and not host_output_dir.startswith("/"):
+            raise ValueError(f"cards[{key}].host_output_dir 必须是绝对路径")
         cards[gpu] = CardSpec(
             gpu=gpu, api_url=api_url, control_url=control_url,
             control_token=token, container=container,
+            host_output_dir=host_output_dir,
         )
     if not cards:
         raise ValueError("cards.json 至少需要一张卡")

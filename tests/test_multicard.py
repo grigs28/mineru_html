@@ -1519,6 +1519,8 @@ def test_center_task_links_and_read_refs_hold_unload():
         card.model_state = "ready"
         card.lease = Lease(gpu=0, lease_id="L0", epoch=3, expires_at=10**12, ttl_s=900, group_id="grp-x")
         card.read_refs = 1
+        card.read_base_active = clock["t"]
+        card.read_hold_started = clock["t"]
         clock["t"] += 100
         assert await service._unload_and_release(card) is False
         assert card.model_state == "ready"
@@ -1681,4 +1683,138 @@ def test_query_task_id_on_arbitrary_path_does_not_touch_idle_timer():
                 assert card.last_active == clock["t"]
         finally:
             await proxy_client.aclose()
+    asyncio.run(run())
+
+
+def test_persisted_state_and_static_reads_after_container_stop(tmp_path):
+    import io
+    import zipfile
+    import httpx
+    from fastapi.testclient import TestClient
+    from multicard.app import create_app
+
+    async def run():
+        host = tmp_path / "host_out"
+        top = "file_parse_abc"
+        result_dir = host / top / "doc" / "vlm"
+        (result_dir / "source").mkdir(parents=True)
+        (result_dir / "doc.md").write_text("# persisted", encoding="utf-8")
+        (result_dir / "source" / "x.pdf").write_bytes(b"%PDF-1.4")
+        spec = CardSpec(gpu=0, api_url="http://127.0.0.1:27860", control_url="http://127.0.0.1:27861",
+                        control_token="tok", container="mineru-web-0", host_output_dir=str(host))
+        state_file = tmp_path / "state.json"
+        settings = _settings(center_placement=True, workers=2, state_file=str(state_file))
+        config = FakeConfig(allowed=(0,), server_id="srv-70")
+        lease = FakeLeaseClient()
+        control = FakeControl()
+        clock = {"t": 1000.0}
+        service = MultiCardService({0: spec}, settings, config, lease, control, clock=lambda: clock["t"])
+        service.config.allowed_gpus = (0,)
+        await service.register_placement_objects("plc_1", ["tid-1"])
+
+        class Resp:
+            def json(self):
+                return [{
+                    "task_id": "tid-1", "filename": "x.pdf", "size": 10,
+                    "status": "completed", "result_path": f"./output/{top}/doc/vlm",
+                }]
+
+        async def fake_get(_url):
+            return Resp()
+
+        service.control_client_http_get = fake_get
+        await service._poll_card(0, service.cards[0])
+        await service._flush_reports_and_objects()
+        assert state_file.is_file()
+        assert "tid-1" in service.task_records
+
+        # 模拟控制器重启：从宿主机状态文件恢复任务索引与对象映射
+        service2 = MultiCardService({0: spec}, settings, config, lease, control, clock=lambda: clock["t"])
+        assert service2.task_record("tid-1")["filename"] == "x.pdf"
+        assert service2.task_map["tid-1"] == 0
+        assert service2.zip_objects["tid-1"] == "obj_tid-1"
+        assert service2.output_objects[top] == f"obj_{top}"
+        assert await service2.resolve_object_reference("tid-1") == "tid-1"
+        assert await service2.resolve_object_reference("obj_tid-1") == "tid-1"
+        assert await service2.task_for_output_top(top) == "tid-1"
+        links = await service2.center_task_links("tid-1")
+        assert links["zip_object_id"] == "obj_tid-1"
+        assert links["output_object_id"] == f"obj_{top}"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"容器已停，不应访问引擎: {request.url}")
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service2, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.get("/api/task/tid-1")
+                assert r.status_code == 200
+                detail = r.json()
+                assert detail["_center"]["zip_object_id"] == "obj_tid-1"
+                assert detail["filename"] == "x.pdf"
+
+                r = await client.get("/api/download_zip?object_id=tid-1")
+                assert r.status_code == 200 and r.headers["content-type"].startswith("application/zip")
+                with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                    assert f"{top}/doc/vlm/doc.md" in zf.namelist()
+                    assert f"{top}/doc/vlm/source/x.pdf" in zf.namelist()
+
+                r = await client.get(f"/output/raw/{top}/doc/vlm/doc.md")
+                assert r.status_code == 200 and r.text == "# persisted"
+                # 未登记/越界路径不能读
+                r = await client.get("/output/raw/other_top/secret.txt")
+                assert r.status_code in (400, 404, 502, 503)
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())
+
+
+def test_read_hold_and_touch_use_absolute_baseline():
+    import dataclasses
+
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        service.settings = dataclasses.replace(
+            service.settings, read_touch_max_s=10.0, read_hold_max_s=300.0
+        )
+        card = service.cards[0]
+        # 没有真实工作基准时，只读不能延长 last_active
+        card.last_active = 100.0
+        card.read_base_active = 0.0
+        clock["t"] = 200.0
+        await service.begin_read(0)
+        await service.end_read(0, touch=True)
+        assert card.last_active == 100.0
+        assert service._read_block_active(card, clock["t"]) is False
+
+        # 基准+续命预算耗尽后，新 burst 的 read_refs 也不能继续阻止卸载
+        card.read_base_active = 100.0
+        card.last_active = 100.0
+        clock["t"] = 115.0
+        await service.begin_read(0)
+        assert service._read_block_active(card, clock["t"]) is False
+        await service.end_read(0, touch=True)
+        assert card.last_active == 110.0  # 最多推到基准+预算，不再继续增长
+        clock["t"] = 130.0
+        await service.begin_read(0)
+        await service.end_read(0, touch=True)
+        assert card.last_active == 110.0
+
+        # 预算内只读可续命，但 acquisition/release 的 _touch_active 不重置基准
+        card.read_base_active = 100.0
+        card.last_active = 100.0
+        clock["t"] = 105.0
+        await service.begin_read(0)
+        assert service._read_block_active(card, clock["t"]) is True
+        await service.end_read(0, touch=True)
+        assert card.last_active == 105.0
+        clock["t"] = 106.0
+        service._touch_active(card, clock["t"])
+        assert card.read_base_active == 100.0
+        assert card.last_active == 106.0
+        clock["t"] = 115.0
+        await service.begin_read(0)
+        assert service._read_block_active(card, clock["t"]) is False
+        await service.end_read(0, touch=False)
     asyncio.run(run())

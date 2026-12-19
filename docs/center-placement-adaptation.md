@@ -9,7 +9,7 @@
 - 08 已实现中心模式代码（默认 `MINERU_UI_CENTER_MODE=0`），待切换窗口开启。
 - 专用 Aster API Key `mineru-ui-08`（role=user）已创建，文件 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600），08 运行时注入，不进仓库/镜像/日志。
 
-## 控制器（70/71，v1.2.73 起）
+## 控制器（70/71，v1.2.74 起）
 - 中心模式工作链路：模型级心跳（`models[]` 每卡一行，`workers=2`、`mem_budget_mb=0`、`grp-...`、物理 `actual_gpus`）→ Aster placement/adopt 共享组租约（引用计数）→ 指定卡排队（每卡 2）→ 空闲 15s 停容器、核验显存后整组 release。
 - 对象注册：`/api/upload_with_progress` 响应前注册 `task + zip` 并把 `task_ids` 替换为全局 `obj_...`（附 `zip_ids`/`zip_urls`）；任务完成注册 `output` 并 `objects/report` 状态。
 - v1.2.68 新增：
@@ -17,6 +17,7 @@
   - 兼容中心重写后的查询参数：`/api/download_zip?object_id=<local_id>` 解析后改写为 `task_id=<local_id>` 再转发引擎（未知/冲突对象 400，禁止引擎无参全量打包）；`/output/raw/<top>/...` 可通过已注册 output 映射定位任务。
   - 转发引擎前剥离 `Authorization`/`X-Api-Key`/Cookie/apikey 等用户凭据。
   - 任务只读请求（详情/结果/源文件/ZIP/asset）在途引用计数 `read_refs`：期间不触发空闲卸载/退租，避免大文件下载中途容器被停；读结束刷新空闲计时重新给 15s 宽限；最长推迟 `MINERU_CTRL_READ_HOLD_MAX_S`（默认 300s）；连续只读最多把空闲计时延长 `MINERU_CTRL_READ_TOUCH_MAX_S`（默认 120s，自最近真实工作算起），避免被只读请求无限占卡。
+- 宿主机持久化只读（v1.2.74）：`MINERU_CTRL_STATE_FILE`（默认 `/var/lib/mineru-controller/state.json`）保存任务元数据与 task/zip/output 对象映射；`cards.json` 的 `host_output_dir` 指向宿主机 `/app/output` 挂载。容器空闲停止/重启后，控制器仍可只读返回 `/api/task/{id}`（含 `_center`）、`/api/download_zip`（支持 `task_id=<local>` 及中心改写后的 `object_id=<local>`）、`/output/raw/<top>/...`，不启动 GPU 容器。
 - 切换配置：
 ```dotenv
 MINERU_CTRL_CENTER_PLACEMENT=1

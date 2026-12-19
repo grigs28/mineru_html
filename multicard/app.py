@@ -4,15 +4,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
+import os
 import re
 import secrets
+import tempfile
 import time
+import zipfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from . import __version__
@@ -367,6 +372,97 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             await _cleanup_once()
             raise
 
+    def _build_zip_from_dir(top_dir: Path, top: str) -> str | None:
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="mineru-static-", suffix=".zip")
+            os.close(fd)
+            base = top_dir.resolve()
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                if base.is_file():
+                    zf.write(base, top)
+                else:
+                    for item in sorted(base.rglob("*")):
+                        if not item.is_file() or item.is_symlink():
+                            continue
+                        try:
+                            resolved = item.resolve()
+                            resolved.relative_to(base)
+                        except (OSError, ValueError):
+                            continue
+                        zf.write(resolved, f"{top}/{item.relative_to(base).as_posix()}")
+            return tmp_path
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            return None
+
+    def _safe_host_output_file(card: CardState, path: str) -> Path | None:
+        host = card.spec.host_output_dir
+        if not host or not path.startswith("/output/raw/"):
+            return None
+        raw = unquote(path[len("/output/raw/"):])
+        parts = raw.split("/")
+        if len(parts) < 2 or any(p in ("", ".", "..") or "\\" in p for p in parts):
+            return None
+        if not service.output_top_known(parts[0]):
+            return None
+        try:
+            root = Path(host).resolve()
+            raw_target = root.joinpath(*parts)
+            target = raw_target.resolve()
+            target.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        if raw_target.is_symlink() or not target.is_file():
+            return None
+        return target
+
+    async def _local_zip_response(task_id: str) -> Response | None:
+        top_dir = service.task_top_dir(task_id)
+        top = service._task_top_rel(task_id)
+        if top_dir is None or not top:
+            return None
+        tmp_path = await asyncio.to_thread(_build_zip_from_dir, top_dir, top)
+        if not tmp_path:
+            return None
+        return FileResponse(
+            tmp_path,
+            media_type="application/zip",
+            filename=f"{task_id}.zip",
+            background=BackgroundTask(lambda p=tmp_path: os.path.exists(p) and os.unlink(p)),
+        )
+
+    async def _local_static_read(card: CardState, task_id: str, path: str, request: Request) -> Response | None:
+        """容器停止/重启后从宿主机任务索引 + 输出目录提供只读查询与下载。"""
+        if request.method not in ("GET", "HEAD"):
+            return None
+        rec = service.task_record(task_id)
+        if rec is None:
+            return None
+        if TASK_DETAIL_PATH_RE.match(path):
+            data = dict(rec)
+            data["task_id"] = task_id
+            links = await service.center_task_links(task_id)
+            if links:
+                data["_center"] = links
+            return JSONResponse(content=data, status_code=200)
+        if path == "/api/download_zip":
+            return await _local_zip_response(task_id)
+        m_dl = TASK_PATH_RE.match(path)
+        if path.endswith("/download") and m_dl and unquote(m_dl.group(1)) == task_id:
+            return await _local_zip_response(task_id)
+        if path.startswith("/output/raw/"):
+            target = _safe_host_output_file(card, path)
+            if target is None:
+                return None
+            media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            return FileResponse(
+                str(target), media_type=media_type,
+                headers={"Content-Disposition": "inline", "X-Content-Type-Options": "nosniff"},
+            )
+        return None
+
     async def _forward_task_read(card: CardState, request: Request, path: str, body: bytes,
                                  query: str | None = None, allow_touch: bool = False) -> Response:
         """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。
@@ -462,7 +558,7 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             body = await request.body()
 
         # 1) 触发工作的路径：选卡/租约/加载后转发
-        if path in WORK_PATHS:
+        if path in WORK_PATHS and request.method == "POST":
             if not service.cards:
                 return JSONResponse({"error": "no_cards_configured"}, status_code=503)
             placed = bool(settings.center_placement)
@@ -565,6 +661,11 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             card = await _resolve_task_card(task_id)
             if card is not None:
                 if request.method in ("GET", "HEAD"):
+                    # 卡容器空闲停止时直接从宿主机持久状态/输出目录只读返回
+                    if card.model_state == "idle":
+                        local = await _local_static_read(card, task_id, path, request)
+                        if local is not None:
+                            return local
                     # 只允许真正任务作用域路由刷新空闲计时（query 注入 task_id 的任意路径不算）
                     path_task_id: str | None = None
                     m_path = TASK_PATH_RE.match(path) or TASK_ID_PATH_RE.match(path)
@@ -589,6 +690,10 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                     resp = await _forward_task_read(
                         card, request, path, body, query=query_override, allow_touch=owned
                     )
+                    if resp.status_code in (502, 503, 504):
+                        local = await _local_static_read(card, task_id, path, request)
+                        if local is not None:
+                            return local
                 else:
                     resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query_override)
                 m_detail = TASK_DETAIL_PATH_RE.match(path)
