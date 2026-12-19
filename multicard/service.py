@@ -43,6 +43,7 @@ class CardState:
     tick_task: asyncio.Task | None = None
     reserved_by: object | None = None
     placement_refs: int = 0
+    yield_requested: bool = False
 
     @property
     def active_tasks(self) -> int:
@@ -73,6 +74,7 @@ class CardState:
             "queued_tasks": self.queued_tasks,
             "inflight": self.inflight,
             "placement_refs": self.placement_refs,
+            "yield_requested": self.yield_requested,
             "lease": bool(lease),
             "lease_id": lease.lease_id if lease else None,
             "lease_epoch": lease.epoch if lease else None,
@@ -748,8 +750,16 @@ class MultiCardService:
                     ):
                         card.model_state = fallback_state
                         card.last_error = "lease_mismatch"
-                        return
-                    card.lease = acquired
+                        mismatch_acquired = acquired
+                    else:
+                        card.lease = acquired
+                        mismatch_acquired = None
+                if mismatch_acquired is not None:
+                    try:
+                        await self.lease_client.release(mismatch_acquired)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
                 if self.cleaner is not None and self.settings.cleanup_enabled:
                     try:
                         clean = await self.cleaner.clean(card.spec.gpu)
@@ -850,6 +860,7 @@ class MultiCardService:
                     card.model_state = "idle"
                     if released:
                         card.lease = None
+                        card.yield_requested = False
                         card.last_error = None
                     else:
                         card.last_error = "lease_release_failed"
@@ -908,6 +919,8 @@ class MultiCardService:
                 async with self._lock:
                     card.model_state = "idle"
                     card.lease = None if released else lease
+                    if released:
+                        card.yield_requested = False
                     card.next_try_at = 0.0
                     card.last_error = None if released else "lease_release_failed"
                     if not released:
@@ -1185,7 +1198,9 @@ class MultiCardService:
                     card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
                 return
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
-            if disallowed or (
+            if disallowed or card.yield_requested:
+                await self._unload_model_only(card, force=True)
+            elif (
                 self.settings.auto_unload
                 and now - card.last_active >= self.settings.idle_grace_s
             ):
@@ -1230,7 +1245,9 @@ class MultiCardService:
             return
         if card.model_state == "ready" and lease is not None and card.busy == 0 and card.placement_refs == 0:
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
-            if disallowed or (
+            if disallowed or card.yield_requested:
+                await self._unload_and_release(card, force=True)
+            elif (
                 self.settings.auto_unload
                 and now - card.last_active >= self.settings.idle_grace_s
             ):
@@ -1346,10 +1363,37 @@ class MultiCardService:
             })
         return models
 
+    async def _handle_yield_leases(self, items) -> None:
+        """处理中心 yield_leases：停止新 placement，等在途/引用归零后释放该租约。"""
+        if not isinstance(items, list) or not items:
+            return
+        async with self._lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                lid = str(item.get("lease_id") or "")
+                gid = str(item.get("group_id") or "")
+                epoch = item.get("epoch")
+                gpus = item.get("gpus") if isinstance(item.get("gpus"), list) else []
+                for card in self.cards.values():
+                    lease = card.lease
+                    if lease is None:
+                        continue
+                    by_id = bool(lid) and lease.lease_id == lid and (
+                        epoch is None or lease.epoch == epoch
+                    )
+                    by_group = (
+                        not by_id and bool(gid) and lease.group_id == gid
+                        and (not gpus or card.spec.gpu in gpus)
+                    )
+                    if by_id or by_group:
+                        card.yield_requested = True
+
     async def _heartbeat_loop(self) -> None:
         while not self._shutdown.is_set():
             try:
-                await self.lease_client.heartbeat(self.settings.domain, self.heartbeat_models())
+                data = await self.lease_client.heartbeat(self.settings.domain, self.heartbeat_models())
+                await self._handle_yield_leases(data.get("yield_leases") if isinstance(data, dict) else None)
                 async with self._lock:
                     self._heartbeat_error = None
             except asyncio.CancelledError:
@@ -1375,6 +1419,8 @@ class MultiCardService:
         )
         card = self.cards[req.gpu]
         async with self._lock:
+            if card.yield_requested:
+                raise PlacementRejected(503, req.placement_id, "yielding")
             if card.busy >= self.settings.max_queue_per_card:
                 raise PlacementRejected(429, req.placement_id, "queue_full")
         try:
@@ -1402,6 +1448,29 @@ class MultiCardService:
         )
         if not adopted.lease_id or isinstance(adopted.epoch, bool) or not isinstance(adopted.epoch, (int, str)):
             raise ServiceError("adopt_response_invalid", 503)
+
+        # 安装 adopted 租约：只安装一次；后续若被 tick/fail 清理则视为租约丢失，不再重装
+        installed = False
+        mismatch = False
+        lease_obj: Lease | None = None
+        async with self._lock:
+            if card.lease is None:
+                card.lease = adopted
+                card.yield_requested = False
+                installed = True
+                lease_obj = adopted
+            elif card.lease.lease_id == adopted.lease_id and card.lease.epoch == adopted.epoch:
+                lease_obj = card.lease
+            else:
+                mismatch = True
+        if mismatch:
+            # adopt 返回了与本地既有租约不同的 lease/epoch：不覆盖，尽力归还未安装的新租约
+            try:
+                await self.lease_client.release(adopted)
+            except Exception:  # noqa: BLE001
+                pass
+            raise ServiceError("lease_mismatch", 503)
+
         token = object()
         deadline = time.monotonic() + self.settings.work_wait_s
         self.waiting += 1
@@ -1410,13 +1479,42 @@ class MultiCardService:
         self._waiter_since[wait_seq] = self._clock()
         my_loading: CardState | None = None
         assigned = False
+
+        async def _release_if_unused():
+            if not installed or lease_obj is None:
+                return
+            do_release = False
+            async with self._lock:
+                if (
+                    card.lease is lease_obj
+                    and card.placement_refs == 0
+                    and card.busy == 0
+                    and card.model_state == "idle"
+                    and (card.activation_task is None or card.activation_task.done())
+                ):
+                    card.lease = None
+                    do_release = True
+            if do_release:
+                try:
+                    await self.lease_client.release(lease_obj)
+                except LeaseLost:
+                    pass
+                except Exception:  # noqa: BLE001
+                    async with self._lock:
+                        if card.lease is None:
+                            card.lease = lease_obj
+                            card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+
         try:
             while True:
                 async with self._lock:
-                    if card.lease is None:
-                        card.lease = adopted
-                    elif card.lease.lease_id != adopted.lease_id or card.lease.epoch != adopted.epoch:
-                        raise AdoptError(None, "lease_mismatch")
+                    if (
+                        card.lease is None
+                        or card.lease.lease_id != adopted.lease_id
+                        or card.lease.epoch != adopted.epoch
+                    ):
+                        # 租约已被并发 fail/tick 路径清理或替换：不得再用旧租约激活
+                        raise ServiceError("lease_lost", 503)
                     if my_loading is not None:
                         if card.model_state == "ready" and card.lease is not None:
                             card.reserved_by = None
@@ -1454,6 +1552,14 @@ class MultiCardService:
                 if time.monotonic() >= deadline:
                     raise ServiceError("work_wait_timeout", 504)
                 await asyncio.sleep(0.1)
+        except BaseException:
+            if not assigned and my_loading is not None and my_loading.reserved_by is token:
+                async with self._lock:
+                    if my_loading.reserved_by is token:
+                        my_loading.reserved_by = None
+            if not assigned:
+                await _release_if_unused()
+            raise
         finally:
             if not assigned and my_loading is not None and my_loading.reserved_by is token:
                 my_loading.reserved_by = None

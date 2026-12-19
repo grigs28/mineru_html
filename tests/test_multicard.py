@@ -1344,3 +1344,46 @@ def test_controller_app_center_placement_adopt_and_strip_headers():
             r = await client.post("/api/upload_with_progress", content=b"x", headers=bad)
             assert r.status_code == 400 and r.json()["error"] == "not_admitted"
     asyncio.run(run())
+
+
+def test_yield_leases_blocks_new_admission_and_releases_when_idle():
+    async def run():
+        from multicard.placement import PlacementRejected
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2, idle_grace_s=15
+        )
+        service.config.allowed_gpus = (0,)
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_y1"))
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
+        # 中心 yield 当前租约：停止新接单
+        await service._handle_yield_leases([{"lease_id": "L-adopt", "epoch": 7, "group_id": card.lease.group_id, "gpus": [0]}])
+        assert card.yield_requested is True
+        with pytest.raises(PlacementRejected) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_y2"))
+        assert ei.value.status_code == 503 and ei.value.reason == "yielding"
+        assert lease.adopt_calls and len(lease.adopt_calls) == 1
+        # 引用/任务归零后不等 15 秒立即卸载+退租，并清除 yield 标记
+        await service.tick_once()
+        assert control.unloads == [0] and lease.released == [0]
+        assert card.model_state == "idle" and card.lease is None and card.yield_requested is False
+    asyncio.run(run())
+
+
+def test_post_adopt_lease_mismatch_releases_new_lease_and_keeps_existing():
+    async def run():
+        from multicard.lease import Lease
+        from multicard.service import ServiceError
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        existing = Lease(0, "L-existing", 1, 0.0, 900, "grp-existing", immortal=True)
+        card.lease = existing
+        card.model_state = "ready"
+        with pytest.raises(ServiceError) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_m1"))
+        assert ei.value.code == "lease_mismatch" and ei.value.status_code == 503
+        assert card.lease is existing
+        # 未安装的新 adopt 租约已尽力归还
+        assert lease.released == [0]
+    asyncio.run(run())

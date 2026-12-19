@@ -4,6 +4,7 @@
 
 ## 已完成（默认关闭，待维护窗口切换）
 - v1.2.60：`multicard/placement.py`（`grp-...` 组 ID、`X-Aster-*` 受信头严格校验）；`LeaseClient.adopt()`/`heartbeat()`；中心模式工作请求 adopt → 同卡共享 `lease_id/epoch` + `placement_refs` 引用计数 → 指定卡加载/排队；5s 模型级心跳（`models[]` 按卡、`actual_gpus` 物理卡号、忽略 `yield_leases`）；整组 release 不带 gpus；转发到卡容器剥离受信头。
+- v1.2.62：adopt 后租约只安装一次（后端清理即 `lease_lost` 中止，不重装）；lease_mismatch 归还新租约；未分配时清理未使用租约；心跳 `yield_leases` 匹配置 `yield_requested`（拒新 placement，空闲立即卸载/退租，当前 71 优先级规则下为空）。
 - v1.2.61：
   - 控制器代理流式化：`/api/upload_with_progress`、`/file_parse` 请求/响应流式（不再整包 `request.body()`/response 缓冲）；
   - 中心模式 `upload_with_progress` 响应前注册 `kind=task` 对象，将 `task_ids` 替换为全局 `obj_...` 并附 `object_ids`/`urls`；失败返回 503 `object_register_failed`；
