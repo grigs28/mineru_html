@@ -368,13 +368,16 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             raise
 
     async def _forward_task_read(card: CardState, request: Request, path: str, body: bytes,
-                                 query: str | None = None) -> Response:
-        """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。"""
+                                 query: str | None = None, allow_touch: bool = False) -> Response:
+        """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。
+
+        只有已确认归属该卡的任务读且返回 2xx 时才刷新 last_active；通用/未知路径探测不续命。
+        """
         await service.begin_read(card.spec.gpu)
         touch = False
         try:
             resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query)
-            touch = resp.status_code < 400
+            touch = bool(allow_touch and 200 <= resp.status_code < 300)
             return resp
         finally:
             await service.end_read(card.spec.gpu, touch=touch)
@@ -562,7 +565,10 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             card = await _resolve_task_card(task_id)
             if card is not None:
                 if request.method in ("GET", "HEAD"):
-                    resp = await _forward_task_read(card, request, path, body, query=query_override)
+                    owned = bool(task_id and service.card_for_task(task_id) is card)
+                    resp = await _forward_task_read(
+                        card, request, path, body, query=query_override, allow_touch=owned
+                    )
                 else:
                     resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query_override)
                 m_detail = TASK_DETAIL_PATH_RE.match(path)
