@@ -11,7 +11,8 @@ from typing import Any
 import httpx
 
 from .config import CardSpec, Settings
-from .lease import Lease, LeaseClient, LeaseError, LeaseLost
+from .lease import AdoptError, Lease, LeaseClient, LeaseError, LeaseLost
+from .placement import PlacementRejected, PlacementRequest, make_group_id, parse_placement_headers
 
 ACTIVE_TASK_STATUSES = {"pending", "queued", "processing"}
 
@@ -41,6 +42,7 @@ class CardState:
     activation_task: asyncio.Task | None = None
     tick_task: asyncio.Task | None = None
     reserved_by: object | None = None
+    placement_refs: int = 0
 
     @property
     def active_tasks(self) -> int:
@@ -70,10 +72,11 @@ class CardState:
             "running_tasks": self.running_tasks,
             "queued_tasks": self.queued_tasks,
             "inflight": self.inflight,
+            "placement_refs": self.placement_refs,
             "lease": bool(lease),
             "lease_id": lease.lease_id if lease else None,
             "lease_epoch": lease.epoch if lease else None,
-            "lease_expires_at": lease.expires_at if lease else None,
+            "lease_expires_at": (None if (lease is None or lease.immortal) else lease.expires_at),
             "last_error": self.last_error,
         }
 
@@ -174,6 +177,7 @@ class MultiCardService:
         self._waiter_since: dict[int, float] = {}
         self._bg_tasks: list[asyncio.Task] = []
         self._api_http: httpx.AsyncClient | None = None
+        self._heartbeat_error: str | None = None
 
     # ── 生命周期 ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -195,6 +199,10 @@ class MultiCardService:
             asyncio.create_task(self._poll_loop(), name="mineru-ctrl-tasks"),
             asyncio.create_task(self._tick_loop(), name="mineru-ctrl-tick"),
         ]
+        if self.settings.center_placement:
+            self._bg_tasks.append(
+                asyncio.create_task(self._heartbeat_loop(), name="mineru-ctrl-heartbeat")
+            )
 
     async def stop(self) -> None:
         self._shutdown.set()
@@ -707,22 +715,33 @@ class MultiCardService:
                 card.next_try_at = now + max(2.0, self.settings.retry_backoff_s)
                 card.last_error = f"{message}; {err}"
 
-    async def _activate_card(self, card: CardState, hot: bool = False) -> None:
+    async def _activate_card(
+        self, card: CardState, hot: bool = False, preset_lease: Lease | None = None
+    ) -> None:
         acquired: Lease | None = None
         fallback_state = "loaded_hot" if hot else "idle"
         try:
             async with card.lock:
-                try:
-                    acquired = await self.lease_client.acquire(
-                        card.spec.gpu, self.settings.lease_ttl_s, wait_s=1
-                    )
-                except LeaseError as exc:
-                    async with self._lock:
-                        card.model_state = fallback_state
-                        card.next_try_at = self._clock() + self.settings.retry_backoff_s
-                        card.last_error = f"lease: {exc}"
-                    return
+                if preset_lease is not None:
+                    acquired = preset_lease
+                else:
+                    try:
+                        acquired = await self.lease_client.acquire(
+                            card.spec.gpu, self.settings.lease_ttl_s, wait_s=1
+                        )
+                    except LeaseError as exc:
+                        async with self._lock:
+                            card.model_state = fallback_state
+                            card.next_try_at = self._clock() + self.settings.retry_backoff_s
+                            card.last_error = f"lease: {exc}"
+                        return
                 async with self._lock:
+                    if card.lease is not None and (
+                        card.lease.lease_id != acquired.lease_id or card.lease.epoch != acquired.epoch
+                    ):
+                        card.model_state = fallback_state
+                        card.last_error = "lease_mismatch"
+                        return
                     card.lease = acquired
                 if self.cleaner is not None and self.settings.cleanup_enabled:
                     try:
@@ -796,7 +815,12 @@ class MultiCardService:
         try:
             async with card.lock:
                 async with self._lock:
-                    if card.model_state != "ready" or card.lease is None or card.busy != 0:
+                    if (
+                        card.model_state != "ready"
+                        or card.lease is None
+                        or card.busy != 0
+                        or card.placement_refs != 0
+                    ):
                         return False
                     if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
                         return False
@@ -905,6 +929,7 @@ class MultiCardService:
             busy_gpus = [
                 c.spec.gpu for c in cards
                 if c.busy > 0
+                or c.placement_refs > 0
                 or c.reserved_by is not None
                 or c.model_state in ("loading", "unloading")
                 or (c.activation_task is not None and not c.activation_task.done())
@@ -1165,14 +1190,14 @@ class MultiCardService:
             return
 
         if lease is not None:
-            if lease.expires_at <= now:
+            if not lease.immortal and lease.expires_at <= now:
                 await self.handle_lease_lost(card, lease)
                 return
             allowed = set(self.config.allowed_gpus)
             disallowed = card.spec.gpu not in allowed
             renew_at = lease.expires_at - lease.ttl_s * self.settings.lease_renew_ratio
             skip_renew = disallowed and card.busy == 0
-            if not skip_renew and now >= renew_at and now >= card.renew_retry_at:
+            if not lease.immortal and not skip_renew and now >= renew_at and now >= card.renew_retry_at:
                 try:
                     expires_at = await self.lease_client.renew(lease, self.settings.lease_ttl_s)
                     lease.expires_at = expires_at
@@ -1188,7 +1213,7 @@ class MultiCardService:
         if card.model_state == "error":
             await self._retry_error_card(card, now)
             return
-        if card.model_state == "ready" and lease is not None and card.busy == 0:
+        if card.model_state == "ready" and lease is not None and card.busy == 0 and card.placement_refs == 0:
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if disallowed or (
                 self.settings.auto_unload
@@ -1211,6 +1236,162 @@ class MultiCardService:
         if self._api_http is not None:
             await self._api_http.aclose()
             self._api_http = None
+
+    # ── 中心 placement / 心跳 ──────────────────────────────────
+    def heartbeat_models(self) -> list[dict[str, Any]]:
+        """按中心契约生成本节点全部卡的 models[] 心跳（每卡一行）。"""
+        now = self._clock()
+        allowed = set(self.config.allowed_gpus)
+        models: list[dict[str, Any]] = []
+        for gpu, card in sorted(self.cards.items()):
+            queued_times = [
+                card.task_since.get(tid, now)
+                for tid, status in card.tasks.items()
+                if status in ("pending", "queued")
+            ]
+            oldest_wait = max(0.0, now - min(queued_times)) if queued_times else 0.0
+            loaded = card.model_state in ("ready", "loaded_hot")
+            available = (
+                gpu in allowed
+                and card.model_state not in ("loading", "unloading", "error")
+            )
+            models.append({
+                "model": self.settings.engine,
+                "group_id": make_group_id(self.settings.domain, [gpu]),
+                "active": int(card.running_tasks),
+                "queue": int(card.queued_tasks),
+                "oldest_wait_s": round(oldest_wait, 3),
+                "workers": int(self.settings.workers),
+                "available": bool(available),
+                "loaded": bool(loaded),
+                "actual_gpus": [gpu] if loaded else [],
+                "placement_adopt": 1,
+                "center_placement": 1,
+            })
+        return models
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._shutdown.is_set():
+            try:
+                await self.lease_client.heartbeat(self.settings.domain, self.heartbeat_models())
+                async with self._lock:
+                    self._heartbeat_error = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                async with self._lock:
+                    self._heartbeat_error = f"heartbeat: {type(exc).__name__}"
+            try:
+                await asyncio.sleep(self.settings.heartbeat_interval_s)
+            except asyncio.CancelledError:
+                raise
+
+    async def acquire_for_placed_work(self, headers) -> CardState:
+        """中心 placement 模式：校验受信头 → adopt → 在指定卡上排队/加载，返回已占名额的卡。"""
+        req: PlacementRequest = parse_placement_headers(
+            headers,
+            domain=self.settings.domain,
+            expected_model=self.settings.engine,
+            known_gpus=set(self.cards),
+            allowed_gpus=self.config.allowed_gpus,
+            workers=self.settings.workers,
+            mem_budget_mb=self.settings.mem_budget_mb,
+        )
+        card = self.cards[req.gpu]
+        async with self._lock:
+            if card.busy >= self.settings.max_queue_per_card:
+                raise PlacementRejected(429, req.placement_id, "queue_full")
+        try:
+            data = await self.lease_client.adopt(req.adopt_body())
+        except AdoptError as exc:
+            st = exc.center_status
+            if st in (400, 404, 409, 410):
+                raise PlacementRejected(400, req.placement_id, exc.reason)
+            if st == 429:
+                raise PlacementRejected(429, req.placement_id, exc.reason)
+            if st == 503:
+                raise PlacementRejected(503, req.placement_id, exc.reason)
+            raise ServiceError("adopt_unknown", 503, exc.reason)
+        except Exception as exc:  # noqa: BLE001
+            raise ServiceError("adopt_unknown", 503, type(exc).__name__)
+        expires_at = float(data.get("expires_at") or 0.0)
+        adopted = Lease(
+            gpu=req.gpu,
+            lease_id=str(data.get("lease_id") or ""),
+            epoch=data.get("epoch"),
+            expires_at=expires_at,
+            ttl_s=int(self.settings.lease_ttl_s),
+            group_id=req.group_id,
+            immortal=(expires_at == 0.0),
+        )
+        if not adopted.lease_id or isinstance(adopted.epoch, bool) or not isinstance(adopted.epoch, (int, str)):
+            raise ServiceError("adopt_response_invalid", 503)
+        token = object()
+        deadline = time.monotonic() + self.settings.work_wait_s
+        self.waiting += 1
+        self._wait_seq += 1
+        wait_seq = self._wait_seq
+        self._waiter_since[wait_seq] = self._clock()
+        my_loading: CardState | None = None
+        assigned = False
+        try:
+            while True:
+                async with self._lock:
+                    if card.lease is None:
+                        card.lease = adopted
+                    elif card.lease.lease_id != adopted.lease_id or card.lease.epoch != adopted.epoch:
+                        raise AdoptError(None, "lease_mismatch")
+                    if my_loading is not None:
+                        if card.model_state == "ready" and card.lease is not None:
+                            card.reserved_by = None
+                            card.inflight += 1
+                            card.placement_refs += 1
+                            card.last_active = self._clock()
+                            assigned = True
+                            return card
+                        if card.model_state in ("idle", "loaded_hot", "error"):
+                            if card.reserved_by is token:
+                                card.reserved_by = None
+                            my_loading = None
+                            raise ServiceError("card_unavailable", 503)
+                    else:
+                        if card.model_state == "ready" and card.lease is not None:
+                            card.inflight += 1
+                            card.placement_refs += 1
+                            card.last_active = self._clock()
+                            assigned = True
+                            return card
+                        if (
+                            card.model_state in ("idle", "loaded_hot")
+                            and card.reserved_by is None
+                            and self._clock() >= card.next_try_at
+                        ):
+                            hot = card.model_state == "loaded_hot"
+                            card.model_state = "loading"
+                            card.reserved_by = token
+                            card.last_error = None
+                            card.activation_task = asyncio.create_task(
+                                self._activate_card(card, hot=hot, preset_lease=card.lease),
+                                name=f"mineru-ctrl-load-{card.spec.gpu}",
+                            )
+                            my_loading = card
+                if time.monotonic() >= deadline:
+                    raise ServiceError("work_wait_timeout", 504)
+                await asyncio.sleep(0.1)
+        finally:
+            if not assigned and my_loading is not None and my_loading.reserved_by is token:
+                my_loading.reserved_by = None
+            self._waiter_since.pop(wait_seq, None)
+            self.waiting = max(0, self.waiting - 1)
+
+    async def release_placement_ref(self, gpu: int) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if not card:
+                return
+            card.placement_refs = max(0, card.placement_refs - 1)
+            if card.placement_refs == 0 and card.busy == 0:
+                card.last_active = self._clock()
 
     # ── 状态输出 ────────────────────────────────────────────────
     def health(self) -> dict[str, Any]:
@@ -1252,5 +1433,7 @@ class MultiCardService:
             "allowed_gpus": list(self.config.allowed_gpus),
             "config_revision": self.config.revision,
             "config_error": self.config.last_error,
+            "center_placement": bool(self.settings.center_placement),
+            "heartbeat_error": self._heartbeat_error,
             "cards": cards,
         }

@@ -43,6 +43,11 @@ class Settings:
     unload_force_fallback: bool = True
     full_vram_release: bool = True
     full_release_timeout_s: float = 120.0
+    center_placement: bool = False
+    workers: int = 2
+    mem_budget_mb: int = 0
+    heartbeat_interval_s: float = 5.0
+    max_queue_per_card: int = 100
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
@@ -81,6 +86,11 @@ class Settings:
             unload_force_fallback=os.getenv("MINERU_CTRL_UNLOAD_FORCE_FALLBACK", "1").strip().lower() in ("1", "true", "yes", "on"),
             full_vram_release=os.getenv("MINERU_CTRL_FULL_VRAM_RELEASE", "1").strip().lower() in ("1", "true", "yes", "on"),
             full_release_timeout_s=float(os.getenv("MINERU_CTRL_FULL_RELEASE_TIMEOUT_S", "120")),
+            center_placement=os.getenv("MINERU_CTRL_CENTER_PLACEMENT", "0").strip().lower() in ("1", "true", "yes", "on"),
+            workers=max(1, int(os.getenv("MINERU_CTRL_WORKERS", "2"))),
+            mem_budget_mb=max(0, int(os.getenv("MINERU_CTRL_MEM_BUDGET_MB", "0"))),
+            heartbeat_interval_s=max(1.0, float(os.getenv("MINERU_CTRL_HEARTBEAT_INTERVAL_S", "5"))),
+            max_queue_per_card=max(1, int(os.getenv("MINERU_CTRL_MAX_QUEUE_PER_CARD", "100"))),
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),

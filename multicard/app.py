@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from . import __version__
 from .config import Settings
+from .placement import PlacementRejected
 from .service import CardState, MultiCardService, ServiceError
 
 log = logging.getLogger("mineru.multicard")
@@ -196,7 +197,8 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             url += "?" + request.url.query
         headers = {}
         for k, v in request.headers.items():
-            if k.lower() in HOP_HEADERS:
+            lk = k.lower()
+            if lk in HOP_HEADERS or lk.startswith("x-aster-") or lk in ("x-agent-token", "x-node-token"):
                 continue
             headers[k] = v
         headers["Accept-Encoding"] = "identity"
@@ -300,6 +302,31 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         if path in WORK_PATHS:
             if not service.cards:
                 return JSONResponse({"error": "no_cards_configured"}, status_code=503)
+            if settings.center_placement:
+                try:
+                    card = await service.acquire_for_placed_work(request.headers)
+                except PlacementRejected as exc:
+                    return JSONResponse(
+                        {"error": "not_admitted", "executed": False, "placement_id": exc.placement_id},
+                        status_code=exc.status_code,
+                    )
+                except ServiceError as exc:
+                    return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+                except Exception:
+                    return JSONResponse({"error": "adopt_unknown"}, status_code=503)
+                try:
+                    resp, raw = await _forward(card, request, path, body, settings.forward_timeout_s)
+                    if path == "/api/upload_with_progress" and raw is not None and raw.status_code == 200:
+                        try:
+                            ids = parse_task_ids(raw.json())
+                        except Exception:
+                            ids = []
+                        if ids:
+                            await service.register_tasks(card.spec.gpu, ids)
+                    return resp
+                finally:
+                    await service.release_inflight(card.spec.gpu)
+                    await service.release_placement_ref(card.spec.gpu)
             try:
                 card = await service.acquire_for_work(prefer_existing=(path == "/api/queue/start"))
             except ServiceError as exc:

@@ -61,6 +61,32 @@ class FakeLeaseClient:
         self.order = order if order is not None else []
         self.fail_release = False
         self.renew_lost = False
+        self.adopt_error = None
+        self.adopt_calls: list[dict] = []
+        self.adopted_lease = None
+        self.heartbeats: list[dict] = []
+
+    async def adopt(self, payload: dict) -> dict:
+        self.adopt_calls.append(payload)
+        if self.adopt_error is not None:
+            raise self.adopt_error
+        return {
+            "ok": True,
+            "lease_id": "L-adopt",
+            "epoch": 7,
+            "server_id": "srv-70",
+            "domain": payload["domain"],
+            "model": payload["model"],
+            "group_id": payload["group_id"],
+            "gpus": payload["gpus"],
+            "workers": payload["workers"],
+            "mem_budget_mb": payload["mem_budget_mb"],
+            "expires_at": 0.0,
+        }
+
+    async def heartbeat(self, domain: str, models: list[dict]) -> dict:
+        self.heartbeats.append({"domain": domain, "models": models})
+        return {"ok": True, "yield_leases": []}
 
     async def acquire(self, gpu: int, ttl_s: int, wait_s: float) -> Lease:
         if gpu in self.busy:
@@ -1134,4 +1160,168 @@ def test_health_counts_inflight_and_never_reports_idle():
         assert h["serving"] >= 1
         assert h["inflight_total"] == 1
         assert h["cards"][0]["inflight"] == 1
+    asyncio.run(run())
+
+
+def _placement_headers(gpu: int = 0, *, workers: int = 2, mem: int = 0, group_id: str | None = None,
+                       placement_id: str = "plc_test123", domain: str = "OCR"):
+    from multicard.placement import make_group_id
+    gid = group_id or make_group_id(domain, [gpu])
+    return {
+        "X-Aster-Placement-Id": placement_id,
+        "X-Aster-Request-Id": "req_123",
+        "X-Aster-Attempt-Id": "att_123",
+        "X-Aster-Model": "mineru",
+        "X-Aster-Group-Id": gid,
+        "X-Aster-Gpus": f"[{gpu}]",
+        "X-Aster-Workers": str(workers),
+        "X-Aster-Mem-Budget-Mb": str(mem),
+    }
+
+
+def test_make_group_id_matches_aster(monkeypatch):
+    from multicard.placement import make_group_id
+    assert make_group_id("OCR", [0]) == "grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482"
+    assert make_group_id("OCR", [1]) == "grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c"
+
+
+def test_parse_placement_headers_rejects_mismatch():
+    from multicard.placement import PlacementRejected, parse_placement_headers
+    base = dict(domain="OCR", expected_model="mineru", known_gpus={0, 1}, allowed_gpus=(0, 1),
+                workers=2, mem_budget_mb=0)
+    req = parse_placement_headers(_placement_headers(1), **base)
+    assert req.gpu == 1
+    assert req.group_id == "grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c"
+    assert req.workers == 2 and req.mem_budget_mb == 0
+    for bad, code in [
+        (_placement_headers(0, group_id="grp-wrong"), "group_mismatch"),
+        (_placement_headers(0, workers=1), "workers_mismatch"),
+        (_placement_headers(0, mem=10), "mem_budget_mismatch"),
+        ({**_placement_headers(0), "X-Aster-Model": "other"}, "model_mismatch"),
+        ({}, "bad_placement_id"),
+    ]:
+        with pytest.raises(PlacementRejected) as ei:
+            parse_placement_headers(bad, **base)
+        assert ei.value.status_code == 400
+        assert ei.value.reason == code
+
+
+def test_center_placement_adopt_shared_lease_and_refcount():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2, idle_grace_s=15
+        )
+        service.config.allowed_gpus = (0,)
+        service._start_container = lambda card: _truthy()
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_a"))
+        assert card.spec.gpu == 0 and card.lease.lease_id == "L-adopt" and card.placement_refs == 1
+        assert card.inflight == 1
+        assert lease.adopt_calls[0]["group_id"] == "grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482"
+        assert lease.adopt_calls[0]["workers"] == 2 and lease.adopt_calls[0]["mem_budget_mb"] == 0
+        # 第二个同卡请求共享同一租约/epoch
+        card2 = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_b"))
+        assert card2 is card and card.placement_refs == 2 and card.inflight == 2
+        assert len(lease.acquired) == 0  # center mode 不再调用旧 lease/acquire
+        await service.release_inflight(0); await service.release_inflight(0)
+        await service.release_placement_ref(0); await service.release_placement_ref(0)
+        assert card.placement_refs == 0
+        # 集群内仍有任务/引用时不因 15s 空闲停容器
+        card.placement_refs = 1
+        card.last_active = clock["t"] - 100
+        await service.tick_once()
+        assert control.unloads == []
+        card.placement_refs = 0
+        clock["t"] += 16
+        await service.tick_once()
+        assert control.unloads == [0] and lease.released == [0]
+    asyncio.run(run())
+
+
+async def _truthy():
+    return True
+
+
+def test_center_placement_queue_full_and_adopt_rejected(monkeypatch):
+    async def run():
+        from multicard.lease import AdoptError
+        from multicard.placement import PlacementRejected
+        from multicard.service import ServiceError
+        service, lease, control, _ = _make_service(center_placement=True, workers=2, max_queue_per_card=1)
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        card.inflight = 1
+        with pytest.raises(PlacementRejected) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0))
+        assert ei.value.status_code == 429 and ei.value.reason == "queue_full"
+        assert lease.adopt_calls == []
+        card.inflight = 0
+        lease.adopt_error = AdoptError(404, "gone")
+        with pytest.raises(PlacementRejected) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0))
+        assert ei.value.status_code == 400
+        lease.adopt_error = AdoptError(None, "timeout")
+        with pytest.raises(ServiceError) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0))
+        assert ei.value.status_code == 503 and ei.value.code == "adopt_unknown"
+    asyncio.run(run())
+
+
+def test_heartbeat_models_per_card_fields():
+    service, lease, control, _ = _make_service(center_placement=True, workers=2)
+    service.config.allowed_gpus = (0, 1)
+    service.cards[0].model_state = "ready"
+    service.cards[0].lease = Lease(0, "L", 1, 0.0, 900, "grp", immortal=True)
+    service.cards[0].tasks = {"t1": "processing", "t2": "processing", "t3": "queued"}
+    service.cards[1].model_state = "idle"
+    models = service.heartbeat_models()
+    assert [m["group_id"] for m in models] == [
+        "grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482",
+        "grp-1cbcfc80b5cc141fcd2170f7a27f21c567cdcb3c",
+    ]
+    assert models[0]["active"] == 2 and models[0]["queue"] == 1
+    assert models[0]["loaded"] is True and models[0]["actual_gpus"] == [0]
+    assert models[1]["loaded"] is False and models[1]["actual_gpus"] == [] and models[1]["available"] is True
+    assert models[0]["workers"] == 2 and models[0]["placement_adopt"] == 1 and models[0]["center_placement"] == 1
+    assert models[0]["oldest_wait_s"] >= 0
+
+
+def test_controller_app_center_placement_adopt_and_strip_headers():
+    async def run():
+        import httpx
+        from multicard.app import create_app
+        order = []
+        lease = FakeLeaseClient(order=order)
+        control = FakeControl(order=order)
+        settings = _settings(center_placement=True, workers=2)
+        cfg = FakeConfig(allowed=(0,))
+        service = MultiCardService({0: _spec(0)}, settings, cfg, lease, control, clock=lambda: 1000.0)
+        seen_headers = []
+
+        def handler(request: httpx.Request):
+            seen_headers.append(dict(request.headers))
+            return httpx.Response(200, json={"task_ids": ["t1"]})
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        transport = httpx.ASGITransport(app=app)
+        hdrs = {**_placement_headers(0, placement_id="plc_app1"), "content-type": "multipart/form-data; boundary=x"}
+        async with httpx.AsyncClient(transport=transport, base_url="http://ctrl") as client:
+            # 缺受信头：adopt 前直接拒绝，不转发上游
+            r = await client.post("/api/upload_with_progress", content=b"x")
+            assert r.status_code == 400
+            body = r.json()
+            assert body["error"] == "not_admitted" and body["executed"] is False and body["placement_id"] == ""
+            assert seen_headers == []
+            # 合法 placement：adopt 后转发到指定卡，X-Aster-* 不泄漏给卡容器
+            r = await client.post("/api/upload_with_progress", content=b"x", headers=hdrs)
+            assert r.status_code == 200 and r.json()["task_ids"] == ["t1"]
+            assert lease.adopt_calls and lease.adopt_calls[0]["placement_id"] == "plc_app1"
+            assert lease.acquired == []  # 不调用旧 acquire
+            assert seen_headers and not any(k.lower().startswith("x-aster-") for k in seen_headers[0])
+            card = service.cards[0]
+            assert card.placement_refs == 0 and card.inflight == 0
+            # 错误 group 被拒绝
+            bad = {**hdrs, "X-Aster-Group-Id": "grp-wrong"}
+            r = await client.post("/api/upload_with_progress", content=b"x", headers=bad)
+            assert r.status_code == 400 and r.json()["error"] == "not_admitted"
     asyncio.run(run())

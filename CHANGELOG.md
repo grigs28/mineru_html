@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.60] - 2026-12-19
+
+### ✨ MinerU 控制器接入 Aster 中心 placement/adopt（默认关闭，待维护窗口切换）
+- 新增 `multicard/placement.py`：与中心一致的 `grp-...` 组 ID 算法（OCR GPU0=`grp-791...`、GPU1=`grp-1cb...`）、受信 `X-Aster-*` 头严格解析/校验（placement/request/attempt id、model/group/gpus/workers/mem 必须与本地卡配置一致，否则 `not_admitted` 400/429/503）
+- `LeaseClient` 新增 `adopt()`（HTTPS 直连中心 `/api/cluster/lease/adopt`，校验响应 shape；`expires_at=0` 视为不过期）与 `heartbeat()`（POST `/api/cluster/lease/heartbeat`，节点一次带本节点全部卡 `models[]`：`grp-...`、`running/queued/oldest_wait_s`、`workers`、`available`、`loaded`、`actual_gpus` 物理 GPU、`placement_adopt=1/center_placement=1`；安全忽略 `yield_leases`）
+- 中心模式（`MINERU_CTRL_CENTER_PLACEMENT=1`）工作请求走 placement：adopt→同卡共享租约/epoch 引用计数→在指定卡加载/排队；`placement_refs` 计入空闲/卸载 gating、`unload_all` 忙检查；不再调用旧 `lease/acquire`；整组 release 保持不带 gpus；转发到卡容器时剥离 `X-Aster-*`/`X-Agent-Token` 等受信头
+- 默认 `MINERU_CTRL_CENTER_PLACEMENT=0` 保持旧 `/mineru/` 模式运行，不影响当前生产；切换前仍需中心 `workers_map` 改 2、BFF 设置 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=OCR`，以及后续网关流式化/对象注册/report 改造
+
 ## [1.2.59] - 2026-12-19
 
 ### 🛡️ 50 router slowloris 绝对截止时间与并发拒绝

@@ -18,6 +18,15 @@ class LeaseLost(LeaseError):
     """租约已失效（404/409/身份不一致）。"""
 
 
+class AdoptError(LeaseError):
+    """中心 adopt 失败；中心明确状态时保留在 center_status。"""
+
+    def __init__(self, center_status: int | None, reason: str = ""):
+        super().__init__(reason or "adopt_failed")
+        self.center_status = center_status
+        self.reason = reason or "adopt_failed"
+
+
 @dataclass
 class Lease:
     gpu: int
@@ -26,6 +35,7 @@ class Lease:
     expires_at: float
     ttl_s: int
     group_id: str
+    immortal: bool = False  # 中心 expires_at=0 表示无过期
 
 
 class LeaseClient:
@@ -133,6 +143,79 @@ class LeaseClient:
             ttl_s=int(ttl_s),
             group_id=group_id,
         )
+
+    async def adopt(self, payload: dict) -> dict:
+        """向中心 adopt 一个 placement，返回中心响应（含 lease_id/epoch/expires_at）。"""
+        try:
+            r = await self._http.post(
+                f"{self._base}/api/cluster/lease/adopt",
+                json=payload,
+                headers=self._headers(),
+                timeout=35.0,
+            )
+        except httpx.TimeoutException as exc:
+            raise AdoptError(None, "timeout") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise AdoptError(None, type(exc).__name__) from exc
+        if r.status_code != 200:
+            raise AdoptError(r.status_code, f"HTTP {r.status_code}")
+        try:
+            data = r.json()
+        except Exception as exc:
+            raise AdoptError(r.status_code, "invalid_json") from exc
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise AdoptError(r.status_code, "invalid_response")
+        lease_id = data.get("lease_id")
+        epoch = data.get("epoch")
+        if not isinstance(lease_id, str) or not lease_id or isinstance(epoch, bool) or not isinstance(epoch, (int, str)):
+            raise AdoptError(r.status_code, "missing_lease")
+        expires_at = data.get("expires_at", 0.0)
+        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or float(expires_at) < 0:
+            raise AdoptError(r.status_code, "bad_expires_at")
+        # 响应的 shape 必须与请求一致，防止被引导到其它卡/组
+        for key in ("domain", "model", "group_id"):
+            if str(data.get(key) if data.get(key) is not None else "") != str(payload.get(key)):
+                raise AdoptError(r.status_code, f"shape_mismatch_{key}")
+        if data.get("gpus") != payload.get("gpus"):
+            raise AdoptError(r.status_code, "shape_mismatch_gpus")
+        if isinstance(data.get("workers"), bool) or data.get("workers") != payload.get("workers"):
+            raise AdoptError(r.status_code, "shape_mismatch_workers")
+        if isinstance(data.get("mem_budget_mb"), bool) or data.get("mem_budget_mb") != payload.get("mem_budget_mb"):
+            raise AdoptError(r.status_code, "shape_mismatch_mem")
+        return data
+
+    async def heartbeat(self, domain: str, models: list[dict]) -> dict:
+        body = {
+            "domain": str(domain).upper(),
+            "lease_id": "",
+            "epoch": 0,
+            "active_jobs": 0,
+            "queue_depth": 0,
+            "oldest_wait_s": 0,
+            "loaded_models": [],
+            "gpu_usage": {},
+            "models": models,
+        }
+        try:
+            r = await self._http.post(
+                f"{self._base}/api/cluster/lease/heartbeat",
+                json=body,
+                headers=self._headers(),
+                timeout=10.0,
+            )
+        except httpx.TimeoutException as exc:
+            raise LeaseTimeout("心跳请求超时") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise LeaseError(f"心跳请求失败: {type(exc).__name__}") from exc
+        if r.status_code != 200:
+            raise LeaseError(f"心跳失败: HTTP {r.status_code}")
+        try:
+            data = r.json()
+        except Exception as exc:
+            raise LeaseError("心跳响应不是 JSON") from exc
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise LeaseError("心跳响应非法")
+        return data
 
     async def renew(self, lease: Lease, ttl_s: int) -> float:
         data = await self._post(
