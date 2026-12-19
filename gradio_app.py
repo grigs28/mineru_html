@@ -1876,7 +1876,12 @@ async def _stream_upload_to_path(upload_file, dest_path: str) -> int:
 
 # 新增的任务管理API端点
 @app.post("/api/upload_with_progress")
-async def upload_with_progress(files: List[UploadFile] = File(...), source: str = Form("api"), tier: str = Form("standard")):
+async def upload_with_progress(
+    files: List[UploadFile] = File(...),
+    source: str = Form("api"),
+    tier: str = Form("standard"),
+    x_mineru_placement_id: Optional[str] = Header(default=None, alias="X-Mineru-Placement-Id"),
+):
     """上传文件并创建后台处理任务，支持进度条
 
     source: 任务来源标记（UI 传 "ui"，外部调用方不传默认 "api"），v0.9.2 双道并发用
@@ -1901,13 +1906,16 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
             
             # 检查是否已经有相同文件名的任务，且状态不是completed或failed
             existing_task = None
-            for task in task_manager.tasks.values():
-                # 同步 /file_parse 的 direct 任务不入上传队列，不能被同名上传复用
-                if getattr(task, "kind", "task") == "direct":
-                    continue
-                if task.filename == file.filename and task.status not in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
-                    existing_task = task
-                    break
+            # 仅允许相同 placement 的未完成任务复用，防止跨租户/跨请求复用他人任务
+            if x_mineru_placement_id:
+                for task in task_manager.tasks.values():
+                    if getattr(task, "kind", "task") == "direct":
+                        continue
+                    if getattr(task, "placement_id", None) != x_mineru_placement_id:
+                        continue
+                    if task.filename == file.filename and task.status not in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
+                        existing_task = task
+                        break
             
             if existing_task:
                 # 如果存在未完成的相同文件任务，使用现有任务
@@ -1926,6 +1934,8 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
             else:
                 # 创建新任务
                 task_id = task_manager.create_task(file.filename, origin=source)
+                if x_mineru_placement_id:
+                    task_manager.tasks[task_id].placement_id = x_mineru_placement_id
                 
                 # 保存文件到output目录
                 output_path = os.path.join("./output", f"{task_id}_{file.filename}")

@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.66] - 2026-12-19
+
+### 🛡️ 中心对象归属与映射清理加固
+- 引擎 `/api/upload_with_progress`：未完成任务复用严格按 `X-Mineru-Placement-Id` 归属（仅同 placement 可复用，旧模式/不同 placement 一律新建任务），控制器仅对中心 placement 请求注入内部归属头
+- 控制器 `register_placement_objects`：同一 task 已被其它 placement 注册时拒绝（`object_ownership_conflict`），不覆盖原归属；注册序列化防并发覆盖
+- 输出对象登记校验任务原始 placement 归属；`_forget_task_objects` 同步清理 `_task_output_top`/`output_objects`/`_output_object_urls`/`_output_reg_seen`/待登记队列（多任务共享 top 时保留仍被引用的映射）
+- 测试同步
+
 ## [1.2.65] - 2026-12-19
 
 ### 🛡️ yield 生命周期/竞态与租约释放 TOCTOU 修复

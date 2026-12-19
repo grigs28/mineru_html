@@ -313,3 +313,39 @@ def test_persist_task_source_rejects_symlink_source_dir(tmp_path):
     (result_dir / "source").symlink_to(outside)
     assert persist_task_source(str(result_dir), "a.pdf", content=b"x") is False
     assert not (outside / "a.pdf").exists()
+
+
+def test_upload_with_progress_reuse_is_scoped_to_placement(monkeypatch, tmp_path):
+    """不同 placement 不能复用同名未完成 upload 任务（防跨租户对象归属混淆）。"""
+    from fastapi.testclient import TestClient
+    import gradio_app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(gradio_app.task_manager, "add_to_queue", lambda tid: None)
+    before = set(gradio_app.task_manager.tasks)
+    try:
+        client = TestClient(gradio_app.app)
+        r1 = client.post(
+            "/api/upload_with_progress",
+            files={"files": ("same.pdf", b"%PDF-1.4 a", "application/pdf")},
+            headers={"X-Mineru-Placement-Id": "plc_A"},
+        )
+        r2 = client.post(
+            "/api/upload_with_progress",
+            files={"files": ("same.pdf", b"%PDF-1.4 b", "application/pdf")},
+            headers={"X-Mineru-Placement-Id": "plc_B"},
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        id1 = r1.json()["task_ids"][0]
+        id2 = r2.json()["task_ids"][0]
+        assert id1 != id2
+        # 同 placement 才允许复用
+        r3 = client.post(
+            "/api/upload_with_progress",
+            files={"files": ("same.pdf", b"%PDF-1.4 c", "application/pdf")},
+            headers={"X-Mineru-Placement-Id": "plc_A"},
+        )
+        assert r3.status_code == 200 and r3.json()["task_ids"][0] == id1
+    finally:
+        for tid in set(gradio_app.task_manager.tasks) - before:
+            gradio_app.task_manager.tasks.pop(tid, None)

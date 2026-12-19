@@ -30,6 +30,7 @@ class TaskInfo:
         self.upload_time = upload_time
         self.origin = origin  # v0.9.2: 任务来源 "ui" / "api"（UI 上传带 source=ui，默认 api）
         self.kind = "task"    # "task" 队列任务 / "direct" 同步 /file_parse 请求（不入 upload worker 队列）
+        self.placement_id: str | None = None  # 中心 placement 创建归属（仅同 placement 可复用未完成任务）
         self.tier = "standard"  # MinerU 解析档位：standard / flash
         self.size = 0  # v0.9.5: 上传文件字节数（上传时记录，转换完成后原件删除也能显示）
         self.status = TaskStatus.PENDING

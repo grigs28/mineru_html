@@ -1426,3 +1426,26 @@ def test_placement_zip_and_output_object_registration():
         assert out_regs and out_regs[-1]["local_path"] == "/output/raw/file_parse_abc"
         assert "file_parse_abc" in service.output_objects
     asyncio.run(run())
+
+
+def test_register_objects_ownership_conflict_and_output_cleanup():
+    async def run():
+        from multicard.lease import LeaseError
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        await service.register_placement_objects("plc_ownerA", ["tid-x"])
+        with pytest.raises(LeaseError) as ei:
+            await service.register_placement_objects("plc_ownerB", ["tid-x"])
+        assert "ownership" in str(ei.value)
+        assert service.task_placements["tid-x"] == "plc_ownerA"
+        # 模拟 output 注册并验证 forget 清理 output 映射/seen/pending
+        service._output_reg_pending.append({"tid": "tid-x", "top": "file_parse_abc", "placement_id": "plc_ownerA"})
+        await service._flush_reports_and_objects()
+        assert "file_parse_abc" in service.output_objects
+        assert service._task_output_top.get("tid-x") == "file_parse_abc"
+        service._forget_task_objects("tid-x")
+        assert "tid-x" not in service.task_objects
+        assert "tid-x" not in service._output_reg_seen
+        assert "file_parse_abc" not in service.output_objects
+        assert "file_parse_abc" not in service._output_object_urls
+    asyncio.run(run())

@@ -244,6 +244,9 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                 continue
             headers[k] = v
         headers["Accept-Encoding"] = "identity"
+        placement_id = request.headers.get("x-aster-placement-id")
+        if placement_id and settings.center_placement:
+            headers["X-Mineru-Placement-Id"] = placement_id
         return url, headers
 
     async def _guarded_request_stream(request: Request):

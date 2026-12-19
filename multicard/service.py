@@ -197,6 +197,8 @@ class MultiCardService:
         self._drop_after_report: set[str] = set()
         self._output_reg_pending: list[dict[str, str]] = []
         self._output_reg_seen: set[str] = set()
+        self._task_output_top: dict[str, str] = {}
+        self._object_lock = asyncio.Lock()
 
     # ── 生命周期 ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -1346,7 +1348,13 @@ class MultiCardService:
                 "kind": "zip", "local_id": tid,
                 "local_path": f"/api/download_zip?task_id={tid}", "status": "done",
             })
-        returned = await self.lease_client.register_objects(placement_id, objects)
+        async with self._object_lock:
+            async with self._lock:
+                for tid in task_ids:
+                    existing_pid = self.task_placements.get(tid)
+                    if existing_pid and existing_pid != placement_id:
+                        raise LeaseError("object_ownership_conflict")
+            returned = await self.lease_client.register_objects(placement_id, objects)
         by_key = {}
         for item in returned:
             if isinstance(item, dict) and item.get("local_id"):
@@ -1386,6 +1394,14 @@ class MultiCardService:
         self._report_pending.pop(tid, None)
         self._reported_status.pop(tid, None)
         self._drop_after_report.discard(tid)
+        self._output_reg_seen.discard(tid)
+        self._output_reg_pending = [x for x in self._output_reg_pending if x.get("tid") != tid]
+        top = self._task_output_top.pop(tid, None)
+        if top and not any(v == top for v in self._task_output_top.values()) and not any(
+            x.get("top") == top for x in self._output_reg_pending
+        ):
+            self.output_objects.pop(top, None)
+            self._output_object_urls.pop(top, None)
 
     def _prune_task_objects(self, max_items: int = 5000) -> None:
         # 有界保留：超过上限时淘汰最早且不在待上报的任务映射
@@ -1447,9 +1463,17 @@ class MultiCardService:
             tid = item["tid"]
             top = item["top"]
             placement_id = item["placement_id"]
+            async with self._lock:
+                owner = self.task_placements.get(tid)
+            if not owner or owner != placement_id:
+                async with self._lock:
+                    self._output_reg_pending = [x for x in self._output_reg_pending if x is not item]
+                    self._output_reg_seen.add(tid)
+                continue
             obj = {"kind": "output", "local_id": top, "local_path": f"/output/raw/{top}", "status": "done"}
             try:
-                returned = await self.lease_client.register_objects(placement_id, [obj])
+                async with self._object_lock:
+                    returned = await self.lease_client.register_objects(placement_id, [obj])
             except Exception:  # noqa: BLE001
                 returned = []
             async with self._lock:
@@ -1459,6 +1483,7 @@ class MultiCardService:
                     if isinstance(r_obj, dict) and r_obj.get("local_id") == top and r_obj.get("object_id"):
                         self.output_objects[top] = str(r_obj["object_id"])
                         self._output_object_urls[top] = str(r_obj.get("url") or "")
+                        self._task_output_top[tid] = top
 
     async def _report_loop(self) -> None:
         while not self._shutdown.is_set():
