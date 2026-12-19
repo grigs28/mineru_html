@@ -1096,4 +1096,11 @@ def test_confirm_vram_released_requires_stopped_and_no_container_gpu_procs():
         # nvidia-smi 查询失败 → fail-closed
         outputs["apps"] = (1, "")
         assert await service._confirm_vram_released(card) is False
+        # 无法解析 PID 的 GPU 进程 → fail-closed
+        outputs["apps"] = (0, "[N/A], 10 MiB\n")
+        assert await service._confirm_vram_released(card) is False
+        # 进程 cgroup 不可读（可能刚退出/无权限）→ fail-closed，下一轮重试
+        outputs["apps"] = (0, "123, 256 MiB\n")
+        service._proc_cgroup = lambda pid: None
+        assert await service._confirm_vram_released(card) is False
     asyncio.run(run())

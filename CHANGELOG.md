@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.50] - 2026-12-19
+
+### 🛡️ 显存确认加固：无法归属的 GPU 进程按未确认处理
+- `_confirm_vram_released` 改为 fail-closed：`nvidia-smi` 行中 PID 非数字/缺失或 `/proc/<pid>/cgroup` 不可读时返回未确认，不再跳过该进程
+- 未确认继续保留租约、error 退避重试，直到全部进程可归属或已退出后才退租
+- 说明：控制器以 host 运行 `nvidia-smi`（host PID 命名空间），结合 `docker inspect State.Running=false` 双重确认；188 tests
+
 ## [1.2.49] - 2026-12-19
 
 ### 🛡️ 退租前显式确认显存已全部释放

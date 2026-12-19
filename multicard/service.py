@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -372,11 +373,18 @@ class MultiCardService:
         if apps is None or apps[0] != 0:
             return False
         for line in apps[1].splitlines():
-            parts = [x.strip() for x in line.split(",")]
-            if not parts or not parts[0].isdigit():
+            line = line.strip()
+            if not line:
                 continue
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 2 or not re.fullmatch(r"[0-9]+", parts[0]):
+                # 无法解析/归属的 GPU 进程：fail-closed，不视为已释放
+                return False
             cgroup = self._proc_cgroup(int(parts[0]))
-            if cgroup and cid in cgroup.lower():
+            if cgroup is None:
+                # 进程可能刚退出或 cgroup 不可读：本轮未确认，调用方稍后重试
+                return False
+            if cid in cgroup.lower():
                 return False
         return True
 
