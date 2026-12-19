@@ -276,3 +276,88 @@ def test_file_drawer_actions_and_queue_batch_download_wired():
     assert "task_ids=" in js
     # 行内复选框不收缩
     assert ".file-row .file-check" in css
+
+
+def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path):
+    """外部 API 任务结果缓存到 08：上游停容器后仍在列表且可看 markdown/asset/下载。"""
+    import asyncio
+    import io
+    import json
+    import zipfile
+    import mineru_ui.app as ui
+    from fastapi.testclient import TestClient
+
+    tid = "11111111-1111-4111-8111-111111111111"
+    rel = f"file_parse_{tid.replace('-', '')}/doc/vlm"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(f"{rel}/structured_content.json", json.dumps({"pages": [{"page_idx": 0, "blocks": []}]}))
+        zf.writestr(f"{rel}/doc.md", "# hello")
+        zf.writestr(f"{rel}/images/a.png", b"\x89PNG\r\n\x1a\n")
+    zip_bytes = buf.getvalue()
+
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+
+    async def fake_zip(task_id):
+        assert task_id == tid
+        return zip_bytes
+
+    monkeypatch.setattr(ui, "_download_external_zip", fake_zip)
+    task = {
+        "task_id": tid,
+        "filename": "x.pdf",
+        "status": "completed",
+        "result_path": f"/app/output/{rel}",
+        "origin": "api",
+        "size": 10,
+    }
+    assert asyncio.run(ui._cache_external_task(task)) is True
+    meta = ui.EXTERNAL_CACHE[tid]
+    assert meta["result_cached"] is True
+    assert meta["cached_rel"] == rel
+    assert (tmp_path / "external_results" / tid / rel / "structured_content.json").is_file()
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return FakeResp()
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    tasks = asyncio.run(ui.list_tasks())["tasks"]
+    assert [t["task_id"] for t in tasks] == [tid]
+    assert tasks[0]["result_cached"] is True
+
+    client = TestClient(ui.app)
+    assert client.get(f"/api/task/{tid}").json()["result_path"].endswith(rel)
+    r = client.get(f"/api/task/{tid}/asset", params={"path": "structured_content.json"})
+    assert r.status_code == 200 and r.json()["pages"]
+    r = client.get(f"/api/task/{tid}/markdown")
+    assert r.status_code == 200 and r.json()["md_content"] == "# hello"
+    r = client.get(f"/api/task/{tid}/download")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/zip")
+    r = client.get(f"/api/task/{tid}/asset", params={"path": "../evil.json"})
+    assert r.status_code == 400
+
+    # 删除/清除外部任务时同时移除本地缓存目录
+    r = client.delete(f"/api/task/{tid}")
+    assert r.status_code == 200
+    assert tid not in ui.EXTERNAL_CACHE
+    assert not (tmp_path / "external_results" / tid).exists()

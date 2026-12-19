@@ -237,3 +237,42 @@ def test_file_parse_progress_callback_ignored_after_terminal(monkeypatch, tmp_pa
     finally:
         for tid in set(gradio_app.task_manager.tasks) - before:
             gradio_app.task_manager.tasks.pop(tid, None)
+
+
+def test_file_parse_keeps_result_dir_for_task_and_zip_lookup(monkeypatch, tmp_path):
+    """外部 API /file_parse 任务要保留结果目录并可从 task_id 下载，供 08 缓存。"""
+    import gradio_app
+
+    async def fake_parse_pdf(**kwargs):
+        out = Path(kwargs["output_dir"]) / "doc" / "vlm"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "doc.md").write_text("# hello", encoding="utf-8")
+        return str(out), "doc_1"
+
+    monkeypatch.setattr(gradio_app, "MINERU_AVAILABLE", True)
+    monkeypatch.setattr(gradio_app, "parse_pdf", fake_parse_pdf)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(gradio_app, "_FILE_PARSE_OUTPUT_ROOT", (tmp_path / "output").resolve())
+    monkeypatch.setattr(gradio_app, "load_server_file_list", lambda: [])
+    before = set(gradio_app.task_manager.tasks)
+    try:
+        client = TestClient(gradio_app.app)
+        r = client.post(
+            "/file_parse",
+            files={"files": ("keep.pdf", b"%PDF-1.4", "application/pdf")},
+            data={"output_dir": "./output"},
+        )
+        assert r.status_code == 200
+        new_tasks = [t for tid, t in gradio_app.task_manager.tasks.items() if tid not in before]
+        assert len(new_tasks) == 1
+        task = new_tasks[0]
+        assert task.status == TaskStatus.COMPLETED
+        assert task.result_path and Path(task.result_path).is_dir()
+        assert list((tmp_path / "output").glob("file_parse_*")), "成功结果目录应保留"
+        # download_zip 能按 task_id（经 task.result_path）定位 file_parse 目录
+        r2 = client.get("/api/download_zip", params={"task_id": task.task_id})
+        assert r2.status_code == 200
+        assert r2.headers["content-type"].startswith("application/zip")
+    finally:
+        for tid in set(gradio_app.task_manager.tasks) - before:
+            gradio_app.task_manager.tasks.pop(tid, None)

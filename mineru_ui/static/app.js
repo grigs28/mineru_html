@@ -475,7 +475,9 @@ async function selectTask(taskId) {
     el.sourceTitle.textContent = task.filename || taskId
     const jobs = []
     if (task.external) {
-      clearPdf('外部 API 任务没有本地源文件，可在右侧查看解析结果')
+      clearPdf(task.result_cached
+        ? '外部 API 任务没有本地源文件；解析结果已缓存到 08，可在右侧查看'
+        : '外部 API 任务没有本地源文件，可在右侧查看解析结果')
     } else {
       jobs.push(loadPdf(taskId).catch((e) => clearPdf(`PDF 加载失败：${e.message}`)))
     }

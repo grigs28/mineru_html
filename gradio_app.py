@@ -649,6 +649,7 @@ async def parse_files(
     """处理文件转换"""
     out_dir = None
     api_task_ids: List[str] = []
+    keep_out_dir = False
     try:
         # parse_method 只接受已知值，且不作为输出路径
         if parse_method not in {"auto", "ocr", "txt", "vlm"}:
@@ -769,10 +770,13 @@ async def parse_files(
                             )
                     else:
                         parsed_dirs[i] = result[0]
+                        keep_out_dir = True
                         if sync_task_id:
+                            task_obj = task_manager.get_task(sync_task_id)
+                            if task_obj is not None:
+                                task_obj.result_path = result[0]
                             task_manager.update_task_status(
-                                sync_task_id, TaskStatus.COMPLETED, 100,
-                                "转换完成（API 同步返回，结果未保留）"
+                                sync_task_id, TaskStatus.COMPLETED, 100, "转换完成"
                             )
                     
                 finally:
@@ -984,9 +988,9 @@ async def parse_files(
                 task_manager.update_task_status(
                     tid, TaskStatus.FAILED, 0, "解析失败", "解析未完成"
                 )
-        # ZIP/JSON 内容都已生成到独立文件（ZIP 用 zip_path），可安全回收请求目录；
-        # 避免 per-request 目录长期堆积占满磁盘
-        if out_dir is not None:
+        # 成功解析的结果目录保留（task.result_path 指向），供 08 工作台/接口按
+        # task_id 查看与缓存，后续由生命周期清理按保留策略回收；失败/拒绝请求立即清理。
+        if out_dir is not None and not keep_out_dir:
             shutil.rmtree(out_dir, ignore_errors=True)
 
 @app.post("/convert_to_pdf")
@@ -1234,6 +1238,18 @@ async def download_zip(task_id: Optional[str] = None, files: Optional[str] = Non
         output_dir = "./output"
 
         def _find_dir_by_task_id(tid: str):
+            # 优先按任务记录的真实结果目录定位（/file_parse 等目录名不含 task_id）
+            task = task_manager.get_task(tid)
+            rp = getattr(task, "result_path", None) if task is not None else None
+            if rp:
+                try:
+                    rel = os.path.relpath(os.path.abspath(rp), os.path.abspath(output_dir))
+                    if not rel.startswith(".."):
+                        top = rel.split(os.sep)[0]
+                        if top and os.path.isdir(os.path.join(output_dir, top)):
+                            return top
+                except (OSError, ValueError):
+                    pass
             # 复用 /download_file 的 taskId 定位：taskId 去连字符为前缀匹配 output 目录
             prefix = tid.replace('-', '_')
             if os.path.exists(output_dir):

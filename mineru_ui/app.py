@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import json
+import shutil
 from contextlib import asynccontextmanager
 import mimetypes
 import os
@@ -37,11 +39,16 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.47")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.48")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
 EXTERNAL_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{32}$")
+EXTERNAL_RESULTS_DIR = DATA_DIR / "external_results"
+EXTERNAL_CACHE_FILE = DATA_DIR / "external_tasks.json"
+EXTERNAL_CACHE_INTERVAL_S = float(os.getenv("MINERU_UI_EXTERNAL_CACHE_INTERVAL_S", "3"))
+EXTERNAL_CACHE_MAX = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_MAX", "500")))
+EXTERNAL_ZIP_MAX_BYTES = int(os.getenv("MINERU_UI_EXTERNAL_ZIP_MAX_BYTES", str(1024 * 1024 * 1024)))
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -165,6 +172,7 @@ async def _maybe_gzip(content: bytes, media_type: str, accept_encoding: str) -> 
 async def _lifespan(_app: FastAPI):
     _ensure_worker()
     retention_task = asyncio.create_task(_local_retention_loop())
+    external_cache_task = asyncio.create_task(_external_cache_loop())
     now = time.time()
     retention = SOURCE_RETENTION_DAYS * 86400
     for local_id in list(STATE.keys()):
@@ -179,6 +187,8 @@ async def _lifespan(_app: FastAPI):
             STATE.pop(local_id, None)
     _save_state()
     yield
+    external_cache_task.cancel()
+    await asyncio.gather(external_cache_task, return_exceptions=True)
     await _close_upstream()
 
 
@@ -268,6 +278,202 @@ def _dismiss_upstream(task_id: str) -> None:
         DISMISSED.pop()
     DISMISSED.add(task_id)
     _save_dismissed()
+
+
+def _load_external_cache() -> dict:
+    try:
+        raw = json.loads(EXTERNAL_CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for tid, meta in raw.items():
+        if isinstance(tid, str) and EXTERNAL_ID_RE.match(tid) and isinstance(meta, dict):
+            out[tid] = meta
+    return out
+
+
+EXTERNAL_CACHE: dict = _load_external_cache()
+_external_lock = threading.Lock()
+
+
+def _save_external_cache() -> None:
+    with _external_lock:
+        tmp = EXTERNAL_CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(EXTERNAL_CACHE, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(EXTERNAL_CACHE_FILE)
+
+
+def _remove_external_cache(task_id: str) -> None:
+    """删除本 UI 本地缓存的外部任务结果（不触碰引擎侧数据）。"""
+    with _external_lock:
+        EXTERNAL_CACHE.pop(task_id, None)
+    shutil.rmtree(EXTERNAL_RESULTS_DIR / task_id, ignore_errors=True)
+    try:
+        _save_external_cache()
+    except Exception:
+        pass
+
+
+def _cached_result_info(task_id: str) -> tuple[Path, str] | None:
+    meta = EXTERNAL_CACHE.get(task_id)
+    if not isinstance(meta, dict):
+        return None
+    rel = str(meta.get("cached_rel") or "")
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return None
+    root = EXTERNAL_RESULTS_DIR / task_id / rel
+    try:
+        root.resolve().relative_to((EXTERNAL_RESULTS_DIR / task_id).resolve())
+    except (ValueError, OSError):
+        return None
+    if root.is_dir():
+        return root, rel
+    return None
+
+
+def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
+    dest_root = dest.resolve()
+    total = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            for info in zf.infolist():
+                name = info.filename
+                if not name or name.startswith("/") or "\\" in name:
+                    return False
+                parts = Path(name).parts
+                if any(part in ("", "..") for part in parts):
+                    return False
+                target = (dest / name).resolve()
+                try:
+                    target.relative_to(dest_root)
+                except ValueError:
+                    return False
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                total += int(info.file_size or 0)
+                if total > EXTERNAL_ZIP_MAX_BYTES:
+                    return False
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    except Exception:
+        return False
+    return True
+
+
+async def _download_external_zip(task_id: str) -> bytes | None:
+    url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id)}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+            r = await client.get(url)
+    except Exception:
+        return None
+    if r.status_code != 200 or not r.content:
+        return None
+    return r.content
+
+
+def _prune_external_cache() -> None:
+    if len(EXTERNAL_CACHE) <= EXTERNAL_CACHE_MAX:
+        return
+    items = sorted(EXTERNAL_CACHE.items(), key=lambda kv: float(kv[1].get("cached_at") or 0))
+    for tid, _meta in items[: len(items) - EXTERNAL_CACHE_MAX]:
+        EXTERNAL_CACHE.pop(tid, None)
+        shutil.rmtree(EXTERNAL_RESULTS_DIR / tid, ignore_errors=True)
+
+
+async def _cache_external_task(task: dict) -> bool:
+    """把外部 API 任务的结果 ZIP 缓存到 08 本地，供后续查看/下载与持久列表。"""
+    tid = task.get("task_id")
+    if not isinstance(tid, str) or not EXTERNAL_ID_RE.match(tid):
+        return False
+    if tid in DISMISSED or tid in STATE:
+        return False
+    rel = _rel_output_path(task.get("result_path") or "")
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return False
+    dest = EXTERNAL_RESULTS_DIR / tid
+    if (dest / rel).is_dir() and tid in EXTERNAL_CACHE:
+        return True
+    zip_bytes = await _download_external_zip(tid)
+    if not zip_bytes:
+        return False
+    tmp = EXTERNAL_RESULTS_DIR / f".tmp-{tid}-{uuid.uuid4().hex}"
+    try:
+        tmp.mkdir(parents=True, exist_ok=False)
+        if not _extract_zip_safely(zip_bytes, tmp):
+            return False
+        if not (tmp / rel).is_dir():
+            # 上游 ZIP 结构可能与 result_path 不一致时不缓存，避免产生坏预览
+            return False
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        tmp.rename(dest)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    meta = dict(task)
+    meta.update({
+        "task_id": tid,
+        "external": True,
+        "source_available": False,
+        "status": "completed",
+        "result_cached": True,
+        "cached_rel": rel,
+        "result_path": f"./output/{rel}",
+        "cached_at": time.time(),
+    })
+    EXTERNAL_CACHE[tid] = meta
+    _prune_external_cache()
+    _save_external_cache()
+    return True
+
+
+async def _external_cache_loop() -> None:
+    await asyncio.sleep(min(2.0, max(0.5, EXTERNAL_CACHE_INTERVAL_S)))
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                r = await client.get(f"{MINERU_API}/api/tasks")
+                remote = r.json() if r.status_code == 200 else []
+            if isinstance(remote, list):
+                known = {m.get("upstream_id") for m in STATE.values() if m.get("upstream_id")}
+                for task in remote:
+                    if not isinstance(task, dict):
+                        continue
+                    tid = task.get("task_id")
+                    if not isinstance(tid, str) or not EXTERNAL_ID_RE.match(tid):
+                        continue
+                    if tid in known or tid in DISMISSED:
+                        continue
+                    if str(task.get("status") or "").lower() != "completed":
+                        continue
+                    if not task.get("result_path"):
+                        continue
+                    rel = _rel_output_path(task.get("result_path") or "")
+                    if not rel:
+                        continue
+                    if tid in EXTERNAL_CACHE and (EXTERNAL_RESULTS_DIR / tid / rel).is_dir():
+                        continue
+                    await _cache_external_task(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(EXTERNAL_CACHE_INTERVAL_S)
+
+
+def _zip_cached_result(task_id: str) -> bytes:
+    root = EXTERNAL_RESULTS_DIR / task_id
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(root).as_posix())
+    return buf.getvalue()
 
 
 def _public_result_path(data: dict) -> dict:
@@ -611,13 +817,30 @@ async def list_tasks():
         except Exception:
             remote = []
         known_upstreams = {m.get("upstream_id") for m in STATE.values() if m.get("upstream_id")}
+        seen_external = set()
         for task in remote or []:
             tid = task.get("task_id")
             if not tid or tid in known_upstreams or tid in DISMISSED:
                 continue
-            item = _public_result_path(dict(task))
+            if tid in EXTERNAL_CACHE:
+                item = dict(EXTERNAL_CACHE[tid])
+                item["external"] = True
+                item["source_available"] = False
+                item["result_cached"] = True
+            else:
+                item = _public_result_path(dict(task))
+                item["external"] = True
+                item["source_available"] = False
+            seen_external.add(tid)
+            out.append(item)
+        # 引擎容器空闲停止后上游任务列表为空：已缓存到 08 的外部任务继续保留展示
+        for tid, cached in list(EXTERNAL_CACHE.items()):
+            if tid in seen_external or tid in known_upstreams or tid in DISMISSED:
+                continue
+            item = dict(cached)
             item["external"] = True
             item["source_available"] = False
+            item["result_cached"] = True
             out.append(item)
     return {"tasks": out}
 
@@ -627,6 +850,14 @@ async def _merged_status(local_id: str) -> dict:
     if not meta:
         if not EXTERNAL_ID_RE.match(local_id or ""):
             raise HTTPException(status_code=400, detail="非法任务 id")
+        cached = EXTERNAL_CACHE.get(local_id)
+        if cached is not None and _cached_result_info(local_id):
+            data = dict(cached)
+            data["task_id"] = local_id
+            data["external"] = True
+            data["source_available"] = False
+            data["result_cached"] = True
+            return data
         # 外部 API 任务：直接只读查询 71
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
             r = await client.get(f"{MINERU_API}/api/task/{quote(local_id, safe='')}")
@@ -680,6 +911,28 @@ def _require_upstream(task_id: str) -> str:
 
 @app.get("/api/task/{task_id}/markdown")
 async def task_markdown(task_id: str, request: Request):
+    if task_id not in STATE:
+        cached = _cached_result_info(task_id)
+        if cached:
+            root, _rel = cached
+            md_files = sorted(root.glob("*.md"))
+            if not md_files:
+                raise HTTPException(status_code=404, detail="结果 Markdown 不存在")
+            text = await asyncio.to_thread(md_files[0].read_text, "utf-8", "replace")
+            meta = EXTERNAL_CACHE.get(task_id) or {}
+            payload = {
+                "task_id": task_id,
+                "filename": meta.get("filename") or task_id,
+                "md_content": text,
+                "txt_content": text,
+                "status": "completed",
+            }
+            content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body, extra = await _maybe_gzip(
+                content, "application/json", request.headers.get("accept-encoding", "")
+            )
+            return Response(content=body, media_type="application/json",
+                            headers={"Vary": "Accept-Encoding", **extra})
     upstream = _require_upstream(task_id)
     r = await _upstream().get(
         f"{MINERU_API}/api/task/{quote(upstream, safe='')}/markdown",
@@ -698,6 +951,24 @@ async def task_asset(task_id: str, request: Request, path: str = Query(...)):
     ext = Path(path).suffix.lower()
     if ext not in ASSET_EXTS:
         raise HTTPException(status_code=400, detail="不支持的文件类型")
+    if task_id not in STATE:
+        cached = _cached_result_info(task_id)
+        if cached:
+            root, _rel = cached
+            try:
+                target = (root / path).resolve()
+                target.relative_to(root.resolve())
+            except (ValueError, OSError):
+                raise HTTPException(status_code=400, detail="非法路径")
+            if not target.is_file():
+                raise HTTPException(status_code=404, detail="结果文件不存在")
+            content = await asyncio.to_thread(target.read_bytes)
+            media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            body, extra = await _maybe_gzip(
+                content, media_type, request.headers.get("accept-encoding", "")
+            )
+            return Response(content=body, media_type=media_type,
+                            headers={**_asset_headers(), **extra})
     _require_upstream(task_id)
     rel = await _result_rel_for(task_id)
     if not rel:
@@ -718,6 +989,13 @@ async def task_asset(task_id: str, request: Request, path: str = Query(...)):
 
 @app.get("/api/task/{task_id}/download")
 async def task_download(task_id: str):
+    if task_id not in STATE and _cached_result_info(task_id):
+        content = await asyncio.to_thread(_zip_cached_result, task_id)
+        return Response(
+            content=content,
+            media_type="application/zip",
+            headers={"Content-Disposition": f"attachment; filename=mineru-{task_id}.zip"},
+        )
     upstream = _require_upstream(task_id)
     url = f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}"
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -752,8 +1030,9 @@ async def batch_download(task_ids: str = Query(...)):
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_STORED) as out:
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
                 for local_id in ids:
-                    meta = STATE.get(local_id) or {}
-                    upstream = meta.get("upstream_id")
+                    in_state = local_id in STATE
+                    meta = STATE.get(local_id) if in_state else (EXTERNAL_CACHE.get(local_id) or {})
+                    upstream = meta.get("upstream_id") if in_state else local_id
                     base = os.path.splitext(meta.get("filename") or local_id)[0] or local_id
                     base = "".join(ch for ch in base if ch not in '\\/:*?"<>|').strip() or local_id[:8]
                     unique = base
@@ -764,6 +1043,12 @@ async def batch_download(task_ids: str = Query(...)):
                     used_names.add(unique)
                     if not upstream:
                         out.writestr(f"{unique}-未提交.txt", "任务尚未提交到 MinerU")
+                        continue
+                    if not in_state and _cached_result_info(local_id):
+                        try:
+                            out.writestr(f"{unique}.zip", await asyncio.to_thread(_zip_cached_result, local_id))
+                        except Exception as exc:
+                            out.writestr(f"{unique}-下载失败.txt", str(exc))
                         continue
                     try:
                         r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}")
@@ -799,8 +1084,9 @@ async def task_delete(task_id: str):
             _dismiss_upstream(meta["upstream_id"])
         return {"ok": True}
     if EXTERNAL_ID_RE.match(task_id or ""):
-        # 外部 API 任务：只在本 UI 隐藏并持久化，不删除引擎侧记录
+        # 外部 API 任务：隐藏并清理 08 本地缓存副本，不删除引擎侧记录
         _dismiss_upstream(task_id)
+        _remove_external_cache(task_id)
         _result_path_cache.pop(task_id, None)
         return {"ok": True}
     raise HTTPException(status_code=403, detail="外部 API 任务请在 71/MinerU 侧管理")

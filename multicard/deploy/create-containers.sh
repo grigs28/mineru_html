@@ -3,7 +3,7 @@
 # containers.env 变量：CTRL0/CTRL1（每卡控制令牌）、MAINT（维护令牌）、SESSION（会话密钥）
 set -euo pipefail
 source /etc/mineru/containers.env
-IMAGE="${MINERU_IMAGE:-mineru-web:1.2.46}"
+IMAGE="${MINERU_IMAGE:-mineru-web:1.2.51}"
 
 run_card() {
   local name=$1 gpu=$2 apiport=$3 ctlport=$4 idx=$5 ctrl=$6
