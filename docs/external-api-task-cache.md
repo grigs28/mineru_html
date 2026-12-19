@@ -1,4 +1,4 @@
-# 外部 API 任务结果缓存到 08 工作台（v1.2.51）
+# 外部 API 任务结果缓存到 08 工作台（v1.2.52）
 
 ## 背景
 通过 50 路由 / 71 / 70 直接调用 API（`/file_parse`、`/api/upload_with_progress`）创建的任务，会汇总显示在 08 工作台（`http://192.168.0.8:5560/`）。此前这些任务：
@@ -15,7 +15,7 @@
 
 ### 08 工作台（mineru_ui）
 - 后台同步循环（`MINERU_UI_EXTERNAL_CACHE_INTERVAL_S`，默认 3 秒）拉取上游 `/api/tasks`，对状态为 `completed` 且有 `result_path` 的外部任务：
-  1. 下载 `/api/download_zip?task_id=<id>`；
+  1. 流式下载 `/api/download_zip?task_id=<id>`（下载量硬上限同 `MINERU_UI_EXTERNAL_ZIP_MAX_BYTES`）；失败记录按任务 id + result_path 指数退避（上限 `MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S`，默认 300 秒），成功后清除失败记录；
   2. 安全解压到 `/app/data/external_results/<task_id>/`（拒绝绝对路径/`..`/反斜杠，解压总量上限 `MINERU_UI_EXTERNAL_ZIP_MAX_BYTES`，默认 1GB）；
   3. 元数据写入 `/app/data/external_tasks.json`（最多 `MINERU_UI_EXTERNAL_CACHE_MAX`，默认 500 条，超出按缓存时间淘汰）。
 - 列表接口 `/api/tasks` 与 `GET /api/task/{id}` 合并缓存任务：即使引擎容器已停止、上游任务列表为空，已缓存任务仍在 08 列表显示。
@@ -26,4 +26,4 @@
 ## 限制
 - 外部 API 请求未把源 PDF 上传到 08，左栏无本地源文件（提示“外部 API 任务没有本地源文件；解析结果已缓存到 08，可在右侧查看”）。
 - 缓存需在引擎容器空闲 15 秒停止前完成；结果 ZIP 过大或引擎在下载过程中被停止时，该次缓存可能失败（不影响 API 调用方返回结果）。
-- `/file_parse` 成功结果目录现在保留在引擎输出目录，占用会计入引擎生命周期配额；失败请求仍立即回收。
+- `/file_parse` 成功结果目录现在保留在引擎输出目录，与普通结果目录同等受 `output_days` / `output_max_gb` 约束（配额按最旧优先淘汰）；活跃任务的目录受保护；失败请求仍立即回收。

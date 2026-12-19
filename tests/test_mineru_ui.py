@@ -361,3 +361,34 @@ def test_external_cache_persists_result_and_serves_locally(monkeypatch, tmp_path
     assert r.status_code == 200
     assert tid not in ui.EXTERNAL_CACHE
     assert not (tmp_path / "external_results" / tid).exists()
+
+
+def test_batch_download_rejects_invalid_external_ids():
+    from fastapi.testclient import TestClient
+    import mineru_ui.app as ui
+
+    client = TestClient(ui.app)
+    r = client.get("/api/download", params={"task_ids": "../../etc/passwd"})
+    assert r.status_code == 400
+
+
+def test_external_cache_ttl_prune_removes_old_entries(monkeypatch, tmp_path):
+    import time
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_TTL_DAYS", 30)
+    old_tid = "11111111-1111-4111-8111-111111111111"
+    new_tid = "22222222-2222-4222-8222-222222222222"
+    (tmp_path / "external_results" / old_tid).mkdir(parents=True)
+    (tmp_path / "external_results" / new_tid).mkdir(parents=True)
+    now = time.time()
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {
+        old_tid: {"task_id": old_tid, "cached_at": now - 31 * 86400},
+        new_tid: {"task_id": new_tid, "cached_at": now - 86400},
+    })
+    removed = ui._prune_external_cache(now=now)
+    assert removed == 1
+    assert old_tid not in ui.EXTERNAL_CACHE and new_tid in ui.EXTERNAL_CACHE
+    assert not (tmp_path / "external_results" / old_tid).exists()

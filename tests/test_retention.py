@@ -74,7 +74,28 @@ def test_fresh_file_parse_dir_counts_toward_quota(tmp_path):
         now=now,
     )
 
-    # 两个目录合计 1.2 GiB：保留期内的 file_parse 占 0.6 GiB，剩余额度不够 task_old
-    assert "file_parse_fresh" in plan["skipped"]
+    # 两个目录合计 1.2 GiB，超过 1 GiB 配额：保留新的 file_parse，最旧的 task_old 被淘汰
     assert [item["name"] for item in plan["dirs"]] == ["task_old"]
+    assert "file_parse_fresh" not in [item["name"] for item in plan["dirs"]]
     assert plan["usage_bytes"] >= half_gib * 2
+
+
+def test_file_parse_result_dir_obeys_output_days_and_active_skip(tmp_path):
+    now = datetime(2026, 12, 12, 12, 0, 0)
+    old = tmp_path / "file_parse_old"
+    active = tmp_path / "file_parse_active"
+    for d in (old, active):
+        d.mkdir()
+        (d / "x.txt").write_text("x", encoding="utf-8")
+    old_ts = time.mktime((now - timedelta(days=60)).timetuple())
+    os.utime(old, (old_ts, old_ts))
+    os.utime(active, (old_ts, old_ts))
+
+    plan = plan_output_cleanup(
+        tmp_path,
+        {"output_days": 30, "output_max_gb": 100, "failed_days": 7, "task_days": 30},
+        {"file_parse_active"},
+        now=now,
+    )
+    assert [item["name"] for item in plan["dirs"]] == ["file_parse_old"]
+    assert "file_parse_active" in plan["skipped"]

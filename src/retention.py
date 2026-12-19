@@ -99,14 +99,25 @@ def output_stats(output_dir: str | Path) -> dict[str, Any]:
     return {"dirs": dirs, "files": files, "bytes": total}
 
 
-def _active_prefixes(task_manager) -> set[str]:
+def _active_prefixes(task_manager, output_dir: str | Path | None = None) -> set[str]:
     """活跃任务（未结束）的目录前缀，清理时跳过。"""
     prefixes = set()
+    root = Path(output_dir).resolve() if output_dir is not None else None
     try:
         for task in task_manager.tasks.values():
             status = getattr(task.status, "value", task.status)
-            if status in ("pending", "queued", "processing"):
-                prefixes.add(str(task.task_id).replace("-", "_"))
+            if status not in ("pending", "queued", "processing"):
+                continue
+            prefixes.add(str(task.task_id).replace("-", "_"))
+            # /file_parse 等结果目录名不含 task_id：按 result_path 顶层目录保护
+            rp = getattr(task, "result_path", None)
+            if rp and root is not None:
+                try:
+                    rel = Path(rp).resolve().relative_to(root)
+                    if rel.parts:
+                        prefixes.add(rel.parts[0])
+                except (ValueError, OSError):
+                    pass
     except Exception:
         pass
     return prefixes
@@ -131,8 +142,6 @@ def plan_output_cleanup(
     dirs = []
     files = []
     skipped = []
-    # 未过期 file_parse 目录不参与删除，但必须计入容量，否则配额可被 /file_parse 绕过
-    pinned_bytes = 0
     for entry in root.iterdir():
         try:
             stat = entry.stat()
@@ -140,20 +149,7 @@ def plan_output_cleanup(
             continue
         mtime = datetime.fromtimestamp(stat.st_mtime)
         if entry.is_dir():
-            # /file_parse 的 per-request 目录不在 task_manager 里：只清理超过失败保留期的
-            if entry.name.startswith("file_parse_"):
-                size = _dir_size(entry)
-                if mtime < failed_deadline:
-                    dirs.append({
-                        "name": entry.name,
-                        "path": entry,
-                        "mtime": mtime,
-                        "size": size,
-                    })
-                else:
-                    pinned_bytes += size
-                    skipped.append(entry.name)
-                continue
+            # file_parse_* 与普通任务结果目录同等对待：受 output_days / output_max_gb 约束
             if any(entry.name.startswith(prefix) for prefix in active_prefixes):
                 skipped.append(entry.name)
                 continue
@@ -167,12 +163,12 @@ def plan_output_cleanup(
             if mtime < failed_deadline:
                 files.append({"name": entry.name, "path": entry, "mtime": mtime, "size": stat.st_size})
 
-    dirs.sort(key=lambda item: item["mtime"])
     delete_dirs = [item for item in dirs if item["mtime"] < output_deadline]
     remaining = [item for item in dirs if item not in delete_dirs]
     delete_bytes = sum(item["size"] for item in delete_dirs)
-    kept_bytes = pinned_bytes
-    for item in remaining:
+    # 配额：保留最新的目录，从最旧开始淘汰（先保留新结果，删不下的最旧目录）
+    kept_bytes = 0
+    for item in sorted(remaining, key=lambda item: item["mtime"], reverse=True):
         if kept_bytes + item["size"] <= max_bytes:
             kept_bytes += item["size"]
             continue
@@ -193,7 +189,7 @@ def plan_output_cleanup(
 def run_cleanup(output_dir: str | Path, task_manager, base_dir: str | Path, dry_run: bool = False) -> dict[str, Any]:
     """执行清理；返回报告。会同步移除 file_list 与已完成的任务记录。"""
     settings = load_settings(base_dir)
-    plan = plan_output_cleanup(output_dir, settings, _active_prefixes(task_manager))
+    plan = plan_output_cleanup(output_dir, settings, _active_prefixes(task_manager, output_dir))
     deleted_dirs = []
     deleted_files = []
     released = 0

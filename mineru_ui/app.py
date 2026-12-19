@@ -39,7 +39,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.48")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.49")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -49,6 +49,8 @@ EXTERNAL_CACHE_FILE = DATA_DIR / "external_tasks.json"
 EXTERNAL_CACHE_INTERVAL_S = float(os.getenv("MINERU_UI_EXTERNAL_CACHE_INTERVAL_S", "3"))
 EXTERNAL_CACHE_MAX = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_MAX", "500")))
 EXTERNAL_ZIP_MAX_BYTES = int(os.getenv("MINERU_UI_EXTERNAL_ZIP_MAX_BYTES", str(1024 * 1024 * 1024)))
+EXTERNAL_CACHE_TTL_DAYS = max(1, int(os.getenv("MINERU_UI_EXTERNAL_CACHE_TTL_DAYS", "30")))
+EXTERNAL_CACHE_RETRY_MAX_S = max(5.0, float(os.getenv("MINERU_UI_EXTERNAL_CACHE_RETRY_MAX_S", "300")))
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -365,24 +367,47 @@ def _extract_zip_safely(zip_bytes: bytes, dest: Path) -> bool:
 
 
 async def _download_external_zip(task_id: str) -> bytes | None:
-    url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id)}"
+    """流式下载结果 ZIP，硬性限制大小，避免异常/恶意响应占满内存。"""
+    url = f"{MINERU_API}/api/download_zip?task_id={quote(task_id, safe='')}"
+    limit = max(1, EXTERNAL_ZIP_MAX_BYTES)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
-            r = await client.get(url)
+            async with client.stream("GET", url) as r:
+                if r.status_code != 200:
+                    return None
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    if len(buf) + len(chunk) > limit:
+                        return None
+                    buf.extend(chunk)
     except Exception:
         return None
-    if r.status_code != 200 or not r.content:
-        return None
-    return r.content
+    return bytes(buf) if buf else None
 
 
-def _prune_external_cache() -> None:
-    if len(EXTERNAL_CACHE) <= EXTERNAL_CACHE_MAX:
-        return
-    items = sorted(EXTERNAL_CACHE.items(), key=lambda kv: float(kv[1].get("cached_at") or 0))
-    for tid, _meta in items[: len(items) - EXTERNAL_CACHE_MAX]:
-        EXTERNAL_CACHE.pop(tid, None)
-        shutil.rmtree(EXTERNAL_RESULTS_DIR / tid, ignore_errors=True)
+def _prune_external_cache(now: float | None = None) -> int:
+    """按 TTL 与数量上限清理 08 本地外部任务结果缓存；返回清理条数。"""
+    current = time.time() if now is None else now
+    cutoff = current - EXTERNAL_CACHE_TTL_DAYS * 86400
+    removed = 0
+    for tid, meta in list(EXTERNAL_CACHE.items()):
+        cached_at = float(meta.get("cached_at") or 0)
+        if cached_at <= 0 or cached_at < cutoff:
+            EXTERNAL_CACHE.pop(tid, None)
+            shutil.rmtree(EXTERNAL_RESULTS_DIR / tid, ignore_errors=True)
+            removed += 1
+    if len(EXTERNAL_CACHE) > EXTERNAL_CACHE_MAX:
+        items = sorted(EXTERNAL_CACHE.items(), key=lambda kv: float(kv[1].get("cached_at") or 0))
+        for tid, _meta in items[: len(items) - EXTERNAL_CACHE_MAX]:
+            EXTERNAL_CACHE.pop(tid, None)
+            shutil.rmtree(EXTERNAL_RESULTS_DIR / tid, ignore_errors=True)
+            removed += 1
+    if removed:
+        try:
+            _save_external_cache()
+        except Exception:
+            pass
+    return removed
 
 
 async def _cache_external_task(task: dict) -> bool:
@@ -432,6 +457,9 @@ async def _cache_external_task(task: dict) -> bool:
     return True
 
 
+_EXTERNAL_CACHE_FAILURES: dict[str, dict] = {}
+
+
 async def _external_cache_loop() -> None:
     await asyncio.sleep(min(2.0, max(0.5, EXTERNAL_CACHE_INTERVAL_S)))
     while True:
@@ -441,6 +469,7 @@ async def _external_cache_loop() -> None:
                 remote = r.json() if r.status_code == 200 else []
             if isinstance(remote, list):
                 known = {m.get("upstream_id") for m in STATE.values() if m.get("upstream_id")}
+                seen_tids = set()
                 for task in remote:
                     if not isinstance(task, dict):
                         continue
@@ -451,14 +480,32 @@ async def _external_cache_loop() -> None:
                         continue
                     if str(task.get("status") or "").lower() != "completed":
                         continue
-                    if not task.get("result_path"):
+                    result_path = task.get("result_path")
+                    if not result_path:
                         continue
-                    rel = _rel_output_path(task.get("result_path") or "")
+                    rel = _rel_output_path(result_path)
                     if not rel:
                         continue
+                    seen_tids.add(tid)
                     if tid in EXTERNAL_CACHE and (EXTERNAL_RESULTS_DIR / tid / rel).is_dir():
+                        _EXTERNAL_CACHE_FAILURES.pop(tid, None)
                         continue
-                    await _cache_external_task(task)
+                    sig = f"{result_path}"
+                    failure = _EXTERNAL_CACHE_FAILURES.get(tid)
+                    if failure and failure.get("sig") == sig and time.monotonic() < failure.get("next_try", 0):
+                        continue
+                    ok = await _cache_external_task(task)
+                    if ok:
+                        _EXTERNAL_CACHE_FAILURES.pop(tid, None)
+                    else:
+                        attempts = (failure.get("attempts", 0) + 1) if failure and failure.get("sig") == sig else 1
+                        delay = min(EXTERNAL_CACHE_RETRY_MAX_S, 2.0 ** min(attempts, 10))
+                        _EXTERNAL_CACHE_FAILURES[tid] = {
+                            "sig": sig, "attempts": attempts, "next_try": time.monotonic() + delay,
+                        }
+                for tid in list(_EXTERNAL_CACHE_FAILURES.keys()):
+                    if tid not in seen_tids:
+                        _EXTERNAL_CACHE_FAILURES.pop(tid, None)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -627,6 +674,10 @@ async def _local_retention_loop() -> None:
             await _prune_local_tasks()
         except Exception as exc:
             logger.warning(f"本机任务清理失败: {exc}")
+        try:
+            _prune_external_cache()
+        except Exception as exc:
+            logger.warning(f"外部任务缓存清理失败: {exc}")
         await asyncio.sleep(LOCAL_RETENTION_INTERVAL_S)
 
 
@@ -997,7 +1048,7 @@ async def task_download(task_id: str):
             headers={"Content-Disposition": f"attachment; filename=mineru-{task_id}.zip"},
         )
     upstream = _require_upstream(task_id)
-    url = f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}"
+    url = f"{MINERU_API}/api/download_zip?task_id={quote(upstream, safe='')}"
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         try:
             r = await client.get(url)
@@ -1021,6 +1072,9 @@ async def batch_download(task_ids: str = Query(...)):
         raise HTTPException(status_code=400, detail="未选择任务")
     if BATCH_MAX_TASKS > 0 and len(ids) > BATCH_MAX_TASKS:
         raise HTTPException(status_code=400, detail=f"一次最多打包 {BATCH_MAX_TASKS} 个任务")
+    for tid in ids:
+        if tid not in STATE and not EXTERNAL_ID_RE.match(tid):
+            raise HTTPException(status_code=400, detail="非法任务 id")
 
     used_names: set[str] = set()
     tmp = tempfile.NamedTemporaryFile(prefix="mineru-batch-", suffix=".zip", delete=False)
@@ -1051,7 +1105,7 @@ async def batch_download(task_ids: str = Query(...)):
                             out.writestr(f"{unique}-下载失败.txt", str(exc))
                         continue
                     try:
-                        r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(upstream)}")
+                        r = await client.get(f"{MINERU_API}/api/download_zip?task_id={quote(upstream, safe='')}")
                     except httpx.HTTPError as exc:
                         out.writestr(f"{unique}-下载失败.txt", f"{exc}")
                         continue
