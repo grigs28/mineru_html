@@ -32,11 +32,12 @@ DATA_DIR = Path(os.getenv("MINERU_UI_DATA", str(BASE_DIR / "data"))).resolve()
 UPLOAD_DIR = DATA_DIR / "uploads"
 STATE_FILE = DATA_DIR / "tasks.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+DISMISSED_FILE = DATA_DIR / "dismissed.json"
 DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.44")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.45")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -226,11 +227,42 @@ def _load_state() -> dict:
 STATE: dict = _load_state()
 
 
+def _load_dismissed() -> set[str]:
+    """本 UI 中已清除的外部 API 任务 id（仅隐藏，不删引擎侧记录）。"""
+    try:
+        raw = json.loads(DISMISSED_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if not isinstance(raw, list):
+        return set()
+    return {item for item in raw if isinstance(item, str) and EXTERNAL_ID_RE.match(item)}
+
+
+DISMISSED: set[str] = _load_dismissed()
+
+
 def _save_state() -> None:
     with _state_lock:
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(STATE_FILE)
+
+
+def _save_dismissed() -> None:
+    with _state_lock:
+        tmp = DISMISSED_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(DISMISSED), ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(DISMISSED_FILE)
+
+
+def _dismiss_upstream(task_id: str) -> None:
+    """把外部任务 id 记入本 UI 的隐藏列表。"""
+    if not task_id or not EXTERNAL_ID_RE.match(task_id):
+        return
+    if task_id in DISMISSED:
+        return
+    DISMISSED.add(task_id)
+    _save_dismissed()
 
 
 def _public_result_path(data: dict) -> dict:
@@ -372,6 +404,8 @@ async def _prune_local_tasks() -> None:
             STATE.pop(local_id, None)
             _result_path_cache.pop(local_id, None)
             Path(meta.get("source") or "").unlink(missing_ok=True)
+            if upstream:
+                _dismiss_upstream(upstream)
     _save_state()
 
 
@@ -574,7 +608,7 @@ async def list_tasks():
         known_upstreams = {m.get("upstream_id") for m in STATE.values() if m.get("upstream_id")}
         for task in remote or []:
             tid = task.get("task_id")
-            if not tid or tid in known_upstreams:
+            if not tid or tid in known_upstreams or tid in DISMISSED:
                 continue
             item = _public_result_path(dict(task))
             item["external"] = True
@@ -749,14 +783,22 @@ async def batch_download(task_ids: str = Query(...)):
 
 @app.delete("/api/task/{task_id}")
 async def task_delete(task_id: str):
-    if task_id not in STATE:
-        raise HTTPException(status_code=403, detail="外部 API 任务请在 71/MinerU 侧管理")
-    meta = STATE.pop(task_id, None)
-    _result_path_cache.pop(task_id, None)
-    if meta and meta.get("source"):
-        Path(meta["source"]).unlink(missing_ok=True)
-    _save_state()
-    return {"ok": True}
+    if task_id in STATE:
+        meta = STATE.pop(task_id, None)
+        _result_path_cache.pop(task_id, None)
+        if meta and meta.get("source"):
+            Path(meta["source"]).unlink(missing_ok=True)
+        _save_state()
+        # 本地记录删掉后，引擎侧同一任务不能再以“外部任务”身份重新出现
+        if meta and meta.get("upstream_id"):
+            _dismiss_upstream(meta["upstream_id"])
+        return {"ok": True}
+    if EXTERNAL_ID_RE.match(task_id or ""):
+        # 外部 API 任务：只在本 UI 隐藏并持久化，不删除引擎侧记录
+        _dismiss_upstream(task_id)
+        _result_path_cache.pop(task_id, None)
+        return {"ok": True}
+    raise HTTPException(status_code=403, detail="外部 API 任务请在 71/MinerU 侧管理")
 
 
 @app.post("/api/task/{task_id}/retry")

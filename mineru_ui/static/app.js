@@ -143,9 +143,8 @@ function renderTasks() {
   for (const id of [...S.taskSelected]) {
     if (!ids.has(id)) S.taskSelected.delete(id)
   }
-  const selectableTasks = S.tasks.filter((t) => !t.external)
-  const allSelected = selectableTasks.length > 0 && selectableTasks.every((t) => S.taskSelected.has(t.task_id))
-  const someSelected = selectableTasks.some((t) => S.taskSelected.has(t.task_id))
+  const allSelected = S.tasks.length > 0 && S.tasks.every((t) => S.taskSelected.has(t.task_id))
+  const someSelected = S.tasks.some((t) => S.taskSelected.has(t.task_id))
   if (el.taskSelectAll) {
     el.taskSelectAll.checked = allSelected
     el.taskSelectAll.indeterminate = !allSelected && someSelected
@@ -187,21 +186,21 @@ function renderTasks() {
       if (hint) reason = `<div class="task-reason">${escapeHtml(hint)}</div>`
     }
     item.innerHTML = DOMPurify.sanitize(`
-      ${external ? '<span class="task-check-placeholder"></span>' : `<input type="checkbox" class="task-check" ${S.taskSelected.has(task.task_id) ? 'checked' : ''} title="选择任务">`}
+      <input type="checkbox" class="task-check" ${S.taskSelected.has(task.task_id) ? 'checked' : ''} title="选择任务">
       <div class="task-main">
         <div class="task-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
         <div class="task-meta">
           <span class="task-size">${formatSize(task.size)}${queueInfo}</span>
           <span class="task-time">${escapeHtml(taskTimeText(task))}</span>
-          ${external ? '<span class="badge external" title="直接调用 71 API 创建的任务，只读">API</span>' : ''}
+          ${external ? '<span class="badge external" title="直接调用引擎 API 创建的任务">API</span>' : ''}
           <span class="badge ${escapeHtml(status)}" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
         </div>
         ${reason}
         <div class="progress-bar"><i style="width:${Number(task.progress) || 0}%"></i></div>
       </div>
-      ${external ? '<span class="task-del-placeholder"></span>' : `<button class="task-del" type="button" title="删除任务">
+      <button class="task-del" type="button" title="移除任务记录">
         <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
-      </button>`}
+      </button>
     `)
     const checkEl = item.querySelector('.task-check')
     if (checkEl) checkEl.addEventListener('click', (e) => e.stopPropagation())
@@ -213,7 +212,7 @@ function renderTasks() {
     const delEl = item.querySelector('.task-del')
     if (delEl) delEl.addEventListener('click', async (e) => {
       e.stopPropagation()
-      if (!confirm(`删除「${task.filename || task.task_id}」？仅移除本 UI 的记录与源文件。`)) return
+      if (!confirm(`移除「${task.filename || task.task_id}」？仅从本界面移除记录，不删除引擎侧解析结果。`)) return
       try {
         await fetch(`/api/task/${task.task_id}`, { method: 'DELETE' })
         S.taskSelected.delete(task.task_id)
@@ -232,10 +231,10 @@ function renderTasks() {
 }
 
 async function deleteSelectedTasks() {
-  const localIds = new Set(S.tasks.filter((t) => !t.external).map((t) => t.task_id))
-  const ids = [...S.taskSelected].filter((id) => localIds.has(id))
+  const allIds = new Set(S.tasks.map((t) => t.task_id))
+  const ids = [...S.taskSelected].filter((id) => allIds.has(id))
   if (!ids.length) return
-  if (!confirm(`删除选中的 ${ids.length} 个任务记录？`)) return
+  if (!confirm(`移除选中的 ${ids.length} 个任务记录？仅从本界面移除，不删除引擎侧解析结果。`)) return
   for (const id of ids) {
     try { await fetch(`/api/task/${id}`, { method: 'DELETE' }) } catch (e) { /* continue */ }
   }
@@ -244,9 +243,9 @@ async function deleteSelectedTasks() {
 }
 
 async function clearAllTasks() {
-  const ids = S.tasks.filter((t) => !t.external).map((t) => t.task_id)
+  const ids = S.tasks.map((t) => t.task_id)
   if (!ids.length) return
-  if (!confirm(`清空全部 ${ids.length} 个任务记录？仅移除本 UI 的记录与源文件。`)) return
+  if (!confirm(`清空全部 ${ids.length} 个任务记录？仅从本界面移除，不删除引擎侧解析结果。`)) return
   for (const id of ids) {
     try { await fetch(`/api/task/${id}`, { method: 'DELETE' }) } catch (e) { /* continue */ }
   }
@@ -940,7 +939,7 @@ function bindEvents() {
     applySidebar(!el.appRoot.classList.contains('sidebar-collapsed'))
   })
   el.taskSelectAll.addEventListener('change', () => {
-    if (el.taskSelectAll.checked) S.tasks.filter((t) => !t.external).forEach((t) => S.taskSelected.add(t.task_id))
+    if (el.taskSelectAll.checked) S.tasks.forEach((t) => S.taskSelected.add(t.task_id))
     else S.taskSelected.clear()
     renderTasks()
   })
@@ -1073,7 +1072,7 @@ function renderFileList() {
     const external = Boolean(task.external)
     const checked = S.fileSelected.has(task.task_id)
     row.innerHTML = DOMPurify.sanitize(`
-      ${external ? '<span class="task-check-placeholder"></span>' : `<input type="checkbox" class="file-check" ${checked ? 'checked' : ''}>`}
+      <input type="checkbox" class="file-check" ${checked ? 'checked' : ''}>
       <div class="file-row-main">
         <div class="file-row-name" title="${escapeHtml(task.filename || '')}">${escapeHtml(task.filename || task.task_id)}</div>
         <div class="file-row-meta">
@@ -1085,7 +1084,7 @@ function renderFileList() {
       <div class="file-row-actions">
         <button class="mini-btn" data-action="open">打开</button>
         <button class="mini-btn" data-action="download">下载</button>
-        ${external ? '' : '<button class="mini-btn danger" data-action="delete">删除</button>'}
+        <button class="mini-btn danger" data-action="delete">删除</button>
       </div>
     `)
     const fileCheck = row.querySelector('.file-check')
@@ -1108,7 +1107,7 @@ function renderFileList() {
     })
     const fileDel = row.querySelector('[data-action="delete"]')
     if (fileDel) fileDel.addEventListener('click', async () => {
-      if (!confirm(`删除「${task.filename || task.task_id}」？仅移除本 UI 的记录与源文件。`)) return
+      if (!confirm(`移除「${task.filename || task.task_id}」？仅从本界面移除记录，不删除引擎侧解析结果。`)) return
       try {
         await fetch(`/api/task/${task.task_id}`, { method: 'DELETE' })
         S.fileSelected.delete(task.task_id)

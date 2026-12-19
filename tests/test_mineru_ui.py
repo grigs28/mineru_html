@@ -81,14 +81,77 @@ def test_external_task_upstream_and_delete(monkeypatch, tmp_path):
     import mineru_ui.app as ui
 
     monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "DISMISSED_FILE", tmp_path / "dismissed.json")
     external_id = "c760409e-4608-4ac2-9b9e-4b34f82a816a"
     assert ui._require_upstream(external_id) == external_id
 
     client = TestClient(ui.app)
+    # 清空/删除对“外部 API 任务”生效：只在本 UI 隐藏并持久化，不删引擎侧记录
     r = client.delete(f"/api/task/{external_id}")
-    assert r.status_code == 403
+    assert r.status_code == 200
+    assert external_id in ui.DISMISSED
+    assert external_id in (tmp_path / "dismissed.json").read_text(encoding="utf-8")
     r = client.post(f"/api/task/{external_id}/retry")
     assert r.status_code == 403
+
+
+def test_local_task_delete_dismisses_upstream(monkeypatch, tmp_path):
+    import mineru_ui.app as ui
+
+    upstream = "c760409e-4608-4ac2-9b9e-4b34f82a816a"
+    source = tmp_path / "a.pdf"
+    source.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {"id": "local-1", "phase": "submitted", "upstream_id": upstream, "source": str(source)},
+    })
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "DISMISSED_FILE", tmp_path / "dismissed.json")
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+
+    client = TestClient(ui.app)
+    assert client.delete("/api/task/local-1").status_code == 200
+    assert "local-1" not in ui.STATE
+    # 本地记录删掉后，引擎侧同一任务不能以“外部任务”身份重新冒出来
+    assert upstream in ui.DISMISSED
+    assert not source.exists()
+
+
+def test_list_tasks_filters_dismissed_external(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    dismissed = "c760409e-4608-4ac2-9b9e-4b34f82a816a"
+    visible = "d860409e-4608-4ac2-9b9e-4b34f82a816b"
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return [
+                {"task_id": dismissed, "filename": "old.pdf", "status": "completed"},
+                {"task_id": visible, "filename": "new.pdf", "status": "completed"},
+            ]
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return FakeResp()
+
+    monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "DISMISSED", {dismissed})
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    out = asyncio.run(ui.list_tasks())["tasks"]
+    assert [t["task_id"] for t in out] == [visible]
+    assert out[0]["external"] is True
 
 
 def test_local_settings_clamp(monkeypatch, tmp_path):
