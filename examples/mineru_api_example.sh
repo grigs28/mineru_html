@@ -38,9 +38,6 @@ TMP_ROOT="$(mktemp -d)"
 CURL_CFG="$TMP_ROOT/curl.cfg"
 cleanup() {
   rm -rf "$TMP_ROOT"
-  if [ -n "${OUT_TMP:-}" ] && [ -e "$OUT_TMP" ]; then
-    rm -f "$OUT_TMP"
-  fi
 }
 trap cleanup EXIT
 
@@ -61,6 +58,15 @@ parse_upload() {
 parse_status() {
   python3 -I -c 'import sys,json; d=json.load(sys.stdin); print(d.get("status") or "")'
 }
+
+OUT="${FILE%.*}.zip"
+if [ "$OUT" = "$FILE" ]; then
+  OUT="${FILE}.result.zip"
+fi
+if [ -L "$OUT" ] || [ -e "$OUT" ]; then
+  echo "输出文件已存在或为符号链接，拒绝覆盖: $OUT" >&2
+  exit 1
+fi
 
 echo "上传: $FILE -> $BASE/api/upload_with_progress"
 UPLOAD_RESP="$("${CURL[@]}" \
@@ -94,21 +100,40 @@ if [ "$STATUS" != "completed" ]; then
   exit 1
 fi
 
-OUT="${FILE%.*}.zip"
-if [ "$OUT" = "$FILE" ]; then
-  OUT="${FILE}.result.zip"
-fi
-if [ -L "$OUT" ] || [ -e "$OUT" ]; then
-  echo "输出文件已存在或为符号链接，拒绝覆盖: $OUT" >&2
-  exit 1
-fi
 echo "下载结果: $OUT"
-OUT_TMP="$(mktemp "${OUT}.part.XXXXXX")"
-"${CURL[@]}" -o "$OUT_TMP" "$BASE/api/download_zip?object_id=$ZIP_ID"
-if [ -L "$OUT" ] || [ -e "$OUT" ]; then
-  echo "输出文件已存在或为符号链接，拒绝覆盖: $OUT" >&2
+DL_TMP="$TMP_ROOT/result.zip"
+"${CURL[@]}" -o "$DL_TMP" "$BASE/api/download_zip?object_id=$ZIP_ID"
+# 下载文件位于 0700 私有临时目录，确认普通文件且非符号链接
+if [ ! -f "$DL_TMP" ] || [ -L "$DL_TMP" ]; then
+  echo "下载临时文件异常: $DL_TMP" >&2
   exit 1
 fi
-mv -n "$OUT_TMP" "$OUT"
-OUT_TMP=""
+# 使用 O_CREAT|O_EXCL|O_NOFOLLOW 原子创建目标，拒绝覆盖/符号链接竞争
+python3 -I - "$DL_TMP" "$OUT" <<'PY'
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+try:
+    fd = os.open(dst, flags, 0o600)
+except FileExistsError:
+    print(f"输出文件已存在或为符号链接，拒绝覆盖: {dst}", file=sys.stderr)
+    sys.exit(1)
+except OSError as exc:
+    print(f"无法创建输出文件 {dst}: {exc}", file=sys.stderr)
+    sys.exit(1)
+ok = False
+try:
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+        shutil.copyfileobj(inp, out, 1024 * 1024)
+    os.fsync(out.fileno())
+    ok = True
+finally:
+    if not ok:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+PY
 echo "完成: $OUT"
