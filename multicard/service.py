@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
@@ -210,6 +213,10 @@ class MultiCardService:
         self._state_path: Path | None = Path(settings.state_file) if settings.state_file else None
         self._state_dirty = False
         self._state_last_save = 0.0
+        self._push_pending: set[str] = set()
+        self._push_inflight: set[str] = set()
+        self._push_failures: dict[str, dict] = {}
+        self._push_http: httpx.AsyncClient | None = None
         self._load_persisted_state()
 
     # ── 宿主机持久化 / 停容器只读辅助 ──────────────────────────
@@ -234,8 +241,12 @@ class MultiCardService:
                     continue
                 if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu not in self.cards:
                     continue
-                self.task_records[tid] = {"task": dict(task), "gpu": gpu,
-                                          "updated_at": float(rec.get("updated_at") or 0)}
+                loaded = {"task": dict(task), "gpu": gpu,
+                          "updated_at": float(rec.get("updated_at") or 0)}
+                for extra in ("pushed", "push_state", "pushed_at"):
+                    if extra in rec:
+                        loaded[extra] = rec[extra]
+                self.task_records[tid] = loaded
                 self.task_map[tid] = gpu
         for attr, key in (
             ("task_objects", "task_objects"),
@@ -348,6 +359,244 @@ class MultiCardService:
                 return True
         return False
 
+    def _ingest_configured(self) -> bool:
+        return bool(self.settings.ingest_url and self.settings.ingest_token)
+
+    def _task_result_rel(self, tid: str) -> str:
+        task = self.task_record(tid) or {}
+        rel = str(task.get("result_path") or "").replace("\\", "/").strip()
+        for prefix in ("./output/", "/app/output/", "output/", "/output/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+        rel = rel.strip("/")
+        if not rel:
+            return ""
+        parts = rel.split("/")
+        if any(p in ("", ".", "..") or "\\" in p for p in parts):
+            return ""
+        return rel
+
+    def _has_pending_push(self, gpu: int) -> bool:
+        if not self._ingest_configured():
+            return False
+        for source in (self._push_pending, self._push_inflight):
+            for tid in source:
+                rec = self.task_records.get(tid)
+                if isinstance(rec, dict) and rec.get("gpu") == gpu and rec.get("pushed") is not True:
+                    return True
+        return False
+
+    def _find_push_source(self, tid: str) -> Path | None:
+        root = self.task_output_root(tid)
+        rel = self._task_result_rel(tid)
+        if root is None or not rel:
+            return None
+        try:
+            result_dir = (root / rel).resolve()
+            result_dir.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        src_dir = result_dir / "source"
+        if not src_dir.is_dir():
+            return None
+        try:
+            for item in sorted(src_dir.iterdir()):
+                if item.is_file() and not item.is_symlink():
+                    try:
+                        item.resolve().relative_to(src_dir.resolve())
+                    except (OSError, ValueError):
+                        continue
+                    return item
+        except OSError:
+            return None
+        return None
+
+    @staticmethod
+    def _build_push_zip(result_dir: Path, rel: str) -> str | None:
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="mineru-push-", suffix=".zip")
+            os.close(fd)
+            base = result_dir.resolve()
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                if base.is_file():
+                    zf.write(base, rel)
+                else:
+                    for item in sorted(base.rglob("*")):
+                        if not item.is_file() or item.is_symlink():
+                            continue
+                        try:
+                            resolved = item.resolve()
+                            resolved.relative_to(base)
+                        except (OSError, ValueError):
+                            continue
+                        zf.write(resolved, f"{rel}/{item.relative_to(base).as_posix()}")
+            return tmp_path
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            return None
+
+    async def _push_task_to_08(self, tid: str) -> tuple[bool, str | None]:
+        rec = self.task_records.get(tid)
+        if not isinstance(rec, dict):
+            return False, "no_record"
+        task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
+        status = str(task.get("status") or "").lower()
+        if status not in ("completed", "failed"):
+            return False, "not_terminal"
+        rel = self._task_result_rel(tid)
+        top = self._task_top_rel(tid)
+        out_root = self.task_output_root(tid)
+        result_dir = None
+        if out_root is not None and rel:
+            try:
+                cand = (out_root / rel).resolve()
+                cand.relative_to(out_root)
+                if cand.exists():
+                    result_dir = cand
+            except (OSError, ValueError):
+                result_dir = None
+        zip_path = None
+        source_path = self._find_push_source(tid)
+        source_name = source_path.name if source_path else ""
+        try:
+            if status == "completed" and result_dir is not None and rel:
+                zip_path = await asyncio.to_thread(self._build_push_zip, result_dir, rel)
+                if not zip_path:
+                    return False, "zip_failed"
+            out_obj = self.output_objects.get(top) if top else None
+            meta = dict(task)
+            meta.update({
+                "task_id": self.task_objects.get(tid) or tid,
+                "local_id": tid,
+                "object_id": self.task_objects.get(tid) or "",
+                "zip_object_id": self.zip_objects.get(tid) or "",
+                "output_object_id": out_obj or "",
+                "output_top": top,
+                "server_id": self.config.server_id,
+                "result_rel": rel,
+                "source_name": source_name,
+            })
+            if self._push_http is None:
+                self._push_http = httpx.AsyncClient(
+                    timeout=httpx.Timeout(self.settings.ingest_timeout_s),
+                    follow_redirects=False,
+                )
+            fhs = []
+            files = {}
+            try:
+                if zip_path:
+                    fh = open(zip_path, "rb")
+                    fhs.append(fh)
+                    files["result"] = (f"{tid}.zip", fh, "application/zip")
+                if source_path is not None:
+                    fh2 = open(source_path, "rb")
+                    fhs.append(fh2)
+                    files["source"] = (source_name, fh2, "application/octet-stream")
+                kwargs = {
+                    "headers": {"X-Ingest-Token": self.settings.ingest_token},
+                    "data": {"meta": json.dumps(meta, ensure_ascii=False)},
+                }
+                if files:
+                    kwargs["files"] = files
+                r = await self._push_http.post(self.settings.ingest_url, **kwargs)
+            finally:
+                for fh in fhs:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+            if r.status_code != 200:
+                return False, f"http_{r.status_code}"
+            try:
+                data = r.json()
+            except Exception:
+                return False, "bad_json"
+            if not (isinstance(data, dict) and data.get("ok")):
+                return False, "not_ok"
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{type(exc).__name__}"
+        finally:
+            if zip_path and os.path.exists(zip_path):
+                try:
+                    os.unlink(zip_path)
+                except OSError:
+                    pass
+
+    def _seed_push_pending(self) -> None:
+        for tid, rec in self.task_records.items():
+            if not isinstance(rec, dict):
+                continue
+            task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
+            status = str(task.get("status") or "").lower()
+            if status in ("completed", "failed") and rec.get("pushed") is not True:
+                self._push_pending.add(tid)
+
+    async def _push_once(self) -> None:
+        if not self._ingest_configured():
+            return
+        now = time.monotonic()
+        async with self._lock:
+            candidates = [
+                tid for tid in self._push_pending
+                if tid not in self._push_inflight
+                and self.task_records.get(tid, {}).get("pushed") is not True
+            ]
+        for tid in candidates:
+            failure = self._push_failures.get(tid)
+            if failure and now < float(failure.get("next_try", 0)):
+                continue
+            async with self._lock:
+                if tid in self._push_inflight:
+                    continue
+                self._push_inflight.add(tid)
+            try:
+                ok, err = await self._push_task_to_08(tid)
+            except asyncio.CancelledError:
+                async with self._lock:
+                    self._push_inflight.discard(tid)
+                raise
+            if ok:
+                async with self._lock:
+                    rec = self.task_records.get(tid)
+                    if isinstance(rec, dict):
+                        rec["pushed"] = True
+                        rec["push_state"] = "done"
+                        rec["pushed_at"] = time.time()
+                    self._push_pending.discard(tid)
+                    self._push_failures.pop(tid, None)
+                    self._state_dirty = True
+                    gpu = rec.get("gpu") if isinstance(rec, dict) else None
+                    if gpu in self.cards:
+                        self._touch_active(self.cards[gpu])
+                    self._push_inflight.discard(tid)
+                self._persist_state(force=True)
+            else:
+                async with self._lock:
+                    self._push_inflight.discard(tid)
+                    prev = self._push_failures.get(tid) or {}
+                    attempts = int(prev.get("attempts") or 0) + 1
+                    delay = min(self.settings.ingest_retry_max_s, 2.0 ** min(attempts, 8))
+                    self._push_failures[tid] = {
+                        "attempts": attempts, "next_try": time.monotonic() + delay,
+                    }
+
+    async def _push_loop(self) -> None:
+        while not self._shutdown.is_set():
+            try:
+                await self._push_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise
+
     def _prune_task_records_locked(self) -> None:
         max_records = max(100, int(self.settings.max_task_records))
         while len(self.task_records) > max_records:
@@ -356,6 +605,8 @@ class MultiCardService:
                 if tid in self._report_pending:
                     continue
                 if self._task_active_anywhere(tid):
+                    continue
+                if self._ingest_configured() and rec.get("pushed") is not True:
                     continue
                 st = str((rec.get("task") or {}).get("status") or "")
                 if st in ("completed", "failed") or tid in self._drop_after_report:
@@ -394,6 +645,11 @@ class MultiCardService:
             )
             self._bg_tasks.append(
                 asyncio.create_task(self._report_loop(), name="mineru-ctrl-report")
+            )
+        if self._ingest_configured():
+            self._seed_push_pending()
+            self._bg_tasks.append(
+                asyncio.create_task(self._push_loop(), name="mineru-ctrl-push")
             )
 
     async def stop(self) -> None:
@@ -1028,6 +1284,7 @@ class MultiCardService:
                         or card.busy != 0
                         or card.placement_refs != 0
                         or self._read_block_active(card, self._clock())
+                        or self._has_pending_push(card.spec.gpu)
                     ):
                         return False
                     if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
@@ -1074,6 +1331,7 @@ class MultiCardService:
                     or card.lease is None
                     or card.busy != 0
                     or self._read_block_active(card, self._clock())
+                    or self._has_pending_push(card.spec.gpu)
                 ):
                     return False
                 lease = card.lease
@@ -1098,6 +1356,7 @@ class MultiCardService:
                         card.model_state not in ("ready", "loaded_hot")
                         or card.busy != 0
                         or self._read_block_active(card, self._clock())
+                        or self._has_pending_push(card.spec.gpu)
                     ):
                         return False
                     card.model_state = "unloading"
@@ -1328,12 +1587,22 @@ class MultiCardService:
                 prev_rec = self.task_records.get(tid)
                 prev_task = prev_rec.get("task") if isinstance(prev_rec, dict) else None
                 if prev_task != rec_task:
-                    self.task_records[tid] = {"task": rec_task, "gpu": gpu, "updated_at": now}
+                    new_rec = dict(prev_rec) if isinstance(prev_rec, dict) else {}
+                    new_rec.update({"task": rec_task, "gpu": gpu, "updated_at": now})
+                    self.task_records[tid] = new_rec
                     self._state_dirty = True
                     if str(rec_task.get("status") or "") in ("completed", "failed") and (
                         not isinstance(prev_task, dict) or prev_task.get("status") != rec_task.get("status")
                     ):
                         force_persist = True
+                rec_now = self.task_records.get(tid)
+                if (
+                    self._ingest_configured()
+                    and isinstance(rec_now, dict)
+                    and rec_now.get("pushed") is not True
+                    and str(rec_task.get("status") or "").lower() in ("completed", "failed")
+                ):
+                    self._push_pending.add(tid)
                 status = str(task.get("status") or "")
                 if status:
                     previous = card.tasks.get(tid)
@@ -1493,7 +1762,7 @@ class MultiCardService:
                     card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
                 return
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
-            if self._read_block_active(card, now):
+            if self._read_block_active(card, now) or self._has_pending_push(card.spec.gpu):
                 return
             if disallowed or card.yield_requested:
                 await self._unload_model_only(card, force=True)
@@ -1546,6 +1815,7 @@ class MultiCardService:
             and card.busy == 0
             and card.placement_refs == 0
             and not self._read_block_active(card, now)
+            and not self._has_pending_push(card.spec.gpu)
         ):
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if disallowed or card.yield_requested:
@@ -1571,6 +1841,9 @@ class MultiCardService:
         if self._api_http is not None:
             await self._api_http.aclose()
             self._api_http = None
+        if self._push_http is not None:
+            await self._push_http.aclose()
+            self._push_http = None
 
     # ── 只读请求在途/对象映射辅助 ─────────────────────────────
     def _mark_work_active(self, card: CardState, now: float | None = None) -> None:

@@ -759,3 +759,104 @@ def test_ensure_cache_lock_cleanup_on_unknown(monkeypatch, tmp_path):
     assert asyncio.run(ui._ensure_cache_for_task(tid)) is None
     assert ui._CACHE_LOCKS == {}
     assert ui._center_negative_hit(tid) is True
+
+
+def test_ingest_endpoint_auth_and_store(monkeypatch, tmp_path):
+    import io
+    import json
+    import zipfile
+    from fastapi.testclient import TestClient
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "INGEST_TOKEN", "ingest-secret")
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "_save_external_cache", lambda: None)
+
+    async def fake_list(_client):
+        return []
+    monkeypatch.setattr(ui, "_fetch_center_task_list", fake_list)
+
+    tid = "obj_" + "a" * 32
+    rel = f"file_parse_{'b' * 32}/doc/vlm"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(f"{rel}/doc.md", "# ingested")
+        zf.writestr(f"{rel}/structured_content.json", json.dumps({"pages": []}))
+    meta = {
+        "task_id": tid, "local_id": "loc-1", "filename": "x.pdf", "size": 123,
+        "status": "completed", "result_path": f"./output/{rel}",
+        "result_rel": rel, "upload_time": "2026-12-19T21:00:00",
+    }
+    client = TestClient(ui.app)
+    # 鉴权失败
+    r = client.post("/internal/ingest/task", data={"meta": json.dumps(meta)},
+                    files={"result": ("r.zip", buf.getvalue(), "application/zip")})
+    assert r.status_code == 401
+    r = client.post("/internal/ingest/task", headers={"X-Ingest-Token": "wrong"},
+                    data={"meta": json.dumps(meta)},
+                    files={"result": ("r.zip", buf.getvalue(), "application/zip")})
+    assert r.status_code == 401
+
+    r = client.post(
+        "/internal/ingest/task",
+        headers={"X-Ingest-Token": "ingest-secret"},
+        data={"meta": json.dumps(meta)},
+        files={
+            "result": ("r.zip", buf.getvalue(), "application/zip"),
+            "source": ("x.pdf", b"%PDF-1.4 source", "application/pdf"),
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True and body["result_cached"] is True and body["source_available"] is True
+    assert tid in ui.EXTERNAL_CACHE and ui.EXTERNAL_CACHE[tid]["ingested"] is True
+
+    tasks = client.get("/api/tasks").json()["tasks"]
+    assert any(t["task_id"] == tid and t["filename"] == "x.pdf" and t["result_cached"] for t in tasks)
+    r = client.get(f"/api/task/{tid}/markdown")
+    assert r.status_code == 200 and r.json()["md_content"] == "# ingested"
+    r = client.get(f"/api/task/{tid}/source")
+    assert r.status_code == 200 and r.content == b"%PDF-1.4 source"
+    r = client.get(f"/api/task/{tid}/download")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/zip")
+    # 结果 ZIP 混入其它目录必须拒绝
+    bad = io.BytesIO()
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(f"{rel}/doc.md", "# ok")
+        zf.writestr("other/secret.txt", "x")
+    r = client.post(
+        "/internal/ingest/task",
+        headers={"X-Ingest-Token": "ingest-secret"},
+        data={"meta": json.dumps(meta)},
+        files={"result": ("r.zip", bad.getvalue(), "application/zip")},
+    )
+    assert r.status_code == 400
+
+    # 已隐藏任务：ACK 但不落盘
+    hidden = "obj_" + "c" * 32
+    ui.DISMISSED.add(hidden)
+    meta_hidden = dict(meta, task_id=hidden)
+    r = client.post(
+        "/internal/ingest/task",
+        headers={"X-Ingest-Token": "ingest-secret"},
+        data={"meta": json.dumps(meta_hidden)},
+        files={"result": ("r.zip", buf.getvalue(), "application/zip")},
+    )
+    assert r.status_code == 200 and r.json().get("skipped") == "dismissed"
+    assert hidden not in ui.EXTERNAL_CACHE
+
+    # 失败任务仅元数据
+    failed = "obj_" + "d" * 32
+    meta_failed = {"task_id": failed, "filename": "bad.pdf", "status": "failed"}
+    r = client.post(
+        "/internal/ingest/task",
+        headers={"X-Ingest-Token": "ingest-secret"},
+        data={"meta": json.dumps(meta_failed)},
+    )
+    assert r.status_code == 200 and r.json()["result_cached"] is False
+    assert failed in ui.EXTERNAL_CACHE

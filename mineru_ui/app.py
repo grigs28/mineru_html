@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 import mimetypes
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -40,7 +41,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.56")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.57")
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
@@ -49,6 +50,9 @@ CENTER_PAGE_LIMIT = 200
 CENTER_META_TTL_S = float(os.getenv("MINERU_UI_CENTER_META_TTL_S", "5"))
 CENTER_NEGATIVE_TTL_S = float(os.getenv("MINERU_UI_CENTER_NEGATIVE_TTL_S", "10"))
 CENTER_LIST_DETAIL_MAX = max(0, int(os.getenv("MINERU_UI_CENTER_LIST_DETAIL_MAX", "50")))
+INGEST_TOKEN = os.getenv("MINERU_UI_INGEST_TOKEN", "").strip()
+INGEST_MAX_BYTES = max(0, int(os.getenv("MINERU_UI_INGEST_MAX_BYTES", "0")))  # 0=不限制
+INGEST_MIN_FREE_BYTES = max(0, int(os.getenv("MINERU_UI_INGEST_MIN_FREE_BYTES", str(1024 ** 3))))
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -524,14 +528,18 @@ def _prune_external_cache(now: float | None = None) -> int:
     cutoff = current - EXTERNAL_CACHE_TTL_DAYS * 86400
     removed = 0
     for tid, meta in list(EXTERNAL_CACHE.items()):
+        if isinstance(meta, dict) and meta.get("ingested"):
+            continue  # 控制器推送的权威任务数据不自动淘汰，删除由 /api/task/{id} 手动执行
         cached_at = float(meta.get("cached_at") or 0)
         if cached_at <= 0 or cached_at < cutoff:
             EXTERNAL_CACHE.pop(tid, None)
             _ZIP_OBJECT_IDS.pop(tid, None)
             shutil.rmtree(EXTERNAL_RESULTS_DIR / tid, ignore_errors=True)
             removed += 1
-    if len(EXTERNAL_CACHE) > EXTERNAL_CACHE_MAX:
-        items = sorted(EXTERNAL_CACHE.items(), key=lambda kv: float(kv[1].get("cached_at") or 0))
+    prunable = [(tid, meta) for tid, meta in EXTERNAL_CACHE.items()
+                if not (isinstance(meta, dict) and meta.get("ingested"))]
+    if len(prunable) > EXTERNAL_CACHE_MAX:
+        items = sorted(prunable, key=lambda kv: float(kv[1].get("cached_at") or 0))
         for tid, _meta in items[: len(items) - EXTERNAL_CACHE_MAX]:
             EXTERNAL_CACHE.pop(tid, None)
             _ZIP_OBJECT_IDS.pop(tid, None)
@@ -1459,13 +1467,14 @@ async def _list_tasks_center() -> dict:
     for gid, cache in list(EXTERNAL_CACHE.items()):
         if gid in seen_gids or gid in DISMISSED or gid in state_by_upstream:
             continue
-        if not _cached_result_info(gid):
+        cached_now = _cached_result_info(gid)
+        if cached_now is None and not (isinstance(cache, dict) and cache.get("ingested")):
             continue
         task = dict(cache)
         task["task_id"] = gid
         task["external"] = True
         task["source_available"] = _cached_source_info(gid) is not None
-        task["result_cached"] = True
+        task["result_cached"] = cached_now is not None
         out.append(task)
     for local_id, meta in STATE.items():
         upstream = meta.get("upstream_id")
@@ -1569,11 +1578,11 @@ async def _merged_status(local_id: str) -> dict:
         if not _valid_external_id(local_id):
             raise HTTPException(status_code=400, detail="非法任务 id")
         cached = EXTERNAL_CACHE.get(local_id)
-        if isinstance(cached, dict) and _cached_result_info(local_id):
+        if isinstance(cached, dict) and (_cached_result_info(local_id) or cached.get("ingested")):
             data = dict(cached)
             data["task_id"] = local_id
             data["external"] = True
-            data["result_cached"] = True
+            data["result_cached"] = _cached_result_info(local_id) is not None
             data["source_available"] = _cached_source_info(local_id) is not None
             return data
         try:
@@ -1909,6 +1918,173 @@ async def task_retry(task_id: str):
     _save_state()
     _enqueue(task_id)
     return {"ok": True}
+
+
+def _safe_ingest_rel(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    rel = _rel_output_path(value).replace("\\", "/").strip("/")
+    if not rel or rel.startswith("/"):
+        return None
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") or "\\" in p for p in parts):
+        return None
+    return rel
+
+
+def _safe_source_name(name: object) -> str | None:
+    raw = str(name or "").replace("\\", "/").split("/")[-1].strip()
+    if not raw or raw in (".", ".."):
+        return None
+    raw = "".join(ch for ch in raw if ch not in "\x00\r\n:\"\\")  # 禁止控制符/路径分隔符
+    if not raw:
+        return None
+    if Path(raw).suffix.lower() not in UPLOAD_EXTS:
+        return None
+    return raw[:200]
+
+
+async def _save_upload_to_temp(upload: UploadFile, directory: Path, prefix: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp_path = directory / f"{prefix}{uuid.uuid4().hex}"
+    total = 0
+    last_check = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if INGEST_MAX_BYTES > 0 and total > INGEST_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="ingest file too large")
+                if total - last_check >= 16 * 1024 * 1024:
+                    last_check = total
+                    free = _disk_free_bytes(directory)
+                    if free < 0 or free <= INGEST_MIN_FREE_BYTES + len(chunk):
+                        raise HTTPException(status_code=507, detail="磁盘空间不足")
+                out.write(chunk)
+        free = _disk_free_bytes(directory)
+        if free < 0 or free <= INGEST_MIN_FREE_BYTES:
+            raise HTTPException(status_code=507, detail="磁盘空间不足")
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
+@app.post("/internal/ingest/task")
+async def ingest_task(
+    request: Request,
+    meta: str = Form(...),
+    result: UploadFile | None = File(None),
+    source: UploadFile | None = File(None),
+):
+    """70/71 控制器推送任务元数据 + 结果 ZIP + 源文件到 08，08 确认后控制器才允许停容器。"""
+    if not INGEST_TOKEN:
+        raise HTTPException(status_code=503, detail="ingest 未配置")
+    got = request.headers.get("x-ingest-token") or ""
+    if not got or not secrets.compare_digest(got, INGEST_TOKEN):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        meta_obj = json.loads(meta)
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid meta")
+    if not isinstance(meta_obj, dict):
+        raise HTTPException(status_code=400, detail="invalid meta")
+    key = meta_obj.get("task_id") or meta_obj.get("local_id")
+    if not _is_store_id(key):
+        raise HTTPException(status_code=400, detail="invalid task_id")
+    if key in DISMISSED:
+        return {"ok": True, "task_id": key, "skipped": "dismissed"}
+    status = str(meta_obj.get("status") or "completed").lower()
+    rel = None
+    if result is not None:
+        rel = _safe_ingest_rel(meta_obj.get("result_rel") or meta_obj.get("result_path"))
+        if not rel:
+            raise HTTPException(status_code=400, detail="invalid result path")
+    result_tmp = None
+    source_tmp = None
+    tmp_dir = None
+    source_available = False
+    try:
+        if result is not None:
+            result_tmp = await _save_upload_to_temp(result, EXTERNAL_RESULTS_DIR, f".ingestzip-{key}-")
+        source_name = None
+        if source is not None:
+            source_name = _safe_source_name(source.filename or "source.pdf")
+            if source_name:
+                source_tmp = await _save_upload_to_temp(source, EXTERNAL_RESULTS_DIR, f".ingestsrc-{key}-")
+        cache_meta = {
+            k: v for k, v in meta_obj.items()
+            if k not in ("task_id", "result_rel", "source_name")
+        }
+        cache_meta.update({
+            "task_id": key,
+            "external": True,
+            "ingested": True,
+            "result_cached": False,
+            "source_available": False,
+            "cached_at": time.time(),
+        })
+        if result_tmp is not None:
+            tmp_dir = EXTERNAL_RESULTS_DIR / f".ingest-{key}-{uuid.uuid4().hex}"
+            tmp_dir.mkdir(parents=True, exist_ok=False)
+            if not _extract_zip_safely(result_tmp, tmp_dir, allowed_prefix=rel):
+                raise HTTPException(status_code=400, detail="invalid result zip")
+            target_root = tmp_dir / rel
+            if not target_root.is_dir():
+                raise HTTPException(status_code=400, detail="result path mismatch")
+            if source_tmp is not None and source_name:
+                src_dir = target_root / "source"
+                src_dir.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(shutil.copyfile, source_tmp, src_dir / source_name)
+            source_available = _source_file_in_root(target_root) is not None
+            cache_meta.update({
+                "status": "completed",
+                "result_cached": True,
+                "source_available": source_available,
+                "cached_rel": rel,
+                "result_path": f"./output/{rel}",
+            })
+            dest = EXTERNAL_RESULTS_DIR / key
+            with _external_lock:
+                if key in DISMISSED:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return {"ok": True, "task_id": key, "skipped": "dismissed"}
+                if dest.exists():
+                    shutil.rmtree(dest, ignore_errors=True)
+                tmp_dir.rename(dest)
+                EXTERNAL_CACHE[key] = cache_meta
+                _ZIP_OBJECT_IDS.pop(key, None)
+                _prune_external_cache()
+            tmp_dir = None
+        else:
+            cache_meta.update({
+                "status": status or "failed",
+                "result_cached": False,
+                "source_available": False,
+            })
+            with _external_lock:
+                if key in DISMISSED:
+                    return {"ok": True, "task_id": key, "skipped": "dismissed"}
+                EXTERNAL_CACHE[key] = cache_meta
+                _prune_external_cache()
+        await asyncio.to_thread(_save_external_cache)
+        _CENTER_DETAIL_CACHE.pop(key, None)
+        _CENTER_NEGATIVE_CACHE.pop(key, None)
+        return {
+            "ok": True,
+            "task_id": key,
+            "result_cached": bool(cache_meta.get("result_cached")),
+            "source_available": source_available,
+        }
+    finally:
+        for item in (result_tmp, source_tmp):
+            if item is not None and item.exists():
+                item.unlink(missing_ok=True)
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @app.get("/")

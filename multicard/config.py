@@ -65,6 +65,10 @@ class Settings:
     retry_backoff_s: float = 2.0
     state_file: str = ""
     max_task_records: int = 10000
+    ingest_url: str = ""
+    ingest_token: str = ""
+    ingest_timeout_s: float = 3600.0
+    ingest_retry_max_s: float = 300.0
     status_token: str = ""
 
     @classmethod
@@ -114,6 +118,10 @@ class Settings:
             retry_backoff_s=float(os.getenv("MINERU_CTRL_RETRY_BACKOFF_S", "2.0")),
             state_file=os.getenv("MINERU_CTRL_STATE_FILE", "/var/lib/mineru-controller/state.json").strip(),
             max_task_records=max(100, int(os.getenv("MINERU_CTRL_MAX_TASK_RECORDS", "10000"))),
+            ingest_url=os.getenv("MINERU_CTRL_INGEST_URL", "").strip(),
+            ingest_token=os.getenv("MINERU_CTRL_INGEST_TOKEN", "").strip(),
+            ingest_timeout_s=max(10.0, float(os.getenv("MINERU_CTRL_INGEST_TIMEOUT_S", "3600"))),
+            ingest_retry_max_s=max(5.0, float(os.getenv("MINERU_CTRL_INGEST_RETRY_MAX_S", "300"))),
             status_token=os.getenv("MINERU_CTRL_TOKEN", "").strip(),
         )
 

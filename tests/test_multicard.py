@@ -1819,3 +1819,85 @@ def test_read_hold_and_touch_use_absolute_baseline():
         assert service._read_block_active(card, clock["t"]) is False
         await service.end_read(0, touch=False)
     asyncio.run(run())
+
+
+def test_controller_pushes_source_result_to_08_and_gates_unload(tmp_path):
+    import httpx
+
+    async def run():
+        host = tmp_path / "host_out"
+        top = "file_parse_push"
+        result_dir = host / top / "doc" / "vlm"
+        (result_dir / "source").mkdir(parents=True)
+        (result_dir / "doc.md").write_text("# push", encoding="utf-8")
+        (result_dir / "source" / "x.pdf").write_bytes(b"%PDF-1.4 push")
+        spec = CardSpec(gpu=0, api_url="http://127.0.0.1:27860", control_url="http://127.0.0.1:27861",
+                        control_token="tok", container="mineru-web-0", host_output_dir=str(host))
+        settings = _settings(
+            center_placement=True, workers=2, state_file=str(tmp_path / "state.json"),
+            ingest_url="http://08.local/internal/ingest/task", ingest_token="ingest-tok",
+        )
+        config = FakeConfig(allowed=(0,), server_id="srv-70")
+        lease = FakeLeaseClient()
+        control = FakeControl()
+        clock = {"t": 1000.0}
+        service = MultiCardService({0: spec}, settings, config, lease, control, clock=lambda: clock["t"])
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L0", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.last_active = clock["t"]
+        card.read_base_active = clock["t"]
+        await service.register_placement_objects("plc_p", ["tid-p"])
+
+        class Resp:
+            def json(self):
+                return [{
+                    "task_id": "tid-p", "filename": "x.pdf", "size": 15,
+                    "status": "completed", "result_path": f"./output/{top}/doc/vlm",
+                }]
+
+        async def fake_get(_url):
+            return Resp()
+
+        service.control_client_http_get = fake_get
+        await service._poll_card(0, card)
+        assert "tid-p" in service._push_pending
+        assert service._has_pending_push(0) is True
+        clock["t"] += 100
+        assert await service._unload_and_release(card) is False
+
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["path"] = request.url.path
+            seen["token"] = request.headers.get("x-ingest-token")
+            seen["content_type"] = request.headers.get("content-type", "")
+            body = request.content
+            seen["body"] = body
+            return httpx.Response(200, json={"ok": True, "task_id": "obj_tid-p"})
+
+        push_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        service._push_http = push_client
+        try:
+            await service._push_once()
+        finally:
+            await push_client.aclose()
+            service._push_http = None
+        assert seen["path"] == "/internal/ingest/task"
+        assert seen["token"] == "ingest-tok"
+        assert "multipart/form-data" in seen["content_type"]
+        body = seen["body"]
+        assert b'name="meta"' in body
+        assert b'"task_id": "obj_tid-p"' in body
+        assert b'"result_rel": "file_parse_push/doc/vlm"' in body
+        assert b'"source_name": "x.pdf"' in body
+        assert b'name="result"' in body and b'filename="tid-p.zip"' in body
+        assert b'name="source"' in body and b'filename="x.pdf"' in body
+        assert b"PK\x03\x04" in body  # 结果 ZIP 已随 multipart 发送
+        assert service.task_records["tid-p"]["pushed"] is True
+        assert "tid-p" not in service._push_pending
+        assert service._has_pending_push(0) is False
+        # 确认 ACK 后空闲计时被刷新（从确认时刻起重新给 15s）
+        assert card.last_active == clock["t"]
+    asyncio.run(run())
