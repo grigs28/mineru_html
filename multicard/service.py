@@ -1382,20 +1382,19 @@ class MultiCardService:
         async with self._lock:
             card = self.cards.get(gpu)
             if card is not None:
-                now = self._clock()
                 if card.read_refs == 0:
-                    card.read_hold_started = now
+                    card.read_hold_started = self._clock()
                 card.read_refs += 1
-                card.last_active = now
 
-    async def end_read(self, gpu: int) -> None:
+    async def end_read(self, gpu: int, touch: bool = True) -> None:
         async with self._lock:
             card = self.cards.get(gpu)
             if card is not None:
                 card.read_refs = max(0, card.read_refs - 1)
                 if card.read_refs == 0:
                     card.read_hold_started = 0.0
-                card.last_active = self._clock()
+                if touch:
+                    card.last_active = self._clock()
 
     async def resolve_object_reference(self, value: str) -> str | None:
         """中心重写后的对象定位值 → 本地任务 ID（支持全局 obj_ 或 zip local_id/top）。"""

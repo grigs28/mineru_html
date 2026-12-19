@@ -371,11 +371,13 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                                  query: str | None = None) -> Response:
         """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。"""
         await service.begin_read(card.spec.gpu)
+        touch = False
         try:
             resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query)
+            touch = resp.status_code < 400
             return resp
         finally:
-            await service.end_read(card.spec.gpu)
+            await service.end_read(card.spec.gpu, touch=touch)
 
     def _primary_card() -> CardState:
         allowed = service.allowed_cards()
