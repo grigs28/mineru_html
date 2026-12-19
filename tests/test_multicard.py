@@ -1726,6 +1726,7 @@ def test_persisted_state_and_static_reads_after_container_stop(tmp_path):
         await service._poll_card(0, service.cards[0])
         await service._flush_reports_and_objects()
         assert state_file.is_file()
+        assert (state_file.stat().st_mode & 0o777) == 0o600
         assert "tid-1" in service.task_records
 
         # 模拟控制器重启：从宿主机状态文件恢复任务索引与对象映射

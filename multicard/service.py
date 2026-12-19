@@ -279,6 +279,7 @@ class MultiCardService:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_name(self._state_path.name + ".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.chmod(0o600)
             tmp.replace(self._state_path)
             self._state_dirty = False
             self._state_last_save = now
