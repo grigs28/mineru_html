@@ -82,7 +82,7 @@ mineru_html/
 
 ## 🔌 API 速查
 
-完整文档见 `docs/API调用说明.md`，交互式文档 `/docs`（Swagger）、`/redoc`。
+完整文档见 `docs/MinerU API调用说明.md`，交互式文档 `/docs`（Swagger）、`/redoc`。
 
 ```bash
 # 上传（自动创建任务并入队；可选 source=ui 标记来源，默认 api）

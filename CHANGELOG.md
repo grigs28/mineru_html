@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.79] - 2026-12-20
+
+### 📚 外部 API 说明改版（8088 入口 + Aster API Key + WebUI 管理结果）
+- `docs/API调用说明.md` 更名为 `docs/MinerU API调用说明.md`，按 Aster 中心 `/ocr/mineru/*` 对外契约重写（8088 HTTP 外部入口/8443 HTTPS 说明、Aster API Key `X-Api-Key`、全局 `obj_...` 对象、已登记/未登记路由、下载与源文件获取、错误与并发说明）
+- 新增 `examples/mineru_api_example.sh`：读取 `MINERU_API_KEY`/`MINERU_API_KEY_FILE`，经 8088 完成上传→轮询→下载 ZIP，不含任何明文密钥
+- 文档补充 08 WebUI（http://192.168.0.8:5560/）可查看/预览/下载/删除外部 API 与页面任务的源文件和结果；说明控制器推送与外部 Key owner 隔离关系
+- 更新 README/CLAUDE 文档引用
+
 ## [1.2.78] - 2026-12-20
 
 ### 🐛 控制器根路径本地返回，避免 /ocr/mineru/ 空闲时 502
