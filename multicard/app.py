@@ -1,6 +1,7 @@
 """MinerU 多卡控制器 HTTP 入口：对外保持原 MinerU API，内部按卡转发。"""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import secrets
@@ -9,7 +10,7 @@ from urllib.parse import parse_qs, quote, unquote
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .config import Settings
@@ -229,6 +230,79 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         )
         return resp, r
 
+    def _forward_headers(card: CardState, request: Request, path: str) -> tuple[str, dict[str, str]]:
+        url = f"{card.spec.api_url}{path}"
+        if request.url.query:
+            url += "?" + request.url.query
+        headers = {}
+        for k, v in request.headers.items():
+            lk = k.lower()
+            if lk in HOP_HEADERS or lk.startswith("x-aster-") or lk in ("x-agent-token", "x-node-token"):
+                continue
+            headers[k] = v
+        headers["Accept-Encoding"] = "identity"
+        return url, headers
+
+    async def _forward_upload_stream(card: CardState, request: Request, path: str) -> tuple[Response, httpx.Response | None]:
+        """upload_with_progress：请求体流式转发，响应为小 JSON（需解析 task_ids/注册对象）。"""
+        url, headers = _forward_headers(card, request, path)
+        timeout = httpx.Timeout(connect=5.0, read=settings.forward_timeout_s, write=settings.forward_timeout_s, pool=10.0)
+        req = proxy_client.build_request(request.method, url, headers=headers, content=request.stream(), timeout=timeout)
+        try:
+            r = await proxy_client.send(req)
+        except httpx.TimeoutException:
+            return JSONResponse({"error": "upstream_timeout"}, status_code=504), None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("forward to gpu %s failed: %s", card.spec.gpu, type(exc).__name__)
+            return JSONResponse({"error": "upstream_unreachable"}, status_code=502), None
+        resp_headers = {}
+        for k, v in r.headers.items():
+            lk = k.lower()
+            if lk in HOP_HEADERS or lk in ("content-encoding", "content-length"):
+                continue
+            resp_headers[k] = v
+        resp = Response(content=r.content, status_code=r.status_code, headers=resp_headers,
+                        media_type=r.headers.get("content-type"))
+        return resp, r
+
+    async def _forward_file_parse_stream(card: CardState, request: Request, path: str, cleanup):
+        """file_parse：请求体和 ZIP 响应都流式转发，流结束/异常时执行 cleanup。"""
+        url, headers = _forward_headers(card, request, path)
+        timeout = httpx.Timeout(connect=5.0, read=settings.forward_timeout_s, write=settings.forward_timeout_s, pool=10.0)
+        req = proxy_client.build_request(request.method, url, headers=headers, content=request.stream(), timeout=timeout)
+        try:
+            r = await proxy_client.send(req, stream=True)
+        except httpx.TimeoutException:
+            await cleanup()
+            return JSONResponse({"error": "upstream_timeout"}, status_code=504)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("forward to gpu %s failed: %s", card.spec.gpu, type(exc).__name__)
+            await cleanup()
+            return JSONResponse({"error": "upstream_unreachable"}, status_code=502)
+        resp_headers = {}
+        for k, v in r.headers.items():
+            lk = k.lower()
+            if lk in HOP_HEADERS or lk in ("content-encoding", "content-length"):
+                continue
+            resp_headers[k] = v
+
+        async def _body():
+            try:
+                async for chunk in r.aiter_raw():
+                    yield chunk
+            finally:
+                try:
+                    await r.aclose()
+                finally:
+                    await cleanup()
+
+        return StreamingResponse(
+            _body(),
+            status_code=r.status_code,
+            headers=resp_headers,
+            media_type=r.headers.get("content-type"),
+        )
+
     def _primary_card() -> CardState:
         allowed = service.allowed_cards()
         if allowed:
@@ -296,13 +370,16 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def proxy(full_path: str, request: Request):
         path = "/" + full_path
-        body = await request.body()
+        body = None
+        if path not in WORK_PATHS:
+            body = await request.body()
 
         # 1) 触发工作的路径：选卡/租约/加载后转发
         if path in WORK_PATHS:
             if not service.cards:
                 return JSONResponse({"error": "no_cards_configured"}, status_code=503)
-            if settings.center_placement:
+            placed = bool(settings.center_placement)
+            if placed:
                 try:
                     card = await service.acquire_for_placed_work(request.headers)
                 except PlacementRejected as exc:
@@ -314,35 +391,56 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                     return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
                 except Exception:
                     return JSONResponse({"error": "adopt_unknown"}, status_code=503)
+            else:
                 try:
-                    resp, raw = await _forward(card, request, path, body, settings.forward_timeout_s)
-                    if path == "/api/upload_with_progress" and raw is not None and raw.status_code == 200:
+                    card = await service.acquire_for_work(prefer_existing=(path == "/api/queue/start"))
+                except ServiceError as exc:
+                    return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+
+            async def _cleanup():
+                await service.release_inflight(card.spec.gpu)
+                if placed:
+                    await service.release_placement_ref(card.spec.gpu)
+
+            if path == "/file_parse":
+                return await _forward_file_parse_stream(card, request, path, _cleanup)
+            if path == "/api/upload_with_progress":
+                try:
+                    resp, raw = await _forward_upload_stream(card, request, path)
+                    if raw is not None and raw.status_code == 200:
                         try:
-                            ids = parse_task_ids(raw.json())
+                            payload = raw.json()
+                            ids = parse_task_ids(payload)
                         except Exception:
+                            payload = None
                             ids = []
                         if ids:
                             await service.register_tasks(card.spec.gpu, ids)
+                        if placed and ids and isinstance(payload, dict):
+                            placement_id = request.headers.get("x-aster-placement-id", "")
+                            try:
+                                mapped = await service.register_placement_objects(placement_id, ids)
+                            except Exception as exc:  # noqa: BLE001
+                                log.warning("register objects failed: %s", type(exc).__name__)
+                                return JSONResponse({"error": "object_register_failed"}, status_code=503)
+                            if not all(m.get("object_id") for m in mapped):
+                                return JSONResponse({"error": "object_register_failed"}, status_code=503)
+                            global_ids = [m["object_id"] for m in mapped]
+                            payload = dict(payload)
+                            payload["task_ids"] = global_ids
+                            payload["object_ids"] = global_ids
+                            payload["urls"] = [m["url"] for m in mapped]
+                            return JSONResponse(payload, status_code=raw.status_code)
                     return resp
                 finally:
-                    await service.release_inflight(card.spec.gpu)
-                    await service.release_placement_ref(card.spec.gpu)
-            try:
-                card = await service.acquire_for_work(prefer_existing=(path == "/api/queue/start"))
-            except ServiceError as exc:
-                return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+                    await _cleanup()
+            # /api/queue/start（小请求）
+            body = await request.body()
             try:
                 resp, raw = await _forward(card, request, path, body, settings.forward_timeout_s)
-                if path == "/api/upload_with_progress" and raw is not None and raw.status_code == 200:
-                    try:
-                        ids = parse_task_ids(raw.json())
-                    except Exception:
-                        ids = []
-                    if ids:
-                        await service.register_tasks(card.spec.gpu, ids)
                 return resp
             finally:
-                await service.release_inflight(card.spec.gpu)
+                await _cleanup()
 
         # 2) 全局文件列表 / 全局写操作：聚合或广播到所有卡
         if path == "/api/file_list" and request.method in ("GET", "HEAD"):

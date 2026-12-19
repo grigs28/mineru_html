@@ -178,6 +178,10 @@ class MultiCardService:
         self._bg_tasks: list[asyncio.Task] = []
         self._api_http: httpx.AsyncClient | None = None
         self._heartbeat_error: str | None = None
+        self.task_objects: dict[str, str] = {}
+        self._task_object_urls: dict[str, str] = {}
+        self._report_pending: dict[str, str] = {}
+        self._reported_status: dict[str, str] = {}
 
     # ── 生命周期 ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -202,6 +206,9 @@ class MultiCardService:
         if self.settings.center_placement:
             self._bg_tasks.append(
                 asyncio.create_task(self._heartbeat_loop(), name="mineru-ctrl-heartbeat")
+            )
+            self._bg_tasks.append(
+                asyncio.create_task(self._report_loop(), name="mineru-ctrl-report")
             )
 
     async def stop(self) -> None:
@@ -1104,7 +1111,15 @@ class MultiCardService:
                 card.task_since.setdefault(tid, now)
                 status = str(task.get("status") or "")
                 if status:
+                    previous = card.tasks.get(tid)
                     card.tasks[tid] = status
+                    if (
+                        self.settings.center_placement
+                        and status != previous
+                        and tid in self.task_objects
+                        and status != self._reported_status.get(tid)
+                    ):
+                        self._report_pending[tid] = status
             # 上游任务消失（如容器重启/任务被删）：超过缓冲时间后清掉，避免 busy 永远 >0
             for tid in list(card.tasks.keys()):
                 if tid in seen:
@@ -1237,7 +1252,68 @@ class MultiCardService:
             await self._api_http.aclose()
             self._api_http = None
 
-    # ── 中心 placement / 心跳 ──────────────────────────────────
+    # ── 中心 placement / 心跳 / 对象注册 ───────────────────────
+    async def register_placement_objects(self, placement_id: str, task_ids: list[str]) -> list[dict[str, str]]:
+        """把 upload_with_progress 创建的任务注册为全局对象，返回 [{local_id,object_id,url}]。"""
+        objects = [
+            {"kind": "task", "local_id": tid, "local_path": f"/api/task/{tid}", "status": "queued"}
+            for tid in task_ids
+        ]
+        returned = await self.lease_client.register_objects(placement_id, objects)
+        by_local = {
+            str(item.get("local_id")): item
+            for item in returned
+            if isinstance(item, dict) and item.get("local_id")
+        }
+        mapped: list[dict[str, str]] = []
+        async with self._lock:
+            for tid in task_ids:
+                item = by_local.get(tid) or {}
+                oid = str(item.get("object_id") or "")
+                url = str(item.get("url") or "")
+                if oid:
+                    self.task_objects[tid] = oid
+                    self._task_object_urls[tid] = url
+                    self._reported_status[tid] = "queued"
+                mapped.append({"local_id": tid, "object_id": oid, "url": url})
+        return mapped
+
+    async def _report_loop(self) -> None:
+        while not self._shutdown.is_set():
+            try:
+                async with self._lock:
+                    pending = list(self._report_pending.items())[:100]
+                if pending:
+                    objects = []
+                    for tid, status in pending:
+                        oid = self.task_objects.get(tid)
+                        if not oid:
+                            continue
+                        objects.append({
+                            "object_id": oid,
+                            "status": status,
+                            "local_path": f"/api/task/{tid}",
+                        })
+                    if objects:
+                        ok = await self.lease_client.report_objects(objects)
+                        if ok:
+                            async with self._lock:
+                                for item in objects:
+                                    for tid, oid in self.task_objects.items():
+                                        if oid == item["object_id"]:
+                                            if self._report_pending.get(tid) == item["status"]:
+                                                self._report_pending.pop(tid, None)
+                                            self._reported_status[tid] = item["status"]
+                                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise
+
     def heartbeat_models(self) -> list[dict[str, Any]]:
         """按中心契约生成本节点全部卡的 models[] 心跳（每卡一行）。"""
         now = self._clock()

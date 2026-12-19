@@ -184,6 +184,45 @@ class LeaseClient:
             raise AdoptError(r.status_code, "shape_mismatch_mem")
         return data
 
+    async def register_objects(self, placement_id: str, objects: list[dict]) -> list[dict]:
+        try:
+            r = await self._http.post(
+                f"{self._base}/api/cluster/objects/register",
+                json={"placement_id": placement_id, "objects": objects},
+                headers=self._headers(),
+                timeout=20.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise LeaseError(f"objects/register 失败: {type(exc).__name__}") from exc
+        if r.status_code != 200:
+            raise LeaseError(f"objects/register HTTP {r.status_code}")
+        try:
+            data = r.json()
+        except Exception as exc:
+            raise LeaseError("objects/register 响应不是 JSON") from exc
+        items = data.get("objects") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(items, list):
+            raise LeaseError("objects/register 响应非法")
+        return items
+
+    async def report_objects(self, objects: list[dict]) -> bool:
+        try:
+            r = await self._http.post(
+                f"{self._base}/api/cluster/objects/report",
+                json={"objects": objects},
+                headers=self._headers(),
+                timeout=15.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise LeaseError(f"objects/report 失败: {type(exc).__name__}") from exc
+        if r.status_code != 200:
+            raise LeaseError(f"objects/report HTTP {r.status_code}")
+        try:
+            data = r.json()
+        except Exception:
+            return False
+        return isinstance(data, dict) and data.get("ok") is True
+
     async def heartbeat(self, domain: str, models: list[dict]) -> dict:
         body = {
             "domain": str(domain).upper(),

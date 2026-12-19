@@ -682,15 +682,11 @@ async def parse_files(
         suffix_list = []
 
         for file, file_path in zip(files, file_paths):
-            content = await file.read()
             # 创建临时文件以便使用read_fn
             # 服务端生成临时名，避免用上传文件名拼路径
             temp_path = out_dir / f"temp_{uuid.uuid4().hex}{file_path.suffix.lower() or '.pdf'}"
             try:
-                with open(temp_path, "wb") as f:
-                    f.write(content)
-                # 及时释放原始上传内容，避免整批请求体同时驻留内存
-                del content
+                await _stream_upload_to_path(file, str(temp_path))
                 pdf_bytes = read_fn(temp_path)
                 pdf_bytes_list.append(pdf_bytes)
                 pdf_file_names.append(sanitize_filename(file_path.stem))
@@ -1865,6 +1861,19 @@ async def find_pdf(q: str):
         logger.exception(e)
         return JSONResponse(status_code=500, content={"error": f"查找失败: {str(e)}"})
 
+async def _stream_upload_to_path(upload_file, dest_path: str) -> int:
+    """把 UploadFile 分块写入磁盘，避免 GB 级文件整体读入内存。"""
+    total = 0
+    with open(dest_path, "wb") as out:
+        while True:
+            chunk = await upload_file.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            total += len(chunk)
+    return total
+
+
 # 新增的任务管理API端点
 @app.post("/api/upload_with_progress")
 async def upload_with_progress(files: List[UploadFile] = File(...), source: str = Form("api"), tier: str = Form("standard")):
@@ -1907,10 +1916,8 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
                 output_path = os.path.join("./output", f"{task_id}_{file.filename}")
                 _ensure_output_dir()
                 
-                content = await file.read()
-                with open(output_path, "wb") as f:
-                    f.write(content)
-                task_manager.tasks[task_id].size = len(content)  # v0.9.5: 记录文件大小
+                size = await _stream_upload_to_path(file, output_path)
+                task_manager.tasks[task_id].size = size  # v0.9.5: 记录文件大小
                 task_manager.tasks[task_id].tier = tier
 
                 # 重置任务状态为PENDING并加入队列
@@ -1924,10 +1931,8 @@ async def upload_with_progress(files: List[UploadFile] = File(...), source: str 
                 output_path = os.path.join("./output", f"{task_id}_{file.filename}")
                 _ensure_output_dir()
                 
-                content = await file.read()
-                with open(output_path, "wb") as f:
-                    f.write(content)
-                task_manager.tasks[task_id].size = len(content)  # v0.9.5: 记录文件大小
+                size = await _stream_upload_to_path(file, output_path)
+                task_manager.tasks[task_id].size = size  # v0.9.5: 记录文件大小
                 task_manager.tasks[task_id].tier = tier
 
                 # 更新任务状态为已上传

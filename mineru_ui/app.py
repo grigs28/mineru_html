@@ -40,7 +40,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.53")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.54")
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -655,14 +655,14 @@ async def _submit_one(local_id: str) -> None:
         _save_state()
         return
     try:
-        content = source.read_bytes()
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             await _ensure_queue_running(client)
-            resp = await client.post(
-                f"{MINERU_API}/api/upload_with_progress",
-                files={"files": (meta.get("filename") or local_id, content, "application/octet-stream")},
-                data={"source": "api", "tier": meta.get("tier") or "standard"},
-            )
+            with open(source, "rb") as fh:
+                resp = await client.post(
+                    f"{MINERU_API}/api/upload_with_progress",
+                    files={"files": (meta.get("filename") or local_id, fh, "application/octet-stream")},
+                    data={"source": "api", "tier": meta.get("tier") or "standard"},
+                )
         if resp.status_code == 200:
             task_ids = resp.json().get("task_ids") or []
             if task_ids:
@@ -869,14 +869,20 @@ async def upload(files: list[UploadFile] = File(...), source: str = Form("api"),
         suffix = Path(f.filename or "").suffix.lower()
         if suffix not in UPLOAD_EXTS:
             raise HTTPException(status_code=400, detail=f"不支持的文件类型: {suffix or '未知'}")
-        raw = await f.read()
         local_id = uuid.uuid4().hex
         local_path = UPLOAD_DIR / f"{local_id}{suffix}"
-        local_path.write_bytes(raw)
+        size = 0
+        with open(local_path, "wb") as out:
+            while True:
+                chunk = await f.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                size += len(chunk)
         meta = {
             "id": local_id,
             "filename": f.filename,
-            "size": len(raw),
+            "size": size,
             "source": str(local_path),
             "created_at": time.time(),
             "upstream_id": None,

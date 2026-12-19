@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.61] - 2026-12-19
+
+### ✨ 流式转发与中心对象注册（placement 模式第二/三阶段）
+- 控制器代理：`/api/upload_with_progress` 请求体 `request.stream()` 流式转发、响应小 JSON；`/file_parse` 请求与 ZIP 响应均流式（StreamingResponse），流结束/异常时释放 inflight/placement_ref；`/api/queue/start` 保持小体
+- 中心模式 upload 响应：engine 返回本地 task_ids 后，控制器通过 `POST /api/cluster/objects/register` 注册 `kind=task`（local_path=/api/task/<id>, status=queued），返回前将 `task_ids` 替换为全局 `obj_...` 并附 `object_ids`/`urls`；注册失败返回 503 且不返回本地 ID
+- 任务状态上报：轮询到已注册任务状态变化时进入待上报队列，`_report_loop` 批量调用 `POST /api/cluster/objects/report`
+- 引擎 `/api/upload_with_progress`、`/file_parse` 上传改分块流式落盘（不再 `file.read()` 整包进内存）；08 `/api/upload` 与 `_submit_one` 改流式写盘/流式 multipart 提交（UI 版本 1.0.54）
+- 新增 Flow 测试（注册/ID 替换/头剥离/共享租约），全量测试通过
+
 ## [1.2.60] - 2026-12-19
 
 ### ✨ MinerU 控制器接入 Aster 中心 placement/adopt（默认关闭，待维护窗口切换）

@@ -88,6 +88,20 @@ class FakeLeaseClient:
         self.heartbeats.append({"domain": domain, "models": models})
         return {"ok": True, "yield_leases": []}
 
+    async def register_objects(self, placement_id: str, objects: list[dict]) -> list[dict]:
+        self.registered = getattr(self, "registered", [])
+        self.registered.append({"placement_id": placement_id, "objects": objects})
+        return [
+            {"kind": obj["kind"], "local_id": obj["local_id"],
+             "object_id": "obj_" + obj["local_id"], "url": f"/ocr/mineru/api/task/obj_{obj['local_id']}"}
+            for obj in objects
+        ]
+
+    async def report_objects(self, objects: list[dict]) -> bool:
+        self.reported = getattr(self, "reported", [])
+        self.reported.append(objects)
+        return True
+
     async def acquire(self, gpu: int, ttl_s: int, wait_s: float) -> Lease:
         if gpu in self.busy:
             raise LeaseTimeout("busy")
@@ -1314,10 +1328,15 @@ def test_controller_app_center_placement_adopt_and_strip_headers():
             assert seen_headers == []
             # 合法 placement：adopt 后转发到指定卡，X-Aster-* 不泄漏给卡容器
             r = await client.post("/api/upload_with_progress", content=b"x", headers=hdrs)
-            assert r.status_code == 200 and r.json()["task_ids"] == ["t1"]
+            assert r.status_code == 200
+            data = r.json()
+            assert data["task_ids"] == ["obj_t1"]  # 返回前注册并替换为全局 ID
+            assert data["object_ids"] == ["obj_t1"]
+            assert data["urls"] == ["/ocr/mineru/api/task/obj_t1"]
             assert lease.adopt_calls and lease.adopt_calls[0]["placement_id"] == "plc_app1"
             assert lease.acquired == []  # 不调用旧 acquire
             assert seen_headers and not any(k.lower().startswith("x-aster-") for k in seen_headers[0])
+            assert lease.registered and lease.registered[0]["placement_id"] == "plc_app1"
             card = service.cards[0]
             assert card.placement_refs == 0 and card.inflight == 0
             # 错误 group 被拒绝
