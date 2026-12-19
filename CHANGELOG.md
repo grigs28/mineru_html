@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.65] - 2026-12-19
+
+### 🛡️ yield 生命周期/竞态与租约释放 TOCTOU 修复
+- yield 绑定具体租约（lease_id/epoch 或 group_id+gpus），`_tick_card`/准入前自动清理失效 yield，避免 lease 已释放后永久拒单死锁；心跳 `available=false` 反映 yield 中
+- adopt 返回后在锁内再次检查 yield（期间命中则拒绝并归还未安装的新租约，按已 adopt 返回 503 yielding 而非 not_admitted）；等待循环分配/激活前再次检查
+- `_release_if_unused` 不再先清 `card.lease`：先置 unloading 阻止准入，shield 执行 release 成功后才清 lease；失败恢复 lease 走 tick 退避重试，取消也会等待释放完成后正确恢复
+
 ## [1.2.64] - 2026-12-19
 
 ### 🛡️ 控制器流式代理慢流/清理/对象映射加固
