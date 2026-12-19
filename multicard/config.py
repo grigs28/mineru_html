@@ -51,6 +51,7 @@ class Settings:
     body_idle_timeout_s: float = 60.0
     body_total_timeout_s: float = 600.0
     read_hold_max_s: float = 300.0
+    read_touch_max_s: float = 120.0
     lease_ttl_s: int = 900
     lease_renew_ratio: float = 0.4
     work_wait_s: float = 600.0
@@ -97,6 +98,7 @@ class Settings:
             body_idle_timeout_s=max(1.0, float(os.getenv("MINERU_CTRL_BODY_IDLE_TIMEOUT_S", "60"))),
             body_total_timeout_s=max(60.0, float(os.getenv("MINERU_CTRL_BODY_TOTAL_TIMEOUT_S", "600"))),
             read_hold_max_s=max(1.0, float(os.getenv("MINERU_CTRL_READ_HOLD_MAX_S", "300"))),
+            read_touch_max_s=max(0.0, float(os.getenv("MINERU_CTRL_READ_TOUCH_MAX_S", "120"))),
             lease_ttl_s=int(os.getenv("MINERU_CTRL_LEASE_TTL_S", "900")),
             lease_renew_ratio=float(os.getenv("MINERU_CTRL_LEASE_RENEW_RATIO", "0.4")),
             work_wait_s=float(os.getenv("MINERU_CTRL_WORK_WAIT_S", "600")),

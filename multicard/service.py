@@ -36,6 +36,7 @@ class CardState:
     task_last_seen: dict[str, float] = field(default_factory=dict)
     inflight: int = 0
     last_active: float = 0.0
+    read_base_active: float = 0.0  # 最近一次真实工作活跃时间（只读续命上限基准）
     next_try_at: float = 0.0
     renew_retry_at: float = 0.0
     release_retry_at: float = 0.0
@@ -613,7 +614,7 @@ class MultiCardService:
                             card = my_loading
                             card.reserved_by = None
                             card.inflight += 1
-                            card.last_active = self._clock()
+                            self._mark_work_active(card)
                             assigned = True
                             return card
                         else:
@@ -629,7 +630,7 @@ class MultiCardService:
                             if ready_existing:
                                 card = min(ready_existing, key=lambda c: (c.busy, c.spec.gpu))
                                 card.inflight += 1
-                                card.last_active = self._clock()
+                                self._mark_work_active(card)
                                 assigned = True
                                 return card
                         spare = [
@@ -640,7 +641,7 @@ class MultiCardService:
                         if spare:
                             card = min(spare, key=lambda c: (c.busy, c.spec.gpu))
                             card.inflight += 1
-                            card.last_active = self._clock()
+                            self._mark_work_active(card)
                             assigned = True
                             return card
                         now = self._clock()
@@ -678,7 +679,7 @@ class MultiCardService:
                             if ready and not loading:
                                 card = min(ready, key=lambda c: (c.busy, c.spec.gpu))
                                 card.inflight += 1
-                                card.last_active = self._clock()
+                                self._mark_work_active(card)
                                 assigned = True
                                 return card
                 if time.monotonic() >= deadline:
@@ -697,7 +698,7 @@ class MultiCardService:
                 return
             card.inflight = max(0, card.inflight - 1)
             if card.busy == 0:
-                card.last_active = self._clock()
+                self._mark_work_active(card)
 
     async def register_tasks(self, gpu: int, task_ids: list[str]) -> None:
         async with self._lock:
@@ -710,7 +711,7 @@ class MultiCardService:
                     self.task_map[tid] = gpu
                     card.tasks[tid] = "pending"
                     card.task_since[tid] = now
-            card.last_active = now
+            self._mark_work_active(card, now)
 
     def card_for_task(self, task_id: str) -> CardState | None:
         gpu = self.task_map.get(task_id)
@@ -807,7 +808,7 @@ class MultiCardService:
                     return
                 async with self._lock:
                     card.model_state = "ready"
-                    card.last_active = self._clock()
+                    self._mark_work_active(card)
                     card.last_error = None
         except asyncio.CancelledError:
             if acquired is not None:
@@ -1202,9 +1203,9 @@ class MultiCardService:
                         self._report_pending[tid] = "failed"
                         self._drop_after_report.add(tid)
             if card.busy > 0:
-                card.last_active = now
+                self._mark_work_active(card, now)
             elif was_busy > 0:
-                card.last_active = now
+                self._mark_work_active(card, now)
 
     async def control_client_http_get(self, url: str) -> httpx.Response:
         """任务轮询用的 GET（独立于 /control 客户端）。"""
@@ -1370,6 +1371,12 @@ class MultiCardService:
             self._api_http = None
 
     # ── 只读请求在途/对象映射辅助 ─────────────────────────────
+    def _mark_work_active(self, card: CardState, now: float | None = None) -> None:
+        """真实工作/队列活跃：刷新空闲计时并重置只读续命上限基准。"""
+        ts = self._clock() if now is None else now
+        card.last_active = ts
+        card.read_base_active = ts
+
     def _read_block_active(self, card: CardState, now: float) -> bool:
         """只读在途是否仍阻止卸载；单次/连续读最长推迟 read_hold_max_s，避免无限占卡。"""
         if card.read_refs <= 0:
@@ -1394,7 +1401,12 @@ class MultiCardService:
                 if card.read_refs == 0:
                     card.read_hold_started = 0.0
                 if touch:
-                    card.last_active = self._clock()
+                    now = self._clock()
+                    base = card.read_base_active if card.read_base_active > 0 else card.last_active
+                    cap = base + max(0.0, float(self.settings.read_touch_max_s))
+                    candidate = min(now, cap)
+                    if candidate > card.last_active:
+                        card.last_active = candidate
 
     async def resolve_object_reference(self, value: str) -> str | None:
         """中心重写后的对象定位值 → 本地任务 ID（支持全局 obj_ 或 zip local_id/top）。"""
@@ -1861,7 +1873,7 @@ class MultiCardService:
                             card.reserved_by = None
                             card.inflight += 1
                             card.placement_refs += 1
-                            card.last_active = self._clock()
+                            self._mark_work_active(card)
                             assigned = True
                             return card
                         if card.model_state in ("idle", "loaded_hot", "error"):
@@ -1873,7 +1885,7 @@ class MultiCardService:
                         if card.model_state == "ready" and card.lease is not None:
                             card.inflight += 1
                             card.placement_refs += 1
-                            card.last_active = self._clock()
+                            self._mark_work_active(card)
                             assigned = True
                             return card
                         if (
@@ -1914,7 +1926,7 @@ class MultiCardService:
                 return
             card.placement_refs = max(0, card.placement_refs - 1)
             if card.placement_refs == 0 and card.busy == 0:
-                card.last_active = self._clock()
+                self._mark_work_active(card)
 
     # ── 状态输出 ────────────────────────────────────────────────
     def health(self) -> dict[str, Any]:

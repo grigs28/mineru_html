@@ -1626,3 +1626,26 @@ def test_proxy_rejects_unknown_object_id_and_rewrites_download():
         finally:
             await proxy_client.aclose()
     asyncio.run(run())
+
+
+def test_sequential_reads_cannot_extend_idle_beyond_read_touch_max():
+    import dataclasses
+
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        service.settings = dataclasses.replace(service.settings, read_touch_max_s=10.0)
+        card = service.cards[0]
+        card.last_active = clock["t"]
+        card.read_base_active = clock["t"]
+        for _ in range(4):
+            clock["t"] += 5
+            await service.begin_read(0)
+            await service.end_read(0, touch=True)
+        # 只读最多把 last_active 推到基准 + 10s，不能无限续命
+        assert card.last_active == card.read_base_active + 10.0
+        assert clock["t"] == card.read_base_active + 20.0
+        # 真实工作活跃重置基准
+        service._mark_work_active(card, clock["t"])
+        assert card.last_active == clock["t"]
+        assert card.read_base_active == clock["t"]
+    asyncio.run(run())
