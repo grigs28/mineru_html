@@ -545,6 +545,20 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def proxy(full_path: str, request: Request):
         path = "/" + full_path
+        if path == "/" and request.method in ("GET", "HEAD"):
+            # 引擎容器是 headless 且空闲会停止；根路径由控制器本地返回服务信息，
+            # 避免中心 /ocr/mineru/ 入口因引擎未运行返回 502。
+            h = service.health()
+            return JSONResponse({
+                "ok": True,
+                "service": "mineru",
+                "controller": "mineru-multicard",
+                "version": __version__,
+                "state": h.get("state"),
+                "center_placement": bool(settings.center_placement),
+                "health": "/ocr/mineru/health",
+                "tasks": "/ocr/mineru/api/tasks",
+            })
         body = None
         if path == "/api/queue/start":
             # 小请求：先读完（带空闲超时），再拿卡，避免 slowloris 占着卡名额

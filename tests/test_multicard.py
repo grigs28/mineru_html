@@ -1901,3 +1901,31 @@ def test_controller_pushes_source_result_to_08_and_gates_unload(tmp_path):
         # 确认 ACK 后空闲计时被刷新（从确认时刻起重新给 15s）
         assert card.last_active == clock["t"]
     asyncio.run(run())
+
+
+def test_proxy_root_returns_local_service_info_without_engine():
+    import httpx
+    from multicard.app import create_app
+
+    async def run():
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        settings = _settings(center_placement=True, workers=2)
+        called = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            called.append(str(request.url))
+            return httpx.Response(500)
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.get("/")
+                assert r.status_code == 200
+                data = r.json()
+                assert data["ok"] is True and data["service"] == "mineru"
+                assert data["health"] == "/ocr/mineru/health"
+                assert called == []
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())
