@@ -565,7 +565,27 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             card = await _resolve_task_card(task_id)
             if card is not None:
                 if request.method in ("GET", "HEAD"):
-                    owned = bool(task_id and service.card_for_task(task_id) is card)
+                    # 只允许真正任务作用域路由刷新空闲计时（query 注入 task_id 的任意路径不算）
+                    path_task_id: str | None = None
+                    m_path = TASK_PATH_RE.match(path) or TASK_ID_PATH_RE.match(path)
+                    if m_path:
+                        path_task_id = unquote(m_path.group(1))
+                        if path_task_id.startswith("obj_"):
+                            path_task_id = await service.task_for_object_id(path_task_id) or path_task_id
+                    elif path == "/api/download_zip":
+                        raw_qsl2 = parse_qsl(request.url.query, keep_blank_values=True)
+                        if any(k in ("object_id", "task_id") for k, _v in raw_qsl2):
+                            path_task_id = task_id
+                    elif path.startswith("/output/raw/"):
+                        top_seg = unquote(path[len("/output/raw/"):]).split("/", 1)[0]
+                        top_tid = await service.task_for_output_top(top_seg)
+                        if top_tid:
+                            path_task_id = top_tid
+                    owned = bool(
+                        path_task_id
+                        and path_task_id == task_id
+                        and service.card_for_task(task_id) is card
+                    )
                     resp = await _forward_task_read(
                         card, request, path, body, query=query_override, allow_touch=owned
                     )

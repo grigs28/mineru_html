@@ -1649,3 +1649,36 @@ def test_sequential_reads_cannot_extend_idle_beyond_read_touch_max():
         assert card.last_active == clock["t"]
         assert card.read_base_active == clock["t"]
     asyncio.run(run())
+
+
+def test_query_task_id_on_arbitrary_path_does_not_touch_idle_timer():
+    import httpx
+    from multicard.app import create_app
+
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        settings = _settings(center_placement=True, workers=2)
+        service.map_task("tid-q", 0)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.last_active = clock["t"]
+        card.read_base_active = clock["t"]
+        clock["t"] += 5
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True})
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.get("/api/version?task_id=tid-q")
+                assert r.status_code == 200
+                assert card.last_active == clock["t"] - 5
+                # 真正的任务路由 /api/task/tid-q 2xx 才刷新
+                r = await client.get("/api/task/tid-q")
+                assert r.status_code == 200
+                assert card.last_active == clock["t"]
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())

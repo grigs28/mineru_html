@@ -9,7 +9,7 @@
 - 08 已实现中心模式代码（默认 `MINERU_UI_CENTER_MODE=0`），待切换窗口开启。
 - 专用 Aster API Key `mineru-ui-08`（role=user）已创建，文件 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600），08 运行时注入，不进仓库/镜像/日志。
 
-## 控制器（70/71，v1.2.72 起）
+## 控制器（70/71，v1.2.73 起）
 - 中心模式工作链路：模型级心跳（`models[]` 每卡一行，`workers=2`、`mem_budget_mb=0`、`grp-...`、物理 `actual_gpus`）→ Aster placement/adopt 共享组租约（引用计数）→ 指定卡排队（每卡 2）→ 空闲 15s 停容器、核验显存后整组 release。
 - 对象注册：`/api/upload_with_progress` 响应前注册 `task + zip` 并把 `task_ids` 替换为全局 `obj_...`（附 `zip_ids`/`zip_urls`）；任务完成注册 `output` 并 `objects/report` 状态。
 - v1.2.68 新增：
