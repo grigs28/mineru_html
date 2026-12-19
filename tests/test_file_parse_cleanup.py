@@ -349,3 +349,9 @@ def test_upload_with_progress_reuse_is_scoped_to_placement(monkeypatch, tmp_path
     finally:
         for tid in set(gradio_app.task_manager.tasks) - before:
             gradio_app.task_manager.tasks.pop(tid, None)
+
+
+def test_download_zip_requires_explicit_selector(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    assert client.get("/api/download_zip").status_code == 400
+    assert client.get("/api/download_zip", params={"object_id": "anything"}).status_code == 400

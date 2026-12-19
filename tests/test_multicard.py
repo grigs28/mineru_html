@@ -1587,11 +1587,42 @@ def test_proxy_injects_center_links_and_routes_object_id_and_output():
                 r = await client.get("/api/download_zip?object_id=tid-1")
                 assert r.status_code == 200 and r.content == b"DATA"
                 assert seen[-1][1] == "/api/download_zip"
-                assert seen[-1][2] == "object_id=tid-1"
+                assert seen[-1][2] == "task_id=tid-1"
 
                 r = await client.get("/output/raw/file_parse_abc/doc/vlm/doc.md")
                 assert r.status_code == 200 and r.content == b"DATA"
                 assert seen[-1][1] == "/output/raw/file_parse_abc/doc/vlm/doc.md"
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())
+
+
+def test_proxy_rejects_unknown_object_id_and_rewrites_download():
+    import httpx
+    from multicard.app import create_app
+
+    async def run():
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        settings = _settings(center_placement=True, workers=2)
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.url.path, request.url.query.decode()))
+            return httpx.Response(200, content=b"ZIP")
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.get("/api/download_zip?object_id=obj_" + "f" * 32)
+                assert r.status_code == 400
+                assert seen == []
+                # 已注册 zip 对象：全局 obj -> 本地 task_id，且 object_id 必须改写为 task_id
+                service.map_task("tid-9", 0)
+                service.zip_objects["tid-9"] = "obj_" + "e" * 32
+                r = await client.get("/api/download_zip?object_id=obj_" + "e" * 32)
+                assert r.status_code == 200
+                assert seen[-1] == ("/api/download_zip", "task_id=tid-9")
         finally:
             await proxy_client.aclose()
     asyncio.run(run())

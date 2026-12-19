@@ -45,6 +45,7 @@ class CardState:
     reserved_by: object | None = None
     placement_refs: int = 0
     read_refs: int = 0  # 在途只读请求（任务详情/结果/ZIP 下载），期间不触发空闲卸载
+    read_hold_started: float = 0.0  # 首个只读请求开始时间，用于限制最长推迟卸载时间
     yield_requested: bool = False
     yield_lease_id: str | None = None
     yield_lease_epoch: object | None = None
@@ -855,7 +856,7 @@ class MultiCardService:
                         or card.lease is None
                         or card.busy != 0
                         or card.placement_refs != 0
-                        or card.read_refs != 0
+                        or self._read_block_active(card, self._clock())
                     ):
                         return False
                     if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
@@ -901,7 +902,7 @@ class MultiCardService:
                     card.model_state != "ready"
                     or card.lease is None
                     or card.busy != 0
-                    or card.read_refs != 0
+                    or self._read_block_active(card, self._clock())
                 ):
                     return False
                 lease = card.lease
@@ -922,7 +923,11 @@ class MultiCardService:
         try:
             async with card.lock:
                 async with self._lock:
-                    if card.model_state not in ("ready", "loaded_hot") or card.busy != 0:
+                    if (
+                        card.model_state not in ("ready", "loaded_hot")
+                        or card.busy != 0
+                        or self._read_block_active(card, self._clock())
+                    ):
                         return False
                     card.model_state = "unloading"
                 ok, err, _ = await self._unload_and_confirm_full(
@@ -1285,7 +1290,7 @@ class MultiCardService:
                     card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
                 return
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
-            if card.read_refs > 0:
+            if self._read_block_active(card, now):
                 return
             if disallowed or card.yield_requested:
                 await self._unload_model_only(card, force=True)
@@ -1337,7 +1342,7 @@ class MultiCardService:
             and lease is not None
             and card.busy == 0
             and card.placement_refs == 0
-            and card.read_refs == 0
+            and not self._read_block_active(card, now)
         ):
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if disallowed or card.yield_requested:
@@ -1365,19 +1370,45 @@ class MultiCardService:
             self._api_http = None
 
     # ── 只读请求在途/对象映射辅助 ─────────────────────────────
+    def _read_block_active(self, card: CardState, now: float) -> bool:
+        """只读在途是否仍阻止卸载；单次/连续读最长推迟 read_hold_max_s，避免无限占卡。"""
+        if card.read_refs <= 0:
+            return False
+        if card.read_hold_started <= 0:
+            return True
+        return (now - card.read_hold_started) < max(1.0, float(self.settings.read_hold_max_s))
+
     async def begin_read(self, gpu: int) -> None:
         async with self._lock:
             card = self.cards.get(gpu)
             if card is not None:
+                now = self._clock()
+                if card.read_refs == 0:
+                    card.read_hold_started = now
                 card.read_refs += 1
-                card.last_active = self._clock()
+                card.last_active = now
 
     async def end_read(self, gpu: int) -> None:
         async with self._lock:
             card = self.cards.get(gpu)
             if card is not None:
                 card.read_refs = max(0, card.read_refs - 1)
+                if card.read_refs == 0:
+                    card.read_hold_started = 0.0
                 card.last_active = self._clock()
+
+    async def resolve_object_reference(self, value: str) -> str | None:
+        """中心重写后的对象定位值 → 本地任务 ID（支持全局 obj_ 或 zip local_id/top）。"""
+        if not value:
+            return None
+        async with self._lock:
+            for mapping in (self.task_objects, self.zip_objects):
+                if value in mapping:
+                    return value
+            for tid, top in self._task_output_top.items():
+                if value == top or self.output_objects.get(top) == value:
+                    return tid
+        return await self.task_for_object_id(value)
 
     async def center_task_links(self, tid: str) -> dict[str, str]:
         """中心模式下任务详情附带的对象映射（供 08 定位 zip/output 对象）。"""

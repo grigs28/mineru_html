@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.2.69] - 2026-12-19
+
+### 🛡️ 中心模式安全加固（审查修复）
+- 控制器 `/api/download_zip?object_id=...` 必须先解析为本地任务并改写为 `task_id=<local_id>` 再转发；未知/冲突对象定位直接 400，避免引擎忽略 `object_id` 触发无参全量打包
+- 引擎 `/api/download_zip` fail-closed：缺少 `task_id`/`files` 返回 400；传 `object_id` 返回 400（必须用 `task_id`）
+- 08 解压校验 ZIP 条目必须位于任务预期结果前缀下，拒绝混入其它任务/目录（防跨任务结果泄漏），并清理已污染缓存
+- 控制器/旧 router 转发剥离 `Authorization`、`X-Api-Key`、Cookie、apikey 等用户凭据，不向卡内引擎透传
+- 08 中心按需缓存：锁按目标在无等待者时回收、未知对象负缓存限流、列表详情补全限流（`MINERU_UI_CENTER_LIST_DETAIL_MAX` 默认 50）、已隐藏任务拒绝缓存与所有读取接口（缓存提交时二次校验 DISMISSED）
+- 控制器只读在途计数最长推迟卸载 `MINERU_CTRL_READ_HOLD_MAX_S`（默认 300s），避免无限占卡；通用只读探测同样计入 read_refs
+- 测试覆盖安全回归；全量 229 passed
+
 ## [1.2.68] - 2026-12-19
 
 ### ✨ 中心按卡分发落地准备：控制器详情对象映射 + 08 中心模式

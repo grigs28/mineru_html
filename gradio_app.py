@@ -1247,7 +1247,7 @@ async def download_file(filename: str):
 
 
 @app.get("/api/download_zip")
-async def download_zip(task_id: Optional[str] = None, files: Optional[str] = None):
+async def download_zip(task_id: Optional[str] = None, files: Optional[str] = None, object_id: Optional[str] = None):
     """直接获取 ZIP（同步），压缩内容与「输出文件」中的打包下载一致。
     原有下载接口（/download_file、/download_all 等）逻辑与参数不变。
 
@@ -1258,6 +1258,12 @@ async def download_zip(task_id: Optional[str] = None, files: Optional[str] = Non
     返回 application/zip（FileResponse），下载后清理临时文件。
     """
     try:
+        # 必须显式指定打包范围：此前无参会打包全部已完成文件，中心 object_id 路径若未改写
+        # 成交互参数会误触发全量打包（信息泄露/资源放大），这里 fail-closed。
+        if object_id is not None:
+            return JSONResponse(status_code=400, content={"error": "object_id 不支持，请使用 task_id"})
+        if not task_id and not files:
+            return JSONResponse(status_code=400, content={"error": "缺少 task_id 或 files 参数"})
         output_dir = "./output"
 
         def _find_dir_by_task_id(tid: str):

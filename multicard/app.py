@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager
-from urllib.parse import parse_qs, quote, unquote
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -39,6 +39,8 @@ HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
     "accept-encoding", "x-control-token",
+    # 用户/Aster 凭据绝不转发给卡内引擎（防泄漏）
+    "authorization", "x-api-key", "x-aster-api-key", "apikey", "cookie",
 }
 TASK_PATH_RE = re.compile(r"^/api/task/([^/]+)(?:/|$)")
 TASK_DETAIL_PATH_RE = re.compile(r"^/api/task/([^/]+)$")
@@ -200,10 +202,12 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             return JSONResponse({"error": "upstream_unreachable"}, status_code=503)
         return JSONResponse(tasks)
 
-    async def _forward(card: CardState, request: Request, path: str, body: bytes, read_timeout: float) -> tuple[Response, httpx.Response | None]:
+    async def _forward(card: CardState, request: Request, path: str, body: bytes, read_timeout: float,
+                       query: str | None = None) -> tuple[Response, httpx.Response | None]:
         url = f"{card.spec.api_url}{path}"
-        if request.url.query:
-            url += "?" + request.url.query
+        raw_query = request.url.query if query is None else query
+        if raw_query:
+            url += "?" + raw_query
         headers = {}
         for k, v in request.headers.items():
             lk = k.lower()
@@ -363,11 +367,12 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             await _cleanup_once()
             raise
 
-    async def _forward_task_read(card: CardState, request: Request, path: str, body: bytes) -> Response:
+    async def _forward_task_read(card: CardState, request: Request, path: str, body: bytes,
+                                 query: str | None = None) -> Response:
         """任务只读转发：在途计数期间不触发空闲卸载，避免大文件下载中途停容器。"""
         await service.begin_read(card.spec.gpu)
         try:
-            resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+            resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query)
             return resp
         finally:
             await service.end_read(card.spec.gpu)
@@ -528,6 +533,22 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
 
         # 3) 按 task_id 回原卡（状态、Markdown、下载、输出文件）
         task_id = extract_task_id(path, request.url.query)
+        query_override: str | None = None
+        if path == "/api/download_zip":
+            raw_qsl = parse_qsl(request.url.query, keep_blank_values=True)
+            object_vals = [v for k, v in raw_qsl if k == "object_id"]
+            task_vals = [v for k, v in raw_qsl if k == "task_id"]
+            if object_vals:
+                raw_obj = object_vals[0]
+                resolved = await service.resolve_object_reference(raw_obj)
+                if not resolved:
+                    return JSONResponse({"error": "unknown_object"}, status_code=400)
+                if task_vals and task_vals[0] not in ("", raw_obj, resolved):
+                    return JSONResponse({"error": "conflicting_locator"}, status_code=400)
+                task_id = resolved
+                kept = [(k, v) for k, v in raw_qsl if k not in ("object_id", "task_id")]
+                kept.append(("task_id", resolved))
+                query_override = urlencode(kept)
         if task_id and task_id.startswith("obj_"):
             task_id = await service.task_for_object_id(task_id) or task_id
         if not task_id:
@@ -539,9 +560,9 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             card = await _resolve_task_card(task_id)
             if card is not None:
                 if request.method in ("GET", "HEAD"):
-                    resp = await _forward_task_read(card, request, path, body)
+                    resp = await _forward_task_read(card, request, path, body, query=query_override)
                 else:
-                    resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s)
+                    resp, _ = await _forward(card, request, path, body, settings.forward_timeout_s, query=query_override)
                 m_detail = TASK_DETAIL_PATH_RE.match(path)
                 if (
                     settings.center_placement
@@ -563,7 +584,7 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             if request.method in ("GET", "HEAD"):
                 last_resp = None
                 for candidate in service.cards.values():
-                    resp = await _forward_task_read(candidate, request, path, body)
+                    resp = await _forward_task_read(candidate, request, path, body, query=query_override)
                     if resp.status_code != 404:
                         return resp
                     last_resp = resp
@@ -576,7 +597,7 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
         if request.method in ("GET", "HEAD"):
             last_resp = None
             for candidate in service.cards.values():
-                resp, _ = await _forward(candidate, request, path, body, settings.forward_timeout_s)
+                resp = await _forward_task_read(candidate, request, path, body)
                 if resp.status_code != 404:
                     return resp
                 last_resp = resp

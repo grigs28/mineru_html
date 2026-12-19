@@ -9,13 +9,14 @@
 - 08 已实现中心模式代码（默认 `MINERU_UI_CENTER_MODE=0`），待切换窗口开启。
 - 专用 Aster API Key `mineru-ui-08`（role=user）已创建，文件 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600），08 运行时注入，不进仓库/镜像/日志。
 
-## 控制器（70/71，v1.2.68 起）
+## 控制器（70/71，v1.2.69 起）
 - 中心模式工作链路：模型级心跳（`models[]` 每卡一行，`workers=2`、`mem_budget_mb=0`、`grp-...`、物理 `actual_gpus`）→ Aster placement/adopt 共享组租约（引用计数）→ 指定卡排队（每卡 2）→ 空闲 15s 停容器、核验显存后整组 release。
 - 对象注册：`/api/upload_with_progress` 响应前注册 `task + zip` 并把 `task_ids` 替换为全局 `obj_...`（附 `zip_ids`/`zip_urls`）；任务完成注册 `output` 并 `objects/report` 状态。
 - v1.2.68 新增：
   - 中心模式 `GET /api/task/{local_id}` 详情注入 `_center`（`task_object_id`、`zip_object_id`、`zip_url`、`output_object_id`、`output_url`、`output_top`），供 08 定位 zip/output 对象（中心任务列表/详情本身不携带对象关联）。
-  - 兼容中心重写后的查询参数：`/api/download_zip?object_id=<local_id>` 也能定位原卡；`/output/raw/<top>/...` 可通过已注册 output 映射定位任务。
-  - 任务只读请求（详情/结果/源文件/ZIP/asset）在途引用计数 `read_refs`：期间不触发空闲卸载/退租，避免大文件下载中途容器被停；读结束刷新空闲计时重新给 15s 宽限。
+  - 兼容中心重写后的查询参数：`/api/download_zip?object_id=<local_id>` 解析后改写为 `task_id=<local_id>` 再转发引擎（未知/冲突对象 400，禁止引擎无参全量打包）；`/output/raw/<top>/...` 可通过已注册 output 映射定位任务。
+  - 转发引擎前剥离 `Authorization`/`X-Api-Key`/Cookie/apikey 等用户凭据。
+  - 任务只读请求（详情/结果/源文件/ZIP/asset）在途引用计数 `read_refs`：期间不触发空闲卸载/退租，避免大文件下载中途容器被停；读结束刷新空闲计时重新给 15s 宽限；最长推迟 `MINERU_CTRL_READ_HOLD_MAX_S`（默认 300s）。
 - 切换配置：
 ```dotenv
 MINERU_CTRL_CENTER_PLACEMENT=1
@@ -33,7 +34,7 @@ MINERU_ASTER_API_KEY=<从 0600 Key 文件读取，勿写入仓库/镜像/日志>
 ```
 - 鉴权：中心模式下所有上游请求带 `X-Api-Key`，禁止跟随重定向；不做用户隔离，所有对象归属 `mineru-ui-08` Key owner。
 - 任务列表：分页读中心 `/api/tasks`（`limit=200` 循环），按全局 `obj_...` ID 去重；本机上传任务通过 `upstream_id` 关联并保留本地 `task_id`/filename/size/源文件；外部任务按需读取中心详情补 filename/size/result_path。
-- 结果缓存：后台循环对 completed 任务读取详情 `_center.zip_object_id`，用 `/ocr/mineru/api/download_zip?object_id=obj_zip` 流式下载（默认不限制大小、保留磁盘余量、ZIP 安全解压），同时缓存 08 自己上传的任务（按 upstream_id）与外部 API 任务；源 PDF 来自 ZIP 内 `source/`（本机上传任务优先本地上传源文件）。
+- 结果缓存：后台循环对 completed 任务读取详情 `_center.zip_object_id`，用 `/ocr/mineru/api/download_zip?object_id=obj_zip` 流式下载（默认不限制大小、保留磁盘余量、ZIP 安全解压且强制条目位于预期结果前缀下），同时缓存 08 自己上传的任务（按 upstream_id）与外部 API 任务；源 PDF 来自 ZIP 内 `source/`（本机上传任务优先本地上传源文件）。
 - 查看/下载：markdown / asset / source / download 优先 08 本地缓存；缺失时按需拉取一次中心详情并缓存；下载与批量下载改用临时文件流式打 ZIP，不把 GB 级内容读进内存。
 - 中心模式不再调用未登记接口：上传不调 `/api/queue/status|start`（引擎上传自动起队列），设置页不调 `/api/retention`。
 - 删除仍为 08 本地隐藏 + 清缓存（不删引擎/中心数据），支持 `obj_<32hex>` 外部任务 ID；节点/引擎按已有 retention 清理。

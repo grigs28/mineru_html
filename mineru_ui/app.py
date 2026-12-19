@@ -40,13 +40,15 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.55")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.56")
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
 CENTER_OBJ_RE = re.compile(r"^obj_[0-9a-fA-F]{32}$")
 CENTER_PAGE_LIMIT = 200
 CENTER_META_TTL_S = float(os.getenv("MINERU_UI_CENTER_META_TTL_S", "5"))
+CENTER_NEGATIVE_TTL_S = float(os.getenv("MINERU_UI_CENTER_NEGATIVE_TTL_S", "10"))
+CENTER_LIST_DETAIL_MAX = max(0, int(os.getenv("MINERU_UI_CENTER_LIST_DETAIL_MAX", "50")))
 MAINTENANCE_TOKEN = os.getenv("MINERU_MAINTENANCE_TOKEN", "").strip()
 ENGINE_KEYS = {"output_days", "output_max_gb", "failed_days", "task_days"}
 LOCAL_RETENTION_INTERVAL_S = int(os.getenv("MINERU_UI_RETENTION_INTERVAL_S", "86400"))
@@ -343,9 +345,10 @@ def _load_external_cache() -> dict:
 
 EXTERNAL_CACHE: dict = _load_external_cache()
 _ZIP_OBJECT_IDS: dict[str, str] = {}  # 中心模式：任务全局 ID → zip 对象 ID
-_CENTER_DETAIL_CACHE: dict[str, tuple[float, dict]] = {}
+_CENTER_DETAIL_CACHE: dict[str, tuple[float, dict | None]] = {}
+_CENTER_NEGATIVE_CACHE: dict[str, float] = {}
 _CACHE_LOCKS: dict[str, asyncio.Lock] = {}
-_external_lock = threading.Lock()
+_external_lock = threading.RLock()
 
 
 def _save_external_cache() -> None:
@@ -425,7 +428,7 @@ def _disk_free_bytes(path: Path) -> int:
         return -1
 
 
-def _extract_zip_safely(zip_source, dest: Path) -> bool:
+def _extract_zip_safely(zip_source, dest: Path, allowed_prefix: str | None = None) -> bool:
     dest_root = dest.resolve()
     total = 0
     last_disk_check = 0
@@ -436,6 +439,10 @@ def _extract_zip_safely(zip_source, dest: Path) -> bool:
                 name = info.filename
                 if not name or name.startswith("/") or "\\" in name:
                     return False
+                if allowed_prefix:
+                    norm = name.rstrip("/")
+                    if norm != allowed_prefix and not norm.startswith(allowed_prefix + "/"):
+                        return False
                 parts = Path(name).parts
                 if any(part in ("", "..") for part in parts):
                     return False
@@ -564,37 +571,42 @@ async def _cache_external_task(task: dict, external: bool = True) -> bool:
         if not await _download_external_zip_to_file(tid, tmp_zip):
             return False
         tmp.mkdir(parents=True, exist_ok=False)
-        if not _extract_zip_safely(tmp_zip, tmp):
+        if not _extract_zip_safely(tmp_zip, tmp, allowed_prefix=rel):
             return False
         if not (tmp / rel).is_dir():
             # 上游 ZIP 结构可能与 result_path 不一致时不缓存，避免产生坏预览
             return False
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
-        tmp.rename(dest)
+        source_available = _source_file_in_root(tmp / rel) is not None
+        meta = dict(task)
+        meta.update({
+            "task_id": tid,
+            "external": bool(external),
+            "source_available": source_available,
+            "status": "completed",
+            "result_cached": True,
+            "cached_rel": rel,
+            "result_path": f"./output/{rel}",
+            "cached_at": time.time(),
+        })
+        if zip_oid:
+            meta["zip_object_id"] = zip_oid
+        with _external_lock:
+            if tid in DISMISSED or (external and tid in STATE):
+                shutil.rmtree(tmp, ignore_errors=True)
+                shutil.rmtree(dest, ignore_errors=True)
+                return False
+            if dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            tmp.rename(dest)
+            EXTERNAL_CACHE[tid] = meta
+            _prune_external_cache()
+        _save_external_cache()
+        return True
     finally:
         if tmp_zip.exists():
             tmp_zip.unlink(missing_ok=True)
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
-    source_available = _source_file_in_root(dest / rel) is not None
-    meta = dict(task)
-    meta.update({
-        "task_id": tid,
-        "external": bool(external),
-        "source_available": source_available,
-        "status": "completed",
-        "result_cached": True,
-        "cached_rel": rel,
-        "result_path": f"./output/{rel}",
-        "cached_at": time.time(),
-    })
-    if zip_oid:
-        meta["zip_object_id"] = zip_oid
-    EXTERNAL_CACHE[tid] = meta
-    _prune_external_cache()
-    _save_external_cache()
-    return True
 
 
 _EXTERNAL_CACHE_FAILURES: dict[str, dict] = {}
@@ -653,17 +665,40 @@ async def _fetch_center_detail(client: httpx.AsyncClient, task_id: str) -> dict 
     return data if isinstance(data, dict) else None
 
 
+def _record_center_negative(task_id: str) -> None:
+    now = time.monotonic()
+    if len(_CENTER_NEGATIVE_CACHE) > 2000:
+        for key in list(_CENTER_NEGATIVE_CACHE.keys())[:1000]:
+            _CENTER_NEGATIVE_CACHE.pop(key, None)
+    _CENTER_NEGATIVE_CACHE[task_id] = now + CENTER_NEGATIVE_TTL_S
+
+
+def _center_negative_hit(task_id: str) -> bool:
+    until = _CENTER_NEGATIVE_CACHE.get(task_id)
+    if until is None:
+        return False
+    if time.monotonic() >= until:
+        _CENTER_NEGATIVE_CACHE.pop(task_id, None)
+        return False
+    return True
+
+
 async def _center_detail_cached(client: httpx.AsyncClient, task_id: str) -> dict | None:
     now = time.monotonic()
     hit = _CENTER_DETAIL_CACHE.get(task_id)
     if hit and hit[0] > now:
         return hit[1]
+    if _center_negative_hit(task_id):
+        return None
     data = await _fetch_center_detail(client, task_id)
-    if data is not None:
+    if data is None:
+        _record_center_negative(task_id)
+        _CENTER_DETAIL_CACHE[task_id] = (now + CENTER_NEGATIVE_TTL_S, None)
+    else:
         _CENTER_DETAIL_CACHE[task_id] = (now + CENTER_META_TTL_S, data)
-        if len(_CENTER_DETAIL_CACHE) > 2000:
-            for key in list(_CENTER_DETAIL_CACHE.keys())[:1000]:
-                _CENTER_DETAIL_CACHE.pop(key, None)
+    if len(_CENTER_DETAIL_CACHE) > 2000:
+        for key in list(_CENTER_DETAIL_CACHE.keys())[:1000]:
+            _CENTER_DETAIL_CACHE.pop(key, None)
     return data
 
 
@@ -687,36 +722,54 @@ async def _ensure_cache_for_task(task_id: str) -> str | None:
     target = _cache_target_id(task_id)
     if not target:
         return None
+    if _is_dismissed_task(task_id) or target in DISMISSED:
+        return None
     if target in EXTERNAL_CACHE and _cached_result_info(target):
         return target
-    lock = _CACHE_LOCKS.setdefault(target, asyncio.Lock())
-    async with lock:
-        if target in EXTERNAL_CACHE and _cached_result_info(target):
-            return target
-        local_id = task_id if task_id in STATE else None
-        local_meta = STATE.get(local_id) if local_id else None
-        if local_id is None:
-            local_id, local_meta = _find_state_by_upstream(target)
-        try:
-            async with _client(timeout=httpx.Timeout(15.0)) as client:
-                detail = await _fetch_center_detail(client, target)
-        except HTTPException:
-            raise
-        except Exception:
-            detail = None
-        if not isinstance(detail, dict):
-            return None
-        task = dict(detail)
-        task["task_id"] = target
-        task["status"] = "completed"
-        task["external"] = local_id is None
-        if local_meta is not None:
-            task["filename"] = local_meta.get("filename") or task.get("filename")
-            task["size"] = local_meta.get("size")
-        if not _rel_output_path(task.get("result_path") or ""):
-            return None
-        ok = await _cache_external_task(task, external=(local_id is None))
-        return target if ok else None
+    if _center_negative_hit(target):
+        return None
+    lock = _CACHE_LOCKS.get(target)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CACHE_LOCKS[target] = lock
+    try:
+        async with lock:
+            if _is_dismissed_task(task_id) or target in DISMISSED:
+                return None
+            if target in EXTERNAL_CACHE and _cached_result_info(target):
+                return target
+            local_id = task_id if task_id in STATE else None
+            local_meta = STATE.get(local_id) if local_id else None
+            if local_id is None:
+                local_id, local_meta = _find_state_by_upstream(target)
+            try:
+                async with _client(timeout=httpx.Timeout(15.0)) as client:
+                    detail = await _fetch_center_detail(client, target)
+            except HTTPException:
+                raise
+            except Exception:
+                detail = None
+            if not isinstance(detail, dict):
+                _record_center_negative(target)
+                return None
+            task = dict(detail)
+            task["task_id"] = target
+            task["status"] = "completed"
+            task["external"] = local_id is None
+            if local_meta is not None:
+                task["filename"] = local_meta.get("filename") or task.get("filename")
+                task["size"] = local_meta.get("size")
+            if not _rel_output_path(task.get("result_path") or ""):
+                _record_center_negative(target)
+                return None
+            ok = await _cache_external_task(task, external=(local_id is None))
+            if not ok:
+                _record_center_negative(target)
+            return target if ok else None
+    finally:
+        if not lock.locked() and not getattr(lock, "_waiters", None):
+            if _CACHE_LOCKS.get(target) is lock:
+                _CACHE_LOCKS.pop(target, None)
 
 
 async def _center_cache_once(client: httpx.AsyncClient) -> None:
@@ -879,8 +932,22 @@ async def _cached_zip_file_response(cache_id: str) -> FileResponse:
     )
 
 
+def _is_dismissed_task(task_id: str) -> bool:
+    if task_id in DISMISSED:
+        return True
+    meta = STATE.get(task_id)
+    return bool(meta and meta.get("upstream_id") in DISMISSED)
+
+
+def _reject_dismissed(task_id: str) -> None:
+    if _is_dismissed_task(task_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+
 def _cached_root_and_meta(task_id: str) -> tuple[Path, str, dict] | None:
     """按任务（本机/外部）找 08 本地缓存结果目录；本机任务用 upstream_id 查缓存。"""
+    if _is_dismissed_task(task_id):
+        return None
     if task_id in STATE:
         cache_id = str(STATE.get(task_id, {}).get("upstream_id") or "")
     else:
@@ -1366,6 +1433,10 @@ async def _list_tasks_center() -> dict:
                 pending_fill.append((len(out) - 1, gid))
 
         if pending_fill:
+            if CENTER_LIST_DETAIL_MAX <= 0:
+                pending_fill = []
+            elif len(pending_fill) > CENTER_LIST_DETAIL_MAX:
+                pending_fill = pending_fill[:CENTER_LIST_DETAIL_MAX]
             sem = asyncio.Semaphore(8)
 
             async def _fill(idx: int, gid: str) -> None:
@@ -1448,6 +1519,7 @@ async def list_tasks():
 
 
 async def _merged_status(local_id: str) -> dict:
+    _reject_dismissed(local_id)
     meta = STATE.get(local_id)
     if CENTER_MODE:
         if meta:
@@ -1548,6 +1620,7 @@ async def task_status(task_id: str):
 
 @app.get("/api/task/{task_id}/source")
 async def task_source(task_id: str):
+    _reject_dismissed(task_id)
     meta = STATE.get(task_id)
     if meta:
         src = Path(meta.get("source", ""))
@@ -1618,6 +1691,7 @@ async def _serve_markdown_from_cache(root: Path, task_id: str, meta: dict, reque
 
 @app.get("/api/task/{task_id}/markdown")
 async def task_markdown(task_id: str, request: Request):
+    _reject_dismissed(task_id)
     info = _cached_root_and_meta(task_id)
     if info is None and CENTER_MODE and (task_id in STATE or _valid_external_id(task_id)):
         cache_id = await _ensure_cache_for_task(task_id)
@@ -1643,6 +1717,7 @@ async def task_markdown(task_id: str, request: Request):
 
 @app.get("/api/task/{task_id}/asset")
 async def task_asset(task_id: str, request: Request, path: str = Query(...)):
+    _reject_dismissed(task_id)
     if not path or path.startswith("/") or ".." in Path(path).parts:
         raise HTTPException(status_code=400, detail="非法路径")
     ext = Path(path).suffix.lower()
@@ -1693,6 +1768,7 @@ async def task_asset(task_id: str, request: Request, path: str = Query(...)):
 
 @app.get("/api/task/{task_id}/download")
 async def task_download(task_id: str):
+    _reject_dismissed(task_id)
     info = _cached_root_and_meta(task_id)
     if info is None and CENTER_MODE and (task_id in STATE or _valid_external_id(task_id)):
         cache_id = await _ensure_cache_for_task(task_id)

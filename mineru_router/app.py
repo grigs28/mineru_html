@@ -44,6 +44,7 @@ HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
     "accept-encoding", "x-maintenance-token",
+    "authorization", "x-api-key", "x-aster-api-key", "apikey", "cookie",
 }
 POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mineru-router")
 

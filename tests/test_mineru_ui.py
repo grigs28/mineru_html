@@ -695,3 +695,67 @@ def test_center_zip_url_and_delete_obj_id(monkeypatch, tmp_path):
     r = client.delete(f"/api/task/{tid}")
     assert r.status_code == 200 and tid in ui.DISMISSED
     assert ui._require_upstream(tid) == tid
+
+
+def test_extract_zip_prefix_rejects_extra_entries_and_dismissed_not_served(monkeypatch, tmp_path):
+    import io
+    import zipfile
+    import mineru_ui.app as ui
+    from fastapi.testclient import TestClient
+
+    rel = f"file_parse_{'a' * 32}/doc/vlm"
+    ok_buf = io.BytesIO()
+    with zipfile.ZipFile(ok_buf, "w") as zf:
+        zf.writestr(f"{rel}/doc.md", "# ok")
+    dest_ok = tmp_path / "ok"
+    dest_ok.mkdir()
+    assert ui._extract_zip_safely(ok_buf.getvalue(), dest_ok, allowed_prefix=rel) is True
+
+    bad_buf = io.BytesIO()
+    with zipfile.ZipFile(bad_buf, "w") as zf:
+        zf.writestr(f"{rel}/doc.md", "# ok")
+        zf.writestr("other_task/secret.txt", "leak")
+    dest_bad = tmp_path / "bad"
+    dest_bad.mkdir()
+    assert ui._extract_zip_safely(bad_buf.getvalue(), dest_bad, allowed_prefix=rel) is False
+
+    tid = "obj_" + "5" * 32
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE_FILE", tmp_path / "external_tasks.json")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "DISMISSED", {tid})
+    monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "DISMISSED_FILE", tmp_path / "dismissed.json")
+    # 已隐藏任务即使本地目录残留也不再对外提供
+    cached_dir = tmp_path / "external_results" / tid / rel
+    cached_dir.mkdir(parents=True)
+    (cached_dir / "doc.md").write_text("# hidden", encoding="utf-8")
+    ui.EXTERNAL_CACHE[tid] = {"task_id": tid, "cached_rel": rel, "filename": "x.pdf"}
+    client = TestClient(ui.app)
+    assert client.get(f"/api/task/{tid}").status_code == 404
+    assert client.get(f"/api/task/{tid}/markdown").status_code == 404
+    assert client.get(f"/api/task/{tid}/download").status_code == 404
+    assert client.get(f"/api/task/{tid}/source").status_code == 404
+
+
+def test_ensure_cache_lock_cleanup_on_unknown(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    tid = "obj_" + "4" * 32
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "STATE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "_CENTER_NEGATIVE_CACHE", {})
+    monkeypatch.setattr(ui, "_CACHE_LOCKS", {})
+
+    async def fake_detail(_client, _tid):
+        return None
+
+    monkeypatch.setattr(ui, "_fetch_center_detail", fake_detail)
+    assert asyncio.run(ui._ensure_cache_for_task(tid)) is None
+    assert ui._CACHE_LOCKS == {}
+    assert ui._center_negative_hit(tid) is True
