@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.2.85] - 2026-12-21
+
+### 🛡️ 热退租并发收尾与失败回退加固
+- `pending_adopts` 覆盖 adopt、安装租约直到 placement 真正拿到名额的全过程，阻止 tick 在 adopt 成功与名额登记之间的窗口把新租约按 warm 退租释放
+- `loaded_hot` 上仍有租约时只对带 `release_retry_at` 的遗留退租做串行重试（持卡锁），绝不误释放新 placement adopt 的租约；释放成功清重试标记
+- 热复用激活的健康检查与 watchdog 存活检查改为 3 次短重试，避免单次瞬时失败误判不健康而冷加载/清理
+- 热复用不健康路径卸载成功后回退 `idle` 而不是 `loaded_hot`，防止卸载失败/未完成时心跳虚假报告显存仍在；`_container_running` 在 `CancelledError` 时也回收 docker 子进程
+- `CardCleaner` 释放域改用 `settings.domain`（默认 OCR），避免与非 OCR 部署配置不一致
+- 安全审查修复：placement 准入与 `pending_adopts` 登记改在同一调度锁内原子完成（消除与热退租释放的 TOCTOU）；adopt 返回及等待循环内复查 `lease_lost_pending`，期间进入租约丢失挂起则拒绝接入并归还新 adopt 租约；`_release_lease_keep_model` 增加 `placement_refs/reserved_by` 守卫；各卸载/退租/换新租约路径清理失效的 `lease_lost_pending`
+- 测试：补 loaded_hot 新租约不被 tick 释放、pending_adopt 阻止 warm 退租、热复用清理目标 GPU 外部进程、adopt 竞态租约丢失、placement_refs/reservation 阻止热退租等用例；全量 251 passed
+
 ## [1.2.84] - 2026-12-21
 
 ### 🛡️ 热退租审查修复（并发/隔离/失败关闭）

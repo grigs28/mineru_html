@@ -1237,6 +1237,7 @@ def test_center_placement_adopt_shared_lease_and_refcount():
         card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_a"))
         assert card.spec.gpu == 0 and card.lease.lease_id == "L-adopt" and card.placement_refs == 1
         assert card.inflight == 1
+        assert card.pending_adopts == 0
         assert lease.adopt_calls[0]["group_id"] == "grp-791aa08d4e1b2bec721fe571e9ed77b183bd4482"
         assert lease.adopt_calls[0]["workers"] == 2 and lease.adopt_calls[0]["mem_budget_mb"] == 0
         # 第二个同卡请求共享同一租约/epoch
@@ -1280,10 +1281,12 @@ def test_center_placement_queue_full_and_adopt_rejected(monkeypatch):
         with pytest.raises(PlacementRejected) as ei:
             await service.acquire_for_placed_work(_placement_headers(0))
         assert ei.value.status_code == 400
+        assert card.pending_adopts == 0
         lease.adopt_error = AdoptError(None, "timeout")
         with pytest.raises(ServiceError) as ei:
             await service.acquire_for_placed_work(_placement_headers(0))
         assert ei.value.status_code == 503 and ei.value.code == "adopt_unknown"
+        assert card.pending_adopts == 0
     asyncio.run(run())
 
 
@@ -2146,4 +2149,107 @@ def test_lease_lost_pending_blocks_new_admission_and_marks_unavailable():
         await service._tick_card(card, clock["t"] + 1)
         assert card.model_state == "idle" and card.lease is None
         assert card.lease_lost_pending is False
+    asyncio.run(run())
+
+
+def test_placed_adopt_race_with_lease_lost_pending_rejected():
+    async def run():
+        from multicard.placement import PlacementRejected
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        service.config.allowed_gpus = (0,)
+        card = service.cards[0]
+        orig_adopt = lease.adopt
+
+        async def adopt_and_mark(payload):
+            res = await orig_adopt(payload)
+            card.lease_lost_pending = True
+            return res
+
+        lease.adopt = adopt_and_mark
+        with pytest.raises(PlacementRejected) as ei:
+            await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_race"))
+        assert ei.value.status_code == 503 and ei.value.reason == "lease_lost"
+        assert card.pending_adopts == 0
+        assert card.lease is None
+        assert card.placement_refs == 0 and card.inflight == 0
+        assert 0 in lease.released  # 未安装的新租约归还中心
+    asyncio.run(run())
+
+
+def test_release_lease_keep_model_blocked_by_placement_refs_or_reservation():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True, lease_release_grace_s=0,
+        )
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-a", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.placement_refs = 1
+        assert await service._release_lease_keep_model(card) is False
+        card.placement_refs = 0
+        card.reserved_by = object()
+        assert await service._release_lease_keep_model(card) is False
+        assert card.lease is not None and lease.released == []
+    asyncio.run(run())
+
+
+def test_loaded_hot_new_adopted_lease_not_released_by_tick():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        new_lease = Lease(gpu=0, lease_id="L-new", epoch=9, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.lease = new_lease
+        card.release_retry_at = 0.0
+        control.loaded.add(0)
+        await service._tick_card(card, clock["t"] + 1)
+        assert card.lease is new_lease
+        assert 0 not in lease.released
+        assert card.model_state == "loaded_hot"
+    asyncio.run(run())
+
+
+def test_pending_adopt_blocks_warm_lease_release():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True, lease_release_grace_s=0,
+        )
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-a", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.pending_adopts = 1
+        assert await service._release_lease_keep_model(card) is False
+        assert card.model_state == "ready" and card.lease is not None
+        assert 0 not in lease.released
+        card.pending_adopts = 0
+        assert await service._release_lease_keep_model(card) is True
+        assert card.model_state == "loaded_hot" and card.lease is None
+        assert 0 in lease.released
+    asyncio.run(run())
+
+
+def test_hot_reuse_cleans_foreign_processes_on_target_gpu():
+    async def run():
+        class ForeignCleaner(FakeCleaner):
+            async def gpu_processes(self, gpu: int):
+                return [{"pid": 2, "used_mb": 5000, "own": False, "starttime": "2"}]
+
+        cleaner = ForeignCleaner(ok=True)
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True, cleaner=cleaner,
+        )
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        card.lease = None
+        control.loaded.add(0)
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_foreign"))
+        assert cleaner.calls == [0]
+        assert control.loads == []
+        assert card.pending_adopts == 0
+        assert card.model_state == "ready" and card.lease is not None
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
     asyncio.run(run())

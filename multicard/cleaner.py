@@ -158,7 +158,8 @@ class CardCleaner:
             verify = ca if Path(ca).is_file() else True
         timeout = max(1.0, min(self.settings.cleanup_wait_s, 30.0))
         try:
-            payload = {"gpus": [int(gpu)], "domain": "OCR"} if gpu is not None else {}
+            domain = str(getattr(self.settings, "domain", "") or "OCR").strip().upper() or "OCR"
+            payload = {"gpus": [int(gpu)], "domain": domain} if gpu is not None else {}
             async with httpx.AsyncClient(verify=verify, follow_redirects=False, timeout=timeout, trust_env=False) as client:
                 r = await client.post(url, json=payload, headers={"X-Node-Token": token})
         except Exception as exc:  # noqa: BLE001

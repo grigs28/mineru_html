@@ -1,13 +1,12 @@
 # MinerU 接入 Aster 中心 placement/adopt 与 08 中心模式
 
-对应契约：Aster 0.40.24 / Agent 0.7.4，共享文档 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` §12-§17（§17 为 MinerU 追加的切换申请）。
+对应契约：Aster 0.40.30 / Agent 0.7.4，共享文档 `docs/OCR-PADDLEOCR中心多机接入改造要求-2026-12-17.md` §12-§17（§17 为 MinerU 追加的切换申请）与 §21（GPU 热退租）。
 
 ## 当前状态
-- 50 旧 `mineru-router.service`（`/mineru/` → 127.0.0.1:7880）已停止并 disable，端口 7880 关闭。
-- 70/71 控制器默认 `MINERU_CTRL_CENTER_PLACEMENT=0`（旧 `lease/acquire`），待维护窗口切换为 1。
-- 70/71 BFF 当前仅跳过 `PADDLEOCR`；待同一窗口加入 `OCR`。
-- 08 已实现中心模式代码（默认 `MINERU_UI_CENTER_MODE=0`），待切换窗口开启。
-- 专用 Aster API Key `mineru-ui-08`（role=user）已创建，文件 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600），08 运行时注入，不进仓库/镜像/日志。
+- 50 旧 `mineru-router.service`（`/mineru/` → 127.0.0.1:7880）已停止并 disable，端口 7880 关闭；外部统一经 50 Aster `/ocr/mineru/*`（HTTP 8088 / HTTPS 8443）。
+- 70/71 控制器已切换 `MINERU_CTRL_CENTER_PLACEMENT=1`，按卡 placement/adopt（70 GPU0/1、71 GPU0）；BFF 跳过域为 `PADDLEOCR,OCR`。
+- 08 已开启中心模式（`MINERU_UI_CENTER_MODE=1`），使用专用 Aster API Key `mineru-ui-08`，文件 `/home/grigs/aster-api-keys/mineru-ui-08.key`（0600），08 运行时注入，不进仓库/镜像/日志。
+- Aster 0.40.30 热退租已启用：50/70/71 `IMAGEHUB_GPU_WARM_RELEASE=1`，70/71 控制器 `AUTO_UNLOAD=0`、`AUTO_RELEASE_LEASE=1`、`LEASE_RELEASE_GRACE_S=15`。
 
 ## 控制器（70/71，v1.2.83 起）
 - 中心模式工作链路：模型级心跳（`models[]` 每卡一行，`workers=2`、`mem_budget_mb=0`、`grp-...`、物理 `actual_gpus`）→ Aster placement/adopt 共享组租约（引用计数）→ 指定卡排队（每卡 2）→ 空闲 15s 停容器、核验显存后整组 release。
@@ -20,7 +19,7 @@
 - 宿主机持久化只读（v1.2.74）：`MINERU_CTRL_STATE_FILE`（默认 `/var/lib/mineru-controller/state.json`）保存任务元数据与 task/zip/output 对象映射；`cards.json` 的 `host_output_dir` 指向宿主机 `/app/output` 挂载。容器空闲停止/重启后，控制器仍可只读返回 `/api/task/{id}`（含 `_center`）、`/api/download_zip`（支持 `task_id=<local>` 及中心改写后的 `object_id=<local>`）、`/output/raw/<top>/...`，不启动 GPU 容器。
 - 08 主动交付（v1.2.76）：08 提供内部接口 `POST /internal/ingest/task`（`X-Ingest-Token`，env `MINERU_UI_INGEST_TOKEN`，流式落盘/无大小上限/磁盘余量/安全解压/幂等）；控制器任务 completed/failed 后推送元数据+结果 ZIP+源文件到 08（`MINERU_CTRL_INGEST_URL/TOKEN`），失败退避重试，推送状态持久化（重启续推），**08 ACK 前禁止空闲卸载/退租**；08 将 `ingested` 数据作为权威副本长期保存（不自动 TTL/条数淘汰），upload 与同步 `/file_parse` 任务均可在 08 本地查看/下载源文件和结果。
 - 08 ingest 鉴权：中间件在 multipart 解析前校验 `X-Ingest-Token`，未鉴权不落盘；env：`MINERU_UI_INGEST_TOKEN`（与控制器共享）、可选 `MINERU_UI_INGEST_MAX_BYTES=0`、`MINERU_UI_INGEST_MIN_FREE_BYTES`（默认 1GiB）。
-- GPU 热退租（Aster 0.40.30 §21，v1.2.83/v1.2.84）：
+- GPU 热退租（Aster 0.40.30 §21，v1.2.83/v1.2.84/v1.2.85）：
 ```dotenv
 MINERU_CTRL_AUTO_UNLOAD=0
 MINERU_CTRL_AUTO_RELEASE_LEASE=1
@@ -28,6 +27,7 @@ MINERU_CTRL_LEASE_RELEASE_GRACE_S=15
 MINERU_CTRL_FULL_VRAM_RELEASE=1
 ```
   空闲 15s 只释放中心租约并进入 `loaded_hot`（保留容器/模型/显存）；同域新 placement 先确认控制面 loaded 重试通过且目标 GPU 无其它非自有进程（必要时仅对目标 GPU 调 cleaner），健康则跳过 cleaner/start/load 直接绑定新租约（容器 PID 不变），不健康先完整卸载/停容器/核验再冷加载，清理失败保留租约进 error；`/control/unload` 支持 `{"gpus":[gpu]}` 按 GPU 清理并清 warm 标记（未知/非法 400，body≤4KiB），`{}` 保持全局；正在工作的卡（活跃/排队任务、在途请求、在途读、待推送结果）拒绝卸载返回 409，租约丢失时设置 `lease_lost_pending`、心跳 `available=false`、拒绝新 placement，工作结束后自动清理；warm 存活 watchdog 每 5s 检查（单次失败重试后清理），外部 stop/kill 后回落 idle；`CardCleaner` 图像释放带 `{"gpus":[gpu],"domain":"OCR"}`。
+  v1.2.85 收尾：placement 准入与 `pending_adopts` 登记在调度锁内原子完成；adopt 返回与等待循环复查 `lease_lost_pending`（期间丢失则拒绝并归还新租约）；`pending_adopts` 持续到 placement 真正拿到名额；`loaded_hot` 上仍有租约时只串行重试带 `release_retry_at` 的遗留退租，不误释放新 adopt 租约；健康/存活检查 3 次短重试；热复用不健康卸载成功后回退 `idle`；`_container_running` 取消时也回收子进程；cleaner 域取 `settings.domain`。
   上线：代码部署后与 Aster `IMAGEHUB_GPU_WARM_RELEASE` 同窗口写入上述 env 并重启控制器；验证同域 15s lease 清空但容器/显存保留、下次请求容器 PID 不变且耗时明显下降；跨域 IMG/TTS/ASR 触发 Aster prepare 调 `/control/unload` 清目标卡。回滚：同窗口改 `AUTO_UNLOAD=1`、`AUTO_RELEASE_LEASE=0` 重启，恢复 15s 空闲卸载+完整释放。
 - 切换配置：
 ```dotenv

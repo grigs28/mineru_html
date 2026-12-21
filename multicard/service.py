@@ -43,6 +43,7 @@ class CardState:
     read_base_active: float = 0.0  # 最近一次真实工作活跃时间（只读续命上限基准）
     warm_check_at: float = 0.0  # loaded_hot 容器健康检查下次时间
     warm_releasing: bool = False  # 正在执行“只退租保留显存”释放中，短暂阻止同卡新 placement
+    pending_adopts: int = 0  # 正在 adopt/安装租约的 placement 数，阻止并发 warm 退租
     lease_lost_pending: bool = False  # 租约丢失但仍有工作：禁止新准入/心跳 available=false，工作结束后清理
     next_try_at: float = 0.0
     renew_retry_at: float = 0.0
@@ -633,6 +634,14 @@ class MultiCardService:
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
         except Exception:  # noqa: BLE001
             if proc is not None and proc.returncode is None:
                 try:
@@ -1193,6 +1202,8 @@ class MultiCardService:
             released = await self._release_lease_safe(card, lease)
             async with self._lock:
                 card.lease = None if released else lease
+                if released:
+                    card.lease_lost_pending = False
                 card.model_state = "idle"
                 card.next_try_at = now + self.settings.retry_backoff_s
                 card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
@@ -1234,6 +1245,8 @@ class MultiCardService:
                         mismatch_acquired = acquired
                     else:
                         card.lease = acquired
+                        card.lease_lost_pending = False
+                        card.release_retry_at = 0.0
                         mismatch_acquired = None
                 if mismatch_acquired is not None:
                     try:
@@ -1243,9 +1256,10 @@ class MultiCardService:
                     return
                 if hot:
                     # 同域热复用：容器/模型健康且目标卡无其它残留进程时直接复用，跳过 cleaner/start/load
-                    if await self._warm_engine_ready(card, retries=2) and await self._warm_foreign_clear(card):
+                    if await self._warm_engine_ready(card, retries=3) and await self._warm_foreign_clear(card):
                         async with self._lock:
                             card.model_state = "ready"
+                            card.release_retry_at = 0.0
                             self._mark_work_active(card)
                             card.last_error = None
                         return
@@ -1259,6 +1273,8 @@ class MultiCardService:
                         await self._fail_activation(card, acquired, f"warm_cleanup: {err}")
                         acquired = None
                         return
+                    # 完整卸载已完成：后续失败回落 idle，不再回到虚假 loaded_hot
+                    fallback_state = "idle"
                 if self.cleaner is not None and self.settings.cleanup_enabled:
                     try:
                         clean = await self.cleaner.clean(card.spec.gpu)
@@ -1268,6 +1284,8 @@ class MultiCardService:
                         released = await self._release_lease_safe(card, acquired)
                         async with self._lock:
                             card.lease = None if released else acquired
+                            if released:
+                                card.lease_lost_pending = False
                             card.model_state = fallback_state if released else "error"
                             card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
                             card.last_error = f"cleanup: {clean.error}"
@@ -1361,6 +1379,7 @@ class MultiCardService:
                     card.model_state = "idle"
                     if released:
                         card.lease = None
+                        card.lease_lost_pending = False
                         self._clear_yield_locked(card)
                         card.last_error = None
                     else:
@@ -1430,6 +1449,9 @@ class MultiCardService:
                     or self._read_block_active(card, self._clock())
                     or self._has_pending_push(card.spec.gpu)
                     or card.warm_releasing
+                    or card.pending_adopts != 0
+                    or card.placement_refs != 0
+                    or card.reserved_by is not None
                 ):
                     return False
                 lease = card.lease
@@ -1441,7 +1463,9 @@ class MultiCardService:
                     if released:
                         if card.lease is lease:
                             card.lease = None
+                        card.lease_lost_pending = False
                         card.last_error = None
+                        card.release_retry_at = 0.0
                         card.warm_check_at = self._clock() + 5.0
                     else:
                         card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
@@ -1484,6 +1508,7 @@ class MultiCardService:
                     card.model_state = "idle"
                     card.lease = None if released else lease
                     if released:
+                        card.lease_lost_pending = False
                         self._clear_yield_locked(card)
                     card.next_try_at = 0.0
                     card.last_error = None if released else "lease_release_failed"
@@ -1565,6 +1590,8 @@ class MultiCardService:
                 async with self._lock:
                     card.model_state = "idle"
                     card.lease = None if released else lease
+                    if released:
+                        card.lease_lost_pending = False
                     card.last_error = None if released else "lease_release_failed"
                     if not released:
                         card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
@@ -1877,23 +1904,41 @@ class MultiCardService:
         lease = card.lease
         if card.model_state == "loaded_hot":
             if lease is not None:
-                # 退租保留模型失败后的重试
-                if now < card.release_retry_at:
+                # 仅重试“上次退租失败”的租约；新 adoption 安装的租约不当遗留释放
+                if card.release_retry_at <= 0 or now < card.release_retry_at:
                     return
-                if await self._release_lease_safe(card, lease):
+                async with card.lock:
                     async with self._lock:
-                        if card.lease is lease:
-                            card.lease = None
-                    card.last_error = None
-                else:
-                    card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
+                        if (
+                            card.model_state != "loaded_hot"
+                            or card.lease is not lease
+                            or card.release_retry_at <= 0
+                            or card.warm_releasing
+                            or card.pending_adopts != 0
+                        ):
+                            return
+                        card.warm_releasing = True
+                    try:
+                        if await self._release_lease_safe(card, lease):
+                            async with self._lock:
+                                if card.lease is lease:
+                                    card.lease = None
+                                card.release_retry_at = 0.0
+                                card.warm_check_at = self._clock() + 5.0
+                            card.last_error = None
+                        else:
+                            async with self._lock:
+                                card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
+                    finally:
+                        async with self._lock:
+                            card.warm_releasing = False
                 return
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if self._read_block_active(card, now) or self._has_pending_push(card.spec.gpu):
                 return
             if now >= card.warm_check_at:
                 card.warm_check_at = now + 5.0
-                if not await self._warm_engine_ready(card, retries=2):
+                if not await self._warm_engine_ready(card, retries=3):
                     # warm 容器被外部停止/损坏：完整清理并回 idle，避免虚假 warm
                     await self._unload_model_only(card, force=True)
                     return
@@ -1913,6 +1958,7 @@ class MultiCardService:
                 async with self._lock:
                     if card.lease is lease:
                         card.lease = None
+                    card.lease_lost_pending = False
                 card.last_error = None
             else:
                 card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
@@ -2366,86 +2412,109 @@ class MultiCardService:
             mem_budget_mb=self.settings.mem_budget_mb,
         )
         card = self.cards[req.gpu]
-        async with self._lock:
-            self._refresh_yield_locked(card)
-            if self._yield_active_for_card(card):
-                raise PlacementRejected(503, req.placement_id, "yielding")
-            if card.lease_lost_pending:
-                raise PlacementRejected(503, req.placement_id, "lease_lost")
-            if card.busy >= self.settings.max_queue_per_card:
-                raise PlacementRejected(429, req.placement_id, "queue_full")
-        # 热退租释放租约进行中：短暂等待完成，避免 adopt 与 release 交错
+        # 热退租释放租约进行中：短暂等待完成；同一把锁内复查准入条件并登记 pending_adopts，
+        # 与 _release_lease_keep_model 的 warm_releasing/pending_adopts 检查互斥
         release_deadline = time.monotonic() + 5.0
         while True:
             async with self._lock:
-                releasing = card.warm_releasing
-            if not releasing:
-                break
+                self._refresh_yield_locked(card)
+                if self._yield_active_for_card(card):
+                    raise PlacementRejected(503, req.placement_id, "yielding")
+                if card.lease_lost_pending:
+                    raise PlacementRejected(503, req.placement_id, "lease_lost")
+                if card.busy >= self.settings.max_queue_per_card:
+                    raise PlacementRejected(429, req.placement_id, "queue_full")
+                if not card.warm_releasing:
+                    card.pending_adopts += 1
+                    break
             if time.monotonic() >= release_deadline:
                 raise PlacementRejected(503, req.placement_id, "warm_releasing")
             await asyncio.sleep(0.05)
+        hold_pending_adopt = False
         try:
-            data = await self.lease_client.adopt(req.adopt_body())
-        except AdoptError as exc:
-            st = exc.center_status
-            if st in (400, 404, 409, 410):
-                raise PlacementRejected(400, req.placement_id, exc.reason)
-            if st == 429:
-                raise PlacementRejected(429, req.placement_id, exc.reason)
-            if st == 503:
-                raise PlacementRejected(503, req.placement_id, exc.reason)
-            raise ServiceError("adopt_unknown", 503, exc.reason)
-        except Exception as exc:  # noqa: BLE001
-            raise ServiceError("adopt_unknown", 503, type(exc).__name__)
-        expires_at = float(data.get("expires_at") or 0.0)
-        adopted = Lease(
-            gpu=req.gpu,
-            lease_id=str(data.get("lease_id") or ""),
-            epoch=data.get("epoch"),
-            expires_at=expires_at,
-            ttl_s=int(self.settings.lease_ttl_s),
-            group_id=req.group_id,
-            immortal=(expires_at == 0.0),
-        )
-        if not adopted.lease_id or isinstance(adopted.epoch, bool) or not isinstance(adopted.epoch, (int, str)):
-            raise ServiceError("adopt_response_invalid", 503)
+            try:
+                data = await self.lease_client.adopt(req.adopt_body())
+            except AdoptError as exc:
+                st = exc.center_status
+                if st in (400, 404, 409, 410):
+                    raise PlacementRejected(400, req.placement_id, exc.reason)
+                if st == 429:
+                    raise PlacementRejected(429, req.placement_id, exc.reason)
+                if st == 503:
+                    raise PlacementRejected(503, req.placement_id, exc.reason)
+                raise ServiceError("adopt_unknown", 503, exc.reason)
+            except Exception as exc:  # noqa: BLE001
+                raise ServiceError("adopt_unknown", 503, type(exc).__name__)
+            expires_at = float(data.get("expires_at") or 0.0)
+            adopted = Lease(
+                gpu=req.gpu,
+                lease_id=str(data.get("lease_id") or ""),
+                epoch=data.get("epoch"),
+                expires_at=expires_at,
+                ttl_s=int(self.settings.lease_ttl_s),
+                group_id=req.group_id,
+                immortal=(expires_at == 0.0),
+            )
+            if not adopted.lease_id or isinstance(adopted.epoch, bool) or not isinstance(adopted.epoch, (int, str)):
+                raise ServiceError("adopt_response_invalid", 503)
 
-        # 安装 adopted 租约：只安装一次；后续若被 tick/fail 清理则视为租约丢失，不再重装
-        installed = False
-        mismatch = False
-        yielded_after_adopt = False
-        lease_obj: Lease | None = None
-        async with self._lock:
-            self._refresh_yield_locked(card)
-            if self._yield_active_for_card(card):
-                yielded_after_adopt = True
-                lease_obj = card.lease
-            elif card.lease is None:
-                card.lease = adopted
-                card.lease_lost_pending = False
-                installed = True
-                lease_obj = adopted
-            elif card.lease.lease_id == adopted.lease_id and card.lease.epoch == adopted.epoch:
-                lease_obj = card.lease
-            else:
-                mismatch = True
-        if yielded_after_adopt:
-            # adopt 期间收到 yield：不安装/不复用；若 adopt 是独立新租约则归还
-            if adopted.lease_id != (lease_obj.lease_id if lease_obj else None) or (
-                lease_obj is not None and adopted.epoch != lease_obj.epoch
-            ):
+            # 安装 adopted 租约：只安装一次；后续若被 tick/fail 清理则视为租约丢失，不再重装
+            installed = False
+            mismatch = False
+            yielded_after_adopt = False
+            lost_after_adopt = False
+            lease_obj: Lease | None = None
+            async with self._lock:
+                self._refresh_yield_locked(card)
+                if self._yield_active_for_card(card):
+                    yielded_after_adopt = True
+                    lease_obj = card.lease
+                elif card.lease_lost_pending:
+                    # adopt 期间旧租约丢失且卡仍忙碌：不得安装/接入新租约
+                    lost_after_adopt = True
+                    lease_obj = card.lease
+                elif card.lease is None:
+                    card.lease = adopted
+                    card.lease_lost_pending = False
+                    installed = True
+                    lease_obj = adopted
+                elif card.lease.lease_id == adopted.lease_id and card.lease.epoch == adopted.epoch:
+                    lease_obj = card.lease
+                else:
+                    mismatch = True
+            if yielded_after_adopt:
+                # adopt 期间收到 yield：不安装/不复用；若 adopt 是独立新租约则归还
+                if adopted.lease_id != (lease_obj.lease_id if lease_obj else None) or (
+                    lease_obj is not None and adopted.epoch != lease_obj.epoch
+                ):
+                    try:
+                        await self.lease_client.release(adopted)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise ServiceError("yielding", 503)
+            if lost_after_adopt:
+                # adopt 期间进入 lease_lost_pending：拒绝接入；若 adopt 是独立新租约则归还
+                if adopted.lease_id != (lease_obj.lease_id if lease_obj else None) or (
+                    lease_obj is not None and adopted.epoch != lease_obj.epoch
+                ):
+                    try:
+                        await self.lease_client.release(adopted)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise PlacementRejected(503, req.placement_id, "lease_lost")
+            if mismatch:
+                # adopt 返回了与本地既有租约不同的 lease/epoch：不覆盖，尽力归还未安装的新租约
                 try:
                     await self.lease_client.release(adopted)
                 except Exception:  # noqa: BLE001
                     pass
-            raise ServiceError("yielding", 503)
-        if mismatch:
-            # adopt 返回了与本地既有租约不同的 lease/epoch：不覆盖，尽力归还未安装的新租约
-            try:
-                await self.lease_client.release(adopted)
-            except Exception:  # noqa: BLE001
-                pass
-            raise ServiceError("lease_mismatch", 503)
+                raise ServiceError("lease_mismatch", 503)
+            # adopt/安装成功后继续保持 pending_adopts，直到本 placement 真正拿到名额
+            hold_pending_adopt = True
+        finally:
+            if not hold_pending_adopt:
+                async with self._lock:
+                    card.pending_adopts = max(0, card.pending_adopts - 1)
 
         token = object()
         deadline = time.monotonic() + self.settings.work_wait_s
@@ -2511,6 +2580,8 @@ class MultiCardService:
                     self._refresh_yield_locked(card)
                     if self._yield_active_for_card(card):
                         raise ServiceError("yielding", 503)
+                    if card.lease_lost_pending:
+                        raise ServiceError("lease_lost", 503)
                     if (
                         card.lease is None
                         or card.lease.lease_id != adopted.lease_id
@@ -2568,6 +2639,8 @@ class MultiCardService:
                 my_loading.reserved_by = None
             self._waiter_since.pop(wait_seq, None)
             self.waiting = max(0, self.waiting - 1)
+            async with self._lock:
+                card.pending_adopts = max(0, card.pending_adopts - 1)
 
     async def release_placement_ref(self, gpu: int) -> None:
         async with self._lock:
