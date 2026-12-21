@@ -1007,7 +1007,7 @@ def _fake_submit_env(monkeypatch, tmp_path, responses):
                 raise item
             return item
 
-    def fake_schedule(local_id, delay):
+    def fake_schedule(local_id, delay, attempt_no=None):
         scheduled.append((local_id, delay))
         return None
 
@@ -1017,8 +1017,11 @@ def _fake_submit_env(monkeypatch, tmp_path, responses):
 
 
 async def _drive_submit(ui, local_id="local-1"):
-    """模拟延迟调度器反复把任务重新入队，直到提交成功/最终失败。"""
+    """模拟延迟定时器到期（清除 next_retry_at 后重新入队），直到提交成功/最终失败。"""
     for _ in range(8):
+        meta = ui.STATE[local_id]
+        if meta["phase"] == "submitting" and meta.get("next_retry_at") is not None:
+            meta["next_retry_at"] = None  # 模拟延迟定时器到期并重新入队
         await ui._submit_one(local_id)
         meta = ui.STATE[local_id]
         if meta["phase"] in ("submitted", "error"):
@@ -1183,3 +1186,91 @@ def test_phase_status_shows_retrying_message():
     assert status == "waiting"
     assert label == "等待重试"
     assert "已尝试 2 次" in hint
+
+
+def test_stale_retry_timer_does_not_requeue_new_attempt(monkeypatch):
+    import asyncio
+    import mineru_ui.app as ui
+
+    enqueued = []
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {
+            "id": "local-1", "phase": "submitting", "upstream_id": None,
+            "submit_attempts": 2, "next_retry_at": 9999999999.0,
+        },
+    })
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    monkeypatch.setattr(ui, "_enqueue", lambda local_id: enqueued.append(local_id))
+
+    async def fast_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(ui, "_submit_retry_sleep", fast_sleep)
+
+    async def run():
+        stale = ui._schedule_submit_retry("local-1", 0.0, attempt_no=1)
+        await asyncio.gather(stale)
+        # 结果未知/错误态也不得被旧定时器复活
+        ui.STATE["local-1"]["phase"] = "error"
+        ui.STATE["local-1"]["next_retry_at"] = 9999999999.0
+        ui._schedule_submit_retry("local-1", 0.0, attempt_no=2)
+        await asyncio.gather(*list(ui._submit_retry_timers.values()))
+        # 新尝试缺少 next_retry_at（已被消费）也不得重复入队
+        ui.STATE["local-1"]["phase"] = "submitting"
+        ui.STATE["local-1"]["next_retry_at"] = None
+        ui._schedule_submit_retry("local-1", 0.0, attempt_no=2)
+        await asyncio.gather(*list(ui._submit_retry_timers.values()))
+
+    asyncio.run(run())
+    assert enqueued == []
+
+
+def test_schedule_retry_replaces_pending_timer_for_same_task(monkeypatch):
+    import asyncio
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {
+            "id": "local-1", "phase": "submitting", "upstream_id": None,
+            "submit_attempts": 1, "next_retry_at": 9999999999.0,
+        },
+    })
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    enqueued = []
+    monkeypatch.setattr(ui, "_enqueue", lambda local_id: enqueued.append(local_id))
+
+    async def run():
+        gate = asyncio.Event()
+
+        async def slow_sleep(seconds):
+            await gate.wait()
+
+        monkeypatch.setattr(ui, "_submit_retry_sleep", slow_sleep)
+        first = ui._schedule_submit_retry("local-1", 10.0, attempt_no=1)
+        await asyncio.sleep(0)
+        second = ui._schedule_submit_retry("local-1", 20.0, attempt_no=1)
+        await asyncio.sleep(0)
+        assert first.cancelled()
+        assert not second.done()
+        assert ui._submit_retry_timers["local-1"] is second
+        ui._cancel_submit_retry("local-1")
+        await asyncio.gather(second, return_exceptions=True)
+
+    asyncio.run(run())
+    assert enqueued == []
+
+
+def test_submit_one_ignores_waiting_timer_or_error_phase(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, scheduled, Resp = _fake_submit_env(monkeypatch, tmp_path, [])
+    meta = ui.STATE["local-1"]
+    meta["phase"] = "submitting"
+    meta["next_retry_at"] = 9999999999.0
+    asyncio.run(ui._submit_one("local-1"))
+    assert calls == []
+    meta["phase"] = "error"
+    meta["next_retry_at"] = None
+    asyncio.run(ui._submit_one("local-1"))
+    assert calls == []

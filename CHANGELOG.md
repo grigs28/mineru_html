@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.90] - 2026-12-21
+
+### 🛡️ 提交重试定时器竞态修复（旧定时器不得复活新尝试/重复入队）
+- 重试定时器改为按任务键控（`_submit_retry_timers: dict[local_id, Task]`）：同一任务重新调度时取消旧定时器；`task_retry` 手动重试、`task_delete` 删除任务时同步取消待执行定时器
+- 定时器捕获调度时的 `attempt_no`，到期后仅当任务仍是 `submitting`、无 `upstream_id`、不在 `_submit_inflight`、`submit_attempts` 未变化且 `next_retry_at` 仍未被消费时才清除标记并重新入队，避免旧定时器提前触发新尝试或把 error/submitted 状态复活
+- `_submit_one` 增加资格与在途守卫：仅接受 `phase=uploaded` 或已到期的 `phase=submitting`（`next_retry_at=None`），`error/submitted/等待定时器期间/重复排队` 直接忽略；提交实际逻辑移入 `_submit_one_attempt` 并用 `_submit_inflight` 防止重复在途
+- **UI 镜像版本 1.0.63**；新增旧定时器不复活、定时器替换取消、等待中/错误态提交被忽略等回归用例，全量测试全部通过
+
 ## [1.2.89] - 2026-12-21
 
 ### 🛡️ 提交重试安全加固：避免重复建任务与非阻塞调度

@@ -41,7 +41,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.62")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.63")
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
@@ -274,10 +274,12 @@ async def _lifespan(_app: FastAPI):
     yield
     external_cache_task.cancel()
     await asyncio.gather(external_cache_task, return_exceptions=True)
-    for timer in list(_submit_retry_timers):
+    timers = list(_submit_retry_timers.values())
+    for timer in timers:
         timer.cancel()
-    if _submit_retry_timers:
-        await asyncio.gather(*list(_submit_retry_timers), return_exceptions=True)
+    if timers:
+        await asyncio.gather(*timers, return_exceptions=True)
+    _submit_retry_timers.clear()
     await _close_upstream()
 
 
@@ -1066,11 +1068,18 @@ async def _ensure_queue_running(client: httpx.AsyncClient) -> None:
         pass
 
 
-_submit_retry_timers: set[asyncio.Task] = set()
+_submit_retry_timers: dict[str, asyncio.Task] = {}
+_submit_inflight: set[str] = set()
 
 
 async def _submit_retry_sleep(seconds: float) -> None:
     await asyncio.sleep(max(0.0, float(seconds)))
+
+
+def _cancel_submit_retry(local_id: str) -> None:
+    task = _submit_retry_timers.pop(local_id, None)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 def _submit_response_safe_retry(resp) -> bool:
@@ -1088,8 +1097,16 @@ def _submit_response_safe_retry(resp) -> bool:
     return False
 
 
-def _schedule_submit_retry(local_id: str, delay: float) -> asyncio.Task:
-    """延迟到期后把任务重新放回提交队列，不阻塞单并发 worker 处理其它任务。"""
+def _schedule_submit_retry(
+    local_id: str, delay: float, attempt_no: int | None = None
+) -> asyncio.Task:
+    """延迟到期后把任务重新放回提交队列；同一任务只保留一个最新定时器。"""
+    _cancel_submit_retry(local_id)
+    if attempt_no is None:
+        meta_now = STATE.get(local_id)
+        attempt_no = int(meta_now.get("submit_attempts") or 0) if isinstance(meta_now, dict) else 0
+    expected_attempt = int(attempt_no)
+
     async def runner() -> None:
         try:
             await _submit_retry_sleep(delay)
@@ -1098,6 +1115,12 @@ def _schedule_submit_retry(local_id: str, delay: float) -> asyncio.Task:
                 return
             if meta.get("phase") != "submitting":
                 return
+            if local_id in _submit_inflight:
+                return
+            if int(meta.get("submit_attempts") or 0) != expected_attempt:
+                return
+            if meta.get("next_retry_at") is None:
+                return
             meta["next_retry_at"] = None
             _save_state()
             _enqueue(local_id)
@@ -1105,14 +1128,38 @@ def _schedule_submit_retry(local_id: str, delay: float) -> asyncio.Task:
             raise
 
     task = asyncio.create_task(runner(), name=f"mineru-ui-submit-retry-{local_id}")
-    _submit_retry_timers.add(task)
-    task.add_done_callback(_submit_retry_timers.discard)
-    return task
+    _submit_retry_timers[local_id] = task
 
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _submit_retry_timers.get(local_id) is done_task:
+            _submit_retry_timers.pop(local_id, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 async def _submit_one(local_id: str) -> None:
     meta = STATE.get(local_id)
-    if not meta or meta.get("upstream_id"):
+    if not isinstance(meta, dict) or meta.get("upstream_id"):
+        return
+    if local_id in _submit_inflight:
+        return
+    phase = meta.get("phase")
+    if phase == "submitting":
+        if meta.get("next_retry_at") is not None:
+            return
+    elif phase != "uploaded":
+        return
+    _cancel_submit_retry(local_id)
+    _submit_inflight.add(local_id)
+    try:
+        await _submit_one_attempt(local_id)
+    finally:
+        _submit_inflight.discard(local_id)
+
+
+async def _submit_one_attempt(local_id: str) -> None:
+    meta = STATE.get(local_id)
+    if not isinstance(meta, dict) or meta.get("upstream_id"):
         return
     meta["phase"] = "submitting"
     meta["error"] = ""
@@ -1210,7 +1257,7 @@ async def _submit_one(local_id: str) -> None:
             f"提交 71 将在 {delay:g}s 后进行第 {attempt_no}/{SUBMIT_RETRIES} 次重试: "
             f"{error_code} ({error_detail})"
         )
-        _schedule_submit_retry(local_id, delay)
+        _schedule_submit_retry(local_id, delay, attempt_no=attempt_no)
         return
 
     meta["phase"] = "error"
@@ -2043,6 +2090,7 @@ async def batch_download(task_ids: str = Query(...)):
 @app.delete("/api/task/{task_id}")
 async def task_delete(task_id: str):
     if task_id in STATE:
+        _cancel_submit_retry(task_id)
         meta = STATE.pop(task_id, None)
         _result_path_cache.pop(task_id, None)
         if meta and meta.get("source"):
@@ -2070,6 +2118,7 @@ async def task_retry(task_id: str):
         raise HTTPException(status_code=403, detail="外部 API 任务不支持重试")
     if meta.get("upstream_id"):
         raise HTTPException(status_code=400, detail="任务已提交，无需重试")
+    _cancel_submit_retry(task_id)
     meta["phase"] = "uploaded"
     meta["error"] = ""
     meta["submit_attempts"] = 0
