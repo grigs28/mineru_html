@@ -469,6 +469,7 @@ def test_proxy_routes_work_and_task_affinity():
                 assert r.status_code == 401
                 r = await client.get("/control/health", headers={"X-Control-Token": "ctrl-secret"})
                 assert r.status_code == 200 and r.json()["ok"] is True
+                assert r.json()["scoped_unload"] is True
                 r = await client.post("/control/unload", headers={"X-Control-Token": "ctrl-secret"})
                 assert r.status_code in (200, 409)
             finally:

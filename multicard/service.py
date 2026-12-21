@@ -2692,6 +2692,7 @@ class MultiCardService:
             "config_revision": self.config.revision,
             "config_error": self.config.last_error,
             "center_placement": bool(self.settings.center_placement),
+            "scoped_unload": True,
             "heartbeat_error": self._heartbeat_error,
             "cards": cards,
         }

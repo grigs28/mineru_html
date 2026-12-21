@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.91] - 2026-12-21
+
+### ✨ 控制器 health 增加 `scoped_unload: true` 能力字段（Aster 0.40.32+ 跨卡预检）
+- `multicard/service.py` `health()` 返回 `scoped_unload: true`（`/control/health`、`/health`、`/status` 均可见）；Aster 0.40.33 只读探测 `/control/health` 能力字段后，在 70 双卡同时存在 MinerU warm 容器时可直接调用 `POST /control/unload {"gpus":[...]}` 做按 GPU scoped 清理，不再走容器 fallback
+- 现有 scoped unload 响应保持 `{"ok":true,"cards":[...]}`（目标 GPU 精确覆盖、`ok/error/scoped` 兼容 Aster 严格校验），busy 仍返回 409；无需修改 Aster 配置
+- 测试：新增 `/control/health` 断言 `scoped_unload is True`，全量测试全部通过
+
 ## [1.2.90] - 2026-12-21
 
 ### 🛡️ 提交重试定时器竞态修复（旧定时器不得复活新尝试/重复入队）
