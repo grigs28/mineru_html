@@ -666,6 +666,10 @@ class FakeCleaner:
         self.error = error
         self.calls: list[int] = []
 
+    async def gpu_processes(self, gpu: int):
+        # 仅返回本卡自有占用：热复用不应触发 clean
+        return [{"pid": 1, "used_mb": 12000, "own": True, "starttime": "1"}]
+
     async def clean(self, gpu: int):
         self.calls.append(gpu)
         return type("CleanResult", (), {"ok": self.ok, "error": self.error})()
@@ -1964,6 +1968,9 @@ def test_warm_hot_reuse_skips_cleaner_start_and_load():
             auto_unload=False, auto_release_lease=True,
         )
         class BadCleaner:
+            async def gpu_processes(self, gpu):
+                return [{"pid": 1, "used_mb": 12000, "own": True, "starttime": "1"}]
+
             async def clean(self, gpu):
                 raise AssertionError("warm 复用不应调用 cleaner")
         service.cleaner = BadCleaner()
@@ -2116,4 +2123,27 @@ def test_unload_all_protects_inflight_read():
         assert control.unloads == []
         assert card.model_state == "ready" and card.lease is not None
         await service.end_read(0, touch=False)
+    asyncio.run(run())
+
+
+def test_lease_lost_pending_blocks_new_admission_and_marks_unavailable():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-lost", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        control.loaded.add(0)
+        card.tasks["tid-busy"] = "processing"
+        await service.handle_lease_lost(card, card.lease)
+        assert card.lease_lost_pending is True
+        assert card.model_state == "ready"
+        h = {m["group_id"]: m for m in service.heartbeat_models()}
+        from multicard.placement import make_group_id
+        assert h[make_group_id("OCR", [0])]["available"] is False
+        with pytest.raises(Exception):
+            await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_lost"))
+        card.tasks.pop("tid-busy", None)
+        await service._tick_card(card, clock["t"] + 1)
+        assert card.model_state == "idle" and card.lease is None
+        assert card.lease_lost_pending is False
     asyncio.run(run())

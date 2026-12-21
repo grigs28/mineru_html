@@ -90,3 +90,37 @@ def test_clean_prefers_image_release_before_force(monkeypatch):
     res = asyncio.run(c.clean(0))
     assert isinstance(res, CleanResult) and res.ok and res.action == "image_release"
     assert order == ["image_release"]
+
+
+def test_image_release_payload_is_scoped_to_gpu_and_domain(monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None, **kw):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return FakeResp()
+
+    monkeypatch.setattr("multicard.cleaner.httpx.AsyncClient", FakeClient)
+    c = CardCleaner(Settings(
+        cleanup_url="https://127.0.0.1:5569/api/internal/image/release",
+        cleanup_wait_s=1.0,
+    ))
+    monkeypatch.setattr(c, "_load_cleanup_token", lambda: "node-token")
+    asyncio.run(c._image_release(0))
+    assert captured["json"] == {"gpus": [0], "domain": "OCR"}
+    assert captured["headers"] == {"X-Node-Token": "node-token"}
+    assert captured["url"].endswith("/api/internal/image/release")

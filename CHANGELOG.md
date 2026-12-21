@@ -1,5 +1,15 @@
 # 更新日志
 
+## [1.2.84] - 2026-12-21
+
+### 🛡️ 热退租审查修复（并发/隔离/失败关闭）
+- 修复 `_release_lease_keep_model` 与同域新 placement adopt 的竞态：释放租约期间标记 `warm_releasing`，新 placement 最多等待 5s（超时 503 not_admitted），避免新旧租约互相误释放/503
+- 同域热复用增加外部残留进程校验：`cleaner.gpu_processes(gpu)` 发现非自有进程超阈值时先对目标卡清理（`cleaner.clean(gpu)`，只影响该 GPU），清理失败走完整卸载再冷加载；健康检查加一次瞬时重试，避免单次抖动销毁热缓存
+- 不健康 warm 清理失败不再释放租约：改走 `_fail_activation` 保留租约并置 error 重试清理，防止 GPU 占着却谎报可用
+- 租约丢失但卡仍在工作：新增 `lease_lost_pending`，拒绝新 placement、心跳 `available=false`、停止续租；工作结束后自动清理并回 idle，避免用失效租约继续接单
+- `loaded_hot` 存活看门狗在被新租约接管时不卸载（`_unload_model_only` 要求 loaded_hot 无租约）；`_container_running` 超时/异常回收子进程；`/control/unload` body 限 4KiB
+- 测试：补热退租/忙碌卡保护/租约丢失挂起/cleaner 目标卡 payload 等用例，全量 246 passed
+
 ## [1.2.83] - 2026-12-21
 
 ### ✨ Aster 0.40.30 GPU 热退租（只退租保留显存 + 同域复用 + 按 GPU 清理）

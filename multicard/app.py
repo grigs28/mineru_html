@@ -159,6 +159,8 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         gpus: set[int] | None = None
         raw_body = await request.body()
+        if len(raw_body) > 4096:
+            return JSONResponse({"ok": False, "error": "payload_too_large"}, status_code=400)
         if raw_body:
             try:
                 payload = json.loads(raw_body)
