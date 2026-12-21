@@ -41,6 +41,7 @@ class CardState:
     inflight: int = 0
     last_active: float = 0.0
     read_base_active: float = 0.0  # 最近一次真实工作活跃时间（只读续命上限基准）
+    warm_check_at: float = 0.0  # loaded_hot 容器健康检查下次时间
     next_try_at: float = 0.0
     renew_retry_at: float = 0.0
     release_retry_at: float = 0.0
@@ -620,6 +621,26 @@ class MultiCardService:
             self._state_dirty = True
 
     # ── 生命周期 ────────────────────────────────────────────────
+    async def _container_running(self, container: str) -> bool | None:
+        if not container:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "inspect", "--format", "{{.State.Running}}", "--", container,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            return None
+        if proc.returncode != 0:
+            return False
+        text = out.decode("utf-8", errors="replace").strip().lower()
+        if text == "true":
+            return True
+        if text == "false":
+            return False
+        return None
+
     async def start(self) -> None:
         await self.refresh_config()
         # 启动对账：上次控制器异常退出可能残留已加载/加载中模型；
@@ -628,6 +649,11 @@ class MultiCardService:
             try:
                 health = await self.control_client.health(card.spec)
             except Exception:
+                # 控制面不可达但容器仍在跑（可能是上次遗留的 warm 容器）：置 error 由 tick 清理
+                if card.spec.container and await self._container_running(card.spec.container) is True:
+                    card.model_state = "error"
+                    card.next_try_at = 0.0
+                    card.last_error = "startup_cleanup: control_unreachable"
                 continue
             state = str(health.get("state") or "")
             if health.get("model_loaded") or (state and state != "unloaded"):
@@ -1206,6 +1232,29 @@ class MultiCardService:
                     except Exception:  # noqa: BLE001
                         pass
                     return
+                if hot:
+                    # 同域热复用：容器/模型健康时直接复用，跳过 cleaner/start/load
+                    if await self._warm_engine_ready(card):
+                        async with self._lock:
+                            card.model_state = "ready"
+                            self._mark_work_active(card)
+                            card.last_error = None
+                        return
+                    # 不健康 warm：先完整卸载/停容器并核验，再走冷启动
+                    ok, err, _ = await self._unload_and_confirm_full(
+                        card,
+                        timeout=self.settings.unload_timeout_s,
+                        force_restart_on_fail=self.settings.unload_force_fallback,
+                    )
+                    if not ok:
+                        released = await self._release_lease_safe(card, acquired)
+                        async with self._lock:
+                            card.lease = None if released else acquired
+                            card.model_state = fallback_state if released else "error"
+                            card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
+                            card.last_error = f"warm_cleanup: {err}"
+                        acquired = None
+                        return
                 if self.cleaner is not None and self.settings.cleanup_enabled:
                     try:
                         clean = await self.cleaner.clean(card.spec.gpu)
@@ -1322,6 +1371,19 @@ class MultiCardService:
                     card.last_error = "cancelled"
             raise
 
+    async def _warm_engine_ready(self, card: CardState) -> bool:
+        """warm 复用/存活判断：容器可访问、模型仍驻留且控制面状态为 loaded。"""
+        try:
+            health = await self.control_client.health(card.spec)
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(
+            isinstance(health, dict)
+            and health.get("ok") is True
+            and health.get("model_loaded") is True
+            and str(health.get("state") or "") == "loaded"
+        )
+
     async def _release_lease_keep_model(self, card: CardState) -> bool:
         """干完活退租但保留显存里的模型（loaded_hot）。"""
         async with card.lock:
@@ -1342,6 +1404,7 @@ class MultiCardService:
                     if card.lease is lease:
                         card.lease = None
                     card.last_error = None
+                    card.warm_check_at = self._clock() + 5.0
                 else:
                     card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
                     card.last_error = "lease_release_failed"
@@ -1396,15 +1459,21 @@ class MultiCardService:
     async def _force_restart_card(self, card: CardState) -> bool:
         return await self._restart_container(card)
 
-    async def unload_all(self, force: bool = False) -> tuple[int, dict[str, Any]]:
+    async def unload_all(self, force: bool = False, gpus: set[int] | None = None) -> tuple[int, dict[str, Any]]:
         """显式 unload 请求：全释放所有已加载卡并释放租约。
 
         忙/正在加载/有等待请求时直接 409，不取消激活任务、不打断在途工作。
         通过时在同一把调度锁内把所有待卸载卡置为 unloading，阻止新请求选到它们。
         ``force=True`` 或默认兜底时，控制面卸载失败会 docker restart 该卡容器强制释放。
         """
-        cards = list(self.cards.values())
+        if gpus is not None:
+            cards = [c for c in self.cards.values() if c.spec.gpu in gpus]
+        else:
+            cards = list(self.cards.values())
+        if not cards:
+            return 200, {"ok": True, "cards": []}
         async with self._lock:
+            now = self._clock()
             busy_gpus = [
                 c.spec.gpu for c in cards
                 if c.busy > 0
@@ -1412,8 +1481,10 @@ class MultiCardService:
                 or c.reserved_by is not None
                 or c.model_state in ("loading", "unloading")
                 or (c.activation_task is not None and not c.activation_task.done())
+                or self._read_block_active(c, now)
+                or self._has_pending_push(c.spec.gpu)
             ]
-            if busy_gpus or self.waiting > 0:
+            if busy_gpus or (gpus is None and self.waiting > 0):
                 return 409, {
                     "ok": False, "error": "busy",
                     "busy_gpus": sorted(set(busy_gpus)),
@@ -1470,6 +1541,16 @@ class MultiCardService:
             async with card.lock:
                 async with self._lock:
                     if card.lease is not lease:
+                        return
+                    now = self._clock()
+                    if (
+                        card.busy != 0
+                        or card.placement_refs != 0
+                        or self._read_block_active(card, now)
+                        or self._has_pending_push(card.spec.gpu)
+                    ):
+                        # 正在工作的卡不得卸载显存/退租；待工作结束后的 tick 再处理租约丢失
+                        card.last_error = "lease_lost_busy"
                         return
                     card.model_state = "unloading"
                 ok, err, _ = await self._unload_and_confirm_full(
@@ -1764,6 +1845,12 @@ class MultiCardService:
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if self._read_block_active(card, now) or self._has_pending_push(card.spec.gpu):
                 return
+            if now >= card.warm_check_at:
+                card.warm_check_at = now + 5.0
+                if not await self._warm_engine_ready(card):
+                    # warm 容器被外部停止/损坏：完整清理并回 idle，避免虚假 warm
+                    await self._unload_model_only(card, force=True)
+                    return
             if disallowed or card.yield_requested:
                 await self._unload_model_only(card, force=True)
             elif (

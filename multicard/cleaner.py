@@ -142,7 +142,7 @@ class CardCleaner:
         self._token_cache = token
         return token
 
-    async def _image_release(self) -> None:
+    async def _image_release(self, gpu: int | None = None) -> None:
         url = self.settings.cleanup_url
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -158,8 +158,9 @@ class CardCleaner:
             verify = ca if Path(ca).is_file() else True
         timeout = max(1.0, min(self.settings.cleanup_wait_s, 30.0))
         try:
+            payload = {"gpus": [int(gpu)], "domain": "OCR"} if gpu is not None else {}
             async with httpx.AsyncClient(verify=verify, follow_redirects=False, timeout=timeout, trust_env=False) as client:
-                r = await client.post(url, json={}, headers={"X-Node-Token": token})
+                r = await client.post(url, json=payload, headers={"X-Node-Token": token})
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"image_release_{type(exc).__name__}") from exc
         if r.status_code == 409:
@@ -306,7 +307,7 @@ class CardCleaner:
         errors: list[str] = []
         # 1) 先请 ImageHub 正常释放图像后端（不打断忙的图像任务）
         try:
-            await self._image_release()
+            await self._image_release(gpu)
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
         api_deadline = time.monotonic() + min(self.settings.cleanup_wait_s, 15.0)

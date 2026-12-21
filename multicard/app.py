@@ -157,7 +157,28 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
     async def control_unload(request: Request, force: bool = False):
         if not _control_token_ok(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
-        status_code, body = await service.unload_all(force=force)
+        gpus: set[int] | None = None
+        raw_body = await request.body()
+        if raw_body:
+            try:
+                payload = json.loads(raw_body)
+            except Exception:
+                return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+            if not isinstance(payload, dict):
+                return JSONResponse({"ok": False, "error": "invalid_payload"}, status_code=400)
+            if "gpus" in payload:
+                raw_gpus = payload.get("gpus")
+                if (
+                    not isinstance(raw_gpus, list)
+                    or not raw_gpus
+                    or any(isinstance(g, bool) or not isinstance(g, int) or g < 0 for g in raw_gpus)
+                ):
+                    return JSONResponse({"ok": False, "error": "invalid_gpus"}, status_code=400)
+                gpus = set(raw_gpus)
+                unknown = sorted(g for g in gpus if g not in service.cards)
+                if unknown:
+                    return JSONResponse({"ok": False, "error": "unknown_gpu", "gpus": unknown}, status_code=400)
+        status_code, body = await service.unload_all(force=force, gpus=gpus)
         return JSONResponse(body, status_code=status_code)
 
     @app.get("/status")

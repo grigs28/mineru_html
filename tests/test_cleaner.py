@@ -75,7 +75,8 @@ def test_clean_prefers_image_release_before_force(monkeypatch):
     async def gpu_processes(gpu):
         return procs["other"]
 
-    async def image_release():
+    async def image_release(gpu=None):
+        assert gpu == 0
         order.append("image_release")
         procs["other"] = []
 

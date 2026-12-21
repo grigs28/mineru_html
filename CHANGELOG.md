@@ -1,5 +1,16 @@
 # 更新日志
 
+## [1.2.83] - 2026-12-21
+
+### ✨ Aster 0.40.30 GPU 热退租（只退租保留显存 + 同域复用 + 按 GPU 清理）
+- 复用现有 `loaded_hot` 路径实现 §21 热退租：`AUTO_UNLOAD=0` + `AUTO_RELEASE_LEASE=1` + `LEASE_RELEASE_GRACE_S=15` 时，空闲 15s 仅 `lease/release`、保留容器/模型/显存，心跳 `loaded=true/active/queue=0`，任务索引/只读接口保留；回滚设 `AUTO_UNLOAD=1` 即恢复 15s 停容器退租
+- 同域热复用：`_activate_card(hot=True)` 先校验控制面 `ok/model_loaded/state=loaded`，健康时跳过 `CardCleaner`、`docker start`、`/control/load`，直接绑定新 adopt 租约（容器 PID/启动时间不变，无重载）；不健康先完整卸载/停容器/核验显存再冷加载
+- `/control/unload` 支持可选 `{"gpus":[0]}` 按 GPU 作用域卸载（`{}` 保持全局），只停目标卡容器，兼容 `loaded_hot` 无租约卡；未知/非法 gpu 400
+- warm 存活看门狗：`loaded_hot` 每 5s 检查控制面健康，发现容器被外部停/模型丢失则完整清理回 idle，避免心跳虚报 `loaded=true`；控制器启动时控制面不可达但容器仍在跑也置 error 清理
+- `CardCleaner` 图像释放请求改为 `{"gpus":[gpu],"domain":"OCR"}`，避免影响其它 GPU 上的图像/文本热缓存
+- 明确保护正在工作的卡：`/control/unload` 遇到活跃任务/在途请求/在途读/待推送结果返回 409 且不卸载；租约丢失时若卡仍忙碌也不卸载显存/退租（标记 `lease_lost_busy`，工作结束后的 tick 再处理）
+- 测试：新增热退租/热复用/不健康冷加载/按 GPU unload/liveness/忙碌卡保护用例，全量通过
+
 ## [1.2.82] - 2026-12-20
 
 ### 🐛 示例脚本发布阶段 fsync 修复

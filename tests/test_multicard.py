@@ -296,6 +296,7 @@ def test_renew_and_lease_lost_unloads():
     async def run():
         service, lease, control, clock = _make_service()
         card = await service.acquire_for_work()
+        await service.release_inflight(card.spec.gpu)
         lease_obj = card.lease
         lease_obj.expires_at = clock["t"] + 1
         await service.tick_once()
@@ -516,6 +517,7 @@ def test_lease_lost_unload_failure_blocks_until_cleaned():
     async def run():
         service, lease, control, clock = _make_service()
         card = await service.acquire_for_work()
+        await service.release_inflight(card.spec.gpu)
         # 模拟 unload 失败
         original_unload = control.unload
         async def failing_unload(spec):
@@ -729,10 +731,11 @@ def test_cleaner_runs_before_load_and_reuse():
         clock["t"] += 1
         await service.tick_once()
         assert card.model_state == "loaded_hot"
-        # 热复用也先清卡，再 load(already)
+        # §21 热复用：容器/模型健康时跳过 cleaner 与 load，直接复用
         await service.acquire_for_work()
-        assert cleaner.calls == [0, 0]
-        assert control.loads == [0, 0]
+        assert cleaner.calls == [0]
+        assert control.loads == [0]
+        assert card.model_state == "ready"
     asyncio.run(run())
 
 
@@ -1928,4 +1931,189 @@ def test_proxy_root_returns_local_service_info_without_engine():
                 assert called == []
         finally:
             await proxy_client.aclose()
+    asyncio.run(run())
+
+
+def test_warm_release_only_releases_lease_and_keeps_model():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True, lease_release_grace_s=15.0,
+        )
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-warm", epoch=2, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        card.last_active = clock["t"]
+        card.read_base_active = clock["t"]
+        control.loaded.add(0)
+        await service._tick_card(card, clock["t"] + 14)
+        assert card.lease is not None and 0 not in lease.released
+        await service._tick_card(card, clock["t"] + 16)
+        assert card.lease is None
+        assert card.model_state == "loaded_hot"
+        assert 0 in lease.released
+        assert control.loads == [] and control.unloads == []
+        assert 0 in control.loaded
+    asyncio.run(run())
+
+
+def test_warm_hot_reuse_skips_cleaner_start_and_load():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True,
+        )
+        class BadCleaner:
+            async def clean(self, gpu):
+                raise AssertionError("warm 复用不应调用 cleaner")
+        service.cleaner = BadCleaner()
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        card.lease = None
+        card.last_active = clock["t"]
+        card.read_base_active = clock["t"]
+        control.loaded.add(0)
+
+        async def bad_start(_card):
+            raise AssertionError("warm 复用不应 docker start")
+        service._start_container = bad_start
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_hot"))
+        assert card.model_state == "ready"
+        assert card.lease is not None and card.lease.lease_id == "L-adopt"
+        assert control.loads == []
+        assert 0 in control.loaded
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
+    asyncio.run(run())
+
+
+def test_unhealthy_warm_cold_reloads_after_cleanup():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True,
+        )
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        card.lease = None
+        card.last_active = clock["t"]
+        # control.loaded 未包含 0：模拟 warm 容器/模型已不可用
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_cold"))
+        assert card.model_state == "ready"
+        assert card.lease is not None and card.lease.lease_id == "L-adopt"
+        assert control.loads == [0]
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
+    asyncio.run(run())
+
+
+def test_unload_all_scoped_gpu_only():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        c0, c1 = service.cards[0], service.cards[1]
+        c0.model_state = c1.model_state = "ready"
+        c0.lease = Lease(gpu=0, lease_id="L0", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-0")
+        c1.lease = Lease(gpu=1, lease_id="L1", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-1")
+        control.loaded.update({0, 1})
+        status, body = await service.unload_all(gpus={0})
+        assert status == 200 and body["ok"] is True
+        assert [c["gpu"] for c in body["cards"]] == [0]
+        assert c0.model_state == "idle" and c0.lease is None
+        assert c1.model_state == "ready" and c1.lease is not None
+        assert control.unloads == [0]
+        assert 0 not in control.loaded and 1 in control.loaded
+    asyncio.run(run())
+
+
+def test_warm_liveness_clears_externally_stopped_container():
+    async def run():
+        service, lease, control, clock = _make_service(
+            center_placement=True, workers=2,
+            auto_unload=False, auto_release_lease=True,
+        )
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        card.lease = None
+        card.warm_check_at = 0.0
+        # 健康时保持 warm
+        control.loaded.add(0)
+        await service._tick_card(card, clock["t"] + 1)
+        assert card.model_state == "loaded_hot"
+        # 外部 docker stop/模型丢失：健康返回 unloaded -> 清理回 idle
+        control.loaded.discard(0)
+        card.warm_check_at = 0.0
+        await service._tick_card(card, clock["t"] + 10)
+        assert card.model_state == "idle"
+    asyncio.run(run())
+
+
+def test_control_unload_route_accepts_gpus_and_rejects_unknown():
+    import httpx
+    from fastapi.testclient import TestClient
+    from multicard.app import create_app
+
+    async def run():
+        service, lease, control, _ = _make_service(center_placement=True, workers=2)
+        settings = _settings(center_placement=True, workers=2, status_token="tok")
+        card = service.cards[0]
+        card.model_state = "loaded_hot"
+        card.lease = None
+        control.loaded.add(0)
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(500)))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r = await client.post("/control/unload", json={"gpus": [0]})
+                assert r.status_code == 401
+                r = await client.post("/control/unload", json={"gpus": [9]}, headers={"X-Control-Token": "tok"})
+                assert r.status_code == 400
+                r = await client.post("/control/unload", json={"gpus": [0]}, headers={"X-Control-Token": "tok"})
+                assert r.status_code == 200 and r.json()["ok"] is True
+                assert card.model_state == "idle"
+        finally:
+            await proxy_client.aclose()
+    asyncio.run(run())
+
+
+def test_working_card_is_not_unloaded_or_lease_released():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-busy", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        control.loaded.add(0)
+        card.tasks["tid-busy"] = "processing"
+        # /control/unload 必须拒绝正在工作的卡
+        status, body = await service.unload_all(gpus={0})
+        assert status == 409 and body.get("error") == "busy"
+        assert 0 in body.get("busy_gpus", [])
+        assert card.model_state == "ready" and card.lease is not None
+        assert control.unloads == []
+        # 租约丢失时也不能中断工作
+        await service.handle_lease_lost(card, card.lease)
+        assert card.model_state == "ready"
+        assert card.lease is not None
+        assert control.unloads == []
+        # 工作结束后再处理租约丢失
+        card.tasks.pop("tid-busy", None)
+        await service.handle_lease_lost(card, card.lease)
+        assert card.model_state == "idle" and card.lease is None
+        assert control.unloads == [0]
+    asyncio.run(run())
+
+
+def test_unload_all_protects_inflight_read():
+    async def run():
+        service, lease, control, clock = _make_service(center_placement=True, workers=2)
+        card = service.cards[0]
+        card.model_state = "ready"
+        card.lease = Lease(gpu=0, lease_id="L-read", epoch=1, expires_at=10**12, ttl_s=900, group_id="grp-x")
+        control.loaded.add(0)
+        card.read_base_active = clock["t"]
+        await service.begin_read(0)
+        status, body = await service.unload_all(gpus={0})
+        assert status == 409 and body.get("error") == "busy"
+        assert control.unloads == []
+        assert card.model_state == "ready" and card.lease is not None
+        await service.end_read(0, touch=False)
     asyncio.run(run())
