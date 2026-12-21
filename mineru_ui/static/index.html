@@ -6,7 +6,7 @@
   <title>MinerU 工作台</title>
   <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/static/vendor/highlight/github.min.css">
-  <link rel="stylesheet" href="/static/style.css?v=1029">
+  <link rel="stylesheet" href="/static/style.css?v=1030">
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/dompurify/purify.min.js"></script>
 </head>
@@ -26,32 +26,9 @@
       </div>
 
       <div class="sidebar-main">
-        <button class="upload-cta" id="uploadToggle" type="button">
+        <button class="upload-cta" id="uploadToggle" type="button" title="打开新建解析页">
           <span class="upload-cta-icon">＋</span> 上传文件
         </button>
-        <label class="tier-row" title="标准：质量高、1–2 秒/页；快速：不走 VLM，适合预览">
-          <span>解析档位</span>
-          <select id="tierSelect" class="tier-select">
-            <option value="standard" selected>标准（默认，质量高）</option>
-            <option value="flash">极速预览（flash）</option>
-            <option value="basic">基础（无 VLM，较快）</option>
-            <option value="advanced">高级（慢，复杂版面）</option>
-          </select>
-        </label>
-        <div id="uploadPanel" class="upload-panel hidden">
-          <div class="upload-panel-icon">⬆</div>
-          <p>拖拽 PDF / 图片到这里</p>
-          <p class="muted">或点击此区域选择文件</p>
-        </div>
-        <div id="uploadStatus" class="upload-status hidden">
-          <div class="upload-title" id="uploadTitle">准备上传…</div>
-          <div class="upload-hint" id="uploadHint"></div>
-          <div class="upload-bar"><i id="uploadBar"></i></div>
-          <div class="upload-foot">
-            <span id="uploadElapsed">0s</span>
-            <span class="muted">严格让卡：需等待 GPU 租约</span>
-          </div>
-        </div>
         <div class="list-head">
           <label class="queue-select" title="全选 / 取消全选">
             <input type="checkbox" id="taskSelectAll">
@@ -139,6 +116,86 @@
           </div>
         </section>
       </div>
+
+      <section id="parsePage" class="parse-page hidden">
+        <header class="parse-header">
+          <button type="button" class="parse-back" id="parseBack">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            <span>返回任务队列</span>
+          </button>
+          <div class="parse-heading">
+            <span class="parse-brand">MinerU</span>
+            <span class="parse-divider" aria-hidden="true">·</span>
+            <h1 class="parse-title">新建解析</h1>
+          </div>
+        </header>
+
+        <div class="parse-grid">
+          <section class="parse-main">
+            <div class="parse-intro">
+              <h2 class="parse-intro-title">让文档为你所用</h2>
+              <p class="parse-intro-desc">上传文档，保留结构，导出 Markdown 与 JSON。</p>
+            </div>
+
+            <div id="parseDropzone" class="parse-dropzone" role="button" tabindex="0" aria-label="拖拽文件到此处，或点击选择">
+              <span class="parse-dropzone-icon">⬆</span>
+              <span class="parse-dropzone-title">拖拽文件到此处，或点击选择</span>
+              <span class="parse-dropzone-hint">PDF / 图片（PNG、JPG、BMP、WEBP、TIFF、GIF）</span>
+            </div>
+
+            <div id="parseMsg" class="parse-hint is-error hidden"></div>
+
+            <section class="parse-files">
+              <div class="parse-section-head">
+                <span id="parseFileCount">已选文件（0）</span>
+                <span id="parsePendingCount" class="parse-section-note">待处理 0</span>
+              </div>
+              <p id="parseFilesEmpty" class="parse-empty">还没有选择文件，拖拽到上方区域或使用右侧「选择文件」添加。</p>
+              <div id="parseFileList" class="parse-file-list hidden"></div>
+            </section>
+          </section>
+
+          <aside class="parse-settings">
+            <section class="parse-settings-card">
+              <header class="parse-settings-head">
+                <h2 class="parse-settings-title">解析设置</h2>
+                <span id="parseSettingsMeta" class="parse-file-meta">共 0 个文件 · 待处理 0</span>
+              </header>
+
+              <div class="parse-file-summary">
+                <div class="parse-file-summary-text">
+                  <span id="parseSummaryTitle" class="parse-file-summary-title">未选择任何文件</span>
+                  <span class="parse-file-summary-meta">PDF / 图片 · 大文件无限制</span>
+                </div>
+                <button type="button" class="btn ghost parse-choose-btn" id="parseChooseBtn">选择文件</button>
+              </div>
+
+              <section class="parse-settings-block">
+                <label class="parse-field">
+                  <span class="parse-field-label">解析档位</span>
+                  <select id="tierSelect" class="parse-select">
+                    <option value="standard" selected>标准（默认，质量高）</option>
+                    <option value="flash">极速预览（flash）</option>
+                    <option value="basic">基础（无 VLM，较快）</option>
+                    <option value="advanced">高级（慢，复杂版面）</option>
+                  </select>
+                </label>
+                <p class="parse-hint">标准：质量高、1–2 秒/页；极速预览：不走 VLM，适合预览；基础：无 VLM，较快；高级：慢，复杂版面。</p>
+              </section>
+
+              <section class="parse-settings-block">
+                <span class="parse-block-title">输出内容</span>
+                <p class="parse-hint">Markdown、JSON、图片资源（完成后打包 ZIP 下载）；提交后由 Aster 分配 GPU 租约，冷启动约 30–100 秒，可关闭浏览器等待。</p>
+              </section>
+
+              <div class="parse-actions">
+                <button type="button" class="btn primary parse-submit" id="parseSubmit" disabled>开始解析（0）</button>
+                <button type="button" class="btn ghost parse-clear-btn" id="parseClearDone" disabled>清除已完成</button>
+              </div>
+            </section>
+          </aside>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -189,6 +246,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=1029"></script>
+  <script type="module" src="/static/app.js?v=1030"></script>
 </body>
 </html>

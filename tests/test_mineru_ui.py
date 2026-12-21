@@ -913,3 +913,45 @@ console.log('ok')
     res = subprocess.run([node, "-"], input=script, text=True, capture_output=True, env=env)
     assert res.returncode == 0, f"node 执行失败: {res.stderr}"
     assert res.stdout.strip() == "ok"
+
+
+def test_parse_page_layout_keeps_sidebar_and_moves_upload_right():
+    """左栏保留但不放拖拽区/档位；右侧主区域新建解析页含拖拽区与解析档位。"""
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "mineru_ui" / "static"
+    html = (base / "index.html").read_text(encoding="utf-8")
+    js = (base / "app.js").read_text(encoding="utf-8")
+    css = (base / "style.css").read_text(encoding="utf-8")
+
+    # 左栏保留品牌/上传按钮/任务队列，但旧拖拽区/档位/状态区移出
+    left_start = html.index('<aside class="left-pane">')
+    left_end = html.index("</aside>", left_start)
+    left_html = html[left_start:left_end]
+    assert 'id="uploadToggle"' in left_html
+    assert 'id="taskList"' in left_html
+    for old_id in ("uploadPanel", "uploadStatus", "tierSelect"):
+        assert f'id="{old_id}"' not in left_html, old_id
+
+    # 右侧主区域解析页
+    main_start = html.index('<div class="main">')
+    parse_start = html.index('id="parsePage"', main_start)
+    right_html = html[parse_start:]
+    for needed in ("parsePage", "parseDropzone", "parseFileList", "parseSubmit",
+                   "parseBack", "tierSelect", "parseChooseBtn"):
+        assert f'id="{needed}"' in right_html, needed
+    assert "拖拽文件到此处，或点击选择" in right_html
+    assert "解析档位" in right_html
+    for tier in ("standard", "flash", "basic", "advanced"):
+        assert f'value="{tier}"' in right_html
+    assert "开始解析" in right_html
+    assert "1GB" not in right_html and "≤ 1GB" not in right_html
+
+    # 交互接线
+    assert "function openParsePage" in js and "function closeParsePage" in js
+    assert "function stageFiles" in js and "function submitStagedFiles" in js
+    assert "uploadPanel" not in js and "uploadStatus" not in js
+    assert "el.uploadToggle.addEventListener('click', openParsePage)" in js
+    assert "/api/upload" in js and "tier" in js
+    # 解析页样式
+    assert ".parse-grid" in css and ".parse-dropzone" in css and ".parse-settings-card" in css

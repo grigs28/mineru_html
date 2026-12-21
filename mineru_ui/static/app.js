@@ -29,6 +29,10 @@ const S = {
   fileSelected: new Set(),
   taskSelected: new Set(),
   pollTimer: null,
+  parseOpen: false,
+  stagedFiles: [],
+  stagedUploading: false,
+  submittingIds: new Set(),
 }
 
 const el = {
@@ -57,8 +61,21 @@ const el = {
   sidebarToggle: $('sidebarToggle'),
   appRoot: document.querySelector('.app'),
   uploadToggle: $('uploadToggle'),
-  uploadPanel: $('uploadPanel'),
   tierSelect: $('tierSelect'),
+  workspace: document.querySelector('.workspace'),
+  parsePage: $('parsePage'),
+  parseBack: $('parseBack'),
+  parseDropzone: $('parseDropzone'),
+  parseMsg: $('parseMsg'),
+  parseFileCount: $('parseFileCount'),
+  parsePendingCount: $('parsePendingCount'),
+  parseSettingsMeta: $('parseSettingsMeta'),
+  parseSummaryTitle: $('parseSummaryTitle'),
+  parseFilesEmpty: $('parseFilesEmpty'),
+  parseFileList: $('parseFileList'),
+  parseChooseBtn: $('parseChooseBtn'),
+  parseSubmit: $('parseSubmit'),
+  parseClearDone: $('parseClearDone'),
   taskFilesBtn: $('taskFilesBtn'),
   fullscreenBtn: $('fullscreenBtn'),
   fileDrawer: $('fileDrawer'),
@@ -72,12 +89,6 @@ const el = {
   taskBatchDownload: $('taskBatchDownload'),
   taskDeleteSelected: $('taskDeleteSelected'),
   taskClearAll: $('taskClearAll'),
-  uploadStatus: $('uploadStatus'),
-  uploadTitle: $('uploadTitle'),
-  uploadHint: $('uploadHint'),
-  uploadBar: $('uploadBar'),
-  uploadElapsed: $('uploadElapsed'),
-  uploadBarWrap: document.querySelector('.upload-bar'),
   leftPane: document.querySelector('.left-pane'),
   fileSelectAll: $('fileSelectAll'),
   fileSelectionInfo: $('fileSelectionInfo'),
@@ -394,107 +405,285 @@ function formatSize(bytes) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`
 }
 
-let uploadTicker = null
-let uploadStartedAt = 0
+const ALLOWED_UPLOAD_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'tif', 'tiff', 'gif'])
+const PARSE_UPLOAD_CONCURRENCY = 2
 
-function showUploadStatus(title, hint, mode = 'progress') {
-  el.uploadStatus.classList.remove('hidden', 'error', 'done')
-  el.uploadStatus.classList.toggle('error', mode === 'error')
-  el.uploadStatus.classList.toggle('done', mode === 'done')
-  el.uploadTitle.textContent = title
-  el.uploadHint.textContent = hint || ''
-  el.uploadBarWrap.classList.toggle('indeterminate', mode === 'indeterminate')
-  if (mode !== 'indeterminate' && mode !== 'progress') el.uploadBar.style.width = '0%'
-  if (!uploadTicker) {
-    uploadStartedAt = Date.now()
-    uploadTicker = setInterval(() => {
-      el.uploadElapsed.textContent = `${Math.floor((Date.now() - uploadStartedAt) / 1000)}s`
-    }, 500)
-  }
+function uploadExtOf(name) {
+  const text = String(name || '')
+  const dot = text.lastIndexOf('.')
+  return dot >= 0 ? text.slice(dot + 1).toLowerCase() : ''
 }
 
-function hideUploadStatus(delay = 0) {
-  const finish = () => {
-    if (uploadTicker) { clearInterval(uploadTicker); uploadTicker = null }
-    el.uploadStatus.classList.add('hidden')
-    el.uploadBarWrap.classList.remove('indeterminate')
-  }
-  if (delay) setTimeout(finish, delay)
-  else finish()
+function isAllowedUploadFile(file) {
+  return ALLOWED_UPLOAD_EXTS.has(uploadExtOf(file?.name))
 }
 
-function uploadFiles(fileList) {
+function setParseMsg(text, kind = 'error') {
+  if (!el.parseMsg) return
+  el.parseMsg.textContent = text || ''
+  el.parseMsg.classList.toggle('hidden', !text)
+  el.parseMsg.classList.toggle('is-error', kind === 'error')
+}
+
+function openParsePage() {
+  S.parseOpen = true
+  closeDrawer()
+  el.workspace?.classList.add('hidden')
+  el.parsePage?.classList.remove('hidden')
+  renderStagedFiles()
+}
+
+function closeParsePage(force = false) {
+  if (S.stagedUploading && !force) return
+  S.parseOpen = false
+  el.parsePage?.classList.add('hidden')
+  el.workspace?.classList.remove('hidden')
+  if (S.pdfDoc) requestAnimationFrame(() => rerenderVisible())
+}
+
+function openParsePicker() {
+  if (S.stagedUploading) return
+  el.fileInput.value = ''
+  el.fileInput.click()
+}
+
+function stageFiles(fileList) {
   const files = Array.from(fileList || [])
-  if (!files.length) return
-  const form = new FormData()
-  for (const f of files) form.append('files', f)
-  form.append('tier', el.tierSelect ? el.tierSelect.value : 'standard')
-  showUploadStatus(`正在上传：${files[0].name}`, '正在发送文件…', 'progress')
-  el.uploadElapsed.textContent = '0s'
-  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0)
-
-  const xhr = new XMLHttpRequest()
-  xhr.open('POST', '/api/upload')
-  xhr.timeout = 360000
-  xhr.upload.onprogress = (event) => {
-    if (!event.lengthComputable) return
-    const pct = totalBytes ? Math.round((event.loaded / totalBytes) * 90) : 35
-    el.uploadBar.style.width = `${Math.max(5, Math.min(90, pct))}%`
-    el.uploadHint.textContent = `正在发送文件… ${Math.round((event.loaded / totalBytes) * 100)}%`
-  }
-  xhr.upload.onload = () => {
-    el.uploadBar.style.width = '100%'
-    showUploadStatus(
-      '已提交，等待 GPU 租约 / 模型加载…',
-      '严格让卡模式：Aster 分配租约并加载模型，冷启动约 2 分钟，请稍候…',
-      'indeterminate'
-    )
-  }
-  xhr.onload = async () => {
-    let data = null
-    try { data = JSON.parse(xhr.responseText || '{}') } catch (e) { data = null }
-    if (xhr.status === 200 && data && Array.isArray(data.task_ids)) {
-      el.uploadPanel.classList.add('hidden')
-      showUploadStatus('上传完成', '文件已保存在 08，后台会等待 GPU 租约并解析；可以关闭浏览器。', 'done')
-      el.uploadBar.style.width = '100%'
-      await refreshTasks()
-      if (data.task_ids.length) {
-        selectTask(data.task_ids[0])
-        closeDrawer()
-      }
-      hideUploadStatus(2500)
-      el.fileInput.value = ''
-      return
+  if (!files.length || S.stagedUploading) return
+  const rejected = []
+  for (const file of files) {
+    if (!isAllowedUploadFile(file)) {
+      rejected.push(file?.name || '未知文件')
+      continue
     }
-    const detail = (data && (data.detail || data.error)) || `HTTP ${xhr.status}`
-    showUploadStatus('上传失败', String(detail), 'error')
-    el.uploadElapsed.textContent = '—'
+    S.stagedFiles.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      file,
+      name: file.name || '未命名文件',
+      size: Number(file.size) || 0,
+      status: 'pending',
+      progress: 0,
+      errorMsg: '',
+      taskId: null,
+    })
   }
-  xhr.onerror = () => showUploadStatus('上传失败', '网络错误或服务不可达，请重试。', 'error')
-  xhr.ontimeout = () => showUploadStatus('上传超时', '等待租约/加载超过 6 分钟，请稍后重试。', 'error')
-  xhr.send(form)
+  if (rejected.length) {
+    setParseMsg(`不支持的文件类型：${rejected.join('、')}（仅支持 PDF / 图片）`, 'error')
+  } else {
+    setParseMsg('')
+  }
+  renderStagedFiles()
+  const last = el.parseFileList?.lastElementChild
+  if (last && typeof last.scrollIntoView === 'function') last.scrollIntoView({ block: 'nearest' })
 }
 
-function bindDropTargets() {
-  const targets = [el.leftPane, el.uploadPanel].filter(Boolean)
-  const setActive = (active) => {
-    el.leftPane?.classList.toggle('dragover', active)
-    el.uploadPanel?.classList.toggle('dragover', active)
+function removeStagedFile(id) {
+  if (S.stagedUploading) return
+  S.stagedFiles = S.stagedFiles.filter((item) => item.id !== id)
+  renderStagedFiles()
+}
+
+function clearCompletedStaged() {
+  if (S.stagedUploading) return
+  S.stagedFiles = S.stagedFiles.filter((item) => item.status !== 'done')
+  renderStagedFiles()
+}
+
+function stagedStateText(item) {
+  if (item.status === 'uploading') return `上传中 ${Number(item.progress) || 0}%`
+  if (item.status === 'done') return '已提交'
+  if (item.status === 'error') return item.errorMsg || '上传失败'
+  return '待上传'
+}
+
+function renderStagedFiles() {
+  const total = S.stagedFiles.length
+  const submittable = S.stagedFiles.filter((f) => f.status === 'pending' || f.status === 'error')
+  const doneCount = S.stagedFiles.filter((f) => f.status === 'done').length
+  if (el.parseFileCount) el.parseFileCount.textContent = `已选文件（${total}）`
+  if (el.parsePendingCount) el.parsePendingCount.textContent = `待处理 ${submittable.length}`
+  if (el.parseSettingsMeta) el.parseSettingsMeta.textContent = `共 ${total} 个文件 · 待处理 ${submittable.length}`
+  if (el.parseSummaryTitle) el.parseSummaryTitle.textContent = total ? `${total} 个文件` : '未选择任何文件'
+  if (el.parseFilesEmpty) el.parseFilesEmpty.classList.toggle('hidden', total > 0)
+  if (el.parseFileList) el.parseFileList.classList.toggle('hidden', total === 0)
+
+  if (el.parseFileList) {
+    el.parseFileList.innerHTML = ''
+    for (const item of S.stagedFiles) {
+      const row = document.createElement('div')
+      row.className = 'parse-file-item'
+      const main = document.createElement('div')
+      main.className = 'parse-file-main'
+      const name = document.createElement('span')
+      name.className = 'parse-file-name'
+      name.title = item.name
+      name.textContent = item.name
+      const size = document.createElement('span')
+      size.className = 'parse-file-size'
+      size.textContent = formatSize(item.size)
+      main.append(name, size)
+      const state = document.createElement('span')
+      state.className = `parse-file-state is-${item.status}`
+      state.title = item.errorMsg || ''
+      state.textContent = stagedStateText(item)
+      row.append(main, state)
+      if (!S.stagedUploading && (item.status === 'pending' || item.status === 'error')) {
+        const remove = document.createElement('button')
+        remove.type = 'button'
+        remove.className = 'parse-file-remove'
+        remove.textContent = '移除'
+        remove.addEventListener('click', () => removeStagedFile(item.id))
+        row.append(remove)
+      }
+      el.parseFileList.append(row)
+    }
   }
-  for (const target of targets) {
-    target.addEventListener('dragover', (e) => {
+
+  if (el.parseSubmit) {
+    if (S.stagedUploading) {
+      const finished = S.stagedFiles.filter((f) => S.submittingIds.has(f.id) && (f.status === 'done' || f.status === 'error')).length
+      el.parseSubmit.textContent = `正在提交 ${finished}/${S.submittingIds.size}…`
+    } else {
+      el.parseSubmit.textContent = `开始解析（${submittable.length}）`
+    }
+    el.parseSubmit.disabled = S.stagedUploading || submittable.length === 0
+  }
+  if (el.parseClearDone) el.parseClearDone.disabled = S.stagedUploading || doneCount === 0
+  if (el.parseBack) el.parseBack.disabled = S.stagedUploading
+}
+
+function uploadStagedFile(item, tier) {
+  return new Promise((resolve) => {
+    let finished = false
+    const finish = (status, errorMsg = '', taskId = null) => {
+      if (finished) return
+      finished = true
+      item.status = status
+      item.errorMsg = errorMsg
+      item.taskId = taskId
+      if (status === 'done') item.progress = 100
+      resolve()
+    }
+    try {
+      const form = new FormData()
+      form.append('files', item.file)
+      form.append('tier', tier)
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/upload')
+      xhr.timeout = 360000
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return
+        item.progress = Math.max(1, Math.min(99, Math.round((event.loaded / (event.total || item.size || 1)) * 100)))
+        renderStagedFiles()
+      }
+      xhr.onload = () => {
+        let data = null
+        try { data = JSON.parse(xhr.responseText || '{}') } catch (e) { data = null }
+        if (xhr.status === 200 && data && Array.isArray(data.task_ids) && data.task_ids.length) {
+          finish('done', '', data.task_ids[0])
+          return
+        }
+        if (xhr.status === 200 && data && Array.isArray(data.task_ids)) {
+          finish('error', '提交失败：服务端未返回任务 ID')
+          return
+        }
+        const detail = (data && (data.detail || data.error)) || `HTTP ${xhr.status}`
+        finish('error', String(detail))
+      }
+      xhr.onerror = () => finish('error', '网络错误或服务不可达，请重试')
+      xhr.ontimeout = () => finish('error', '上传超时，请稍后重试')
+      xhr.onabort = () => finish('error', '上传已取消')
+      xhr.send(form)
+    } catch (e) {
+      finish('error', `上传失败：${e.message || '未知错误'}`)
+    }
+  })
+}
+
+async function runStagedUploads(items, limit, worker) {
+  let next = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++]
+      await worker(item)
+      renderStagedFiles()
+    }
+  })
+  await Promise.all(runners)
+}
+
+async function submitStagedFiles() {
+  if (S.stagedUploading) return
+  const candidates = S.stagedFiles.filter((f) => f.status === 'pending' || f.status === 'error')
+  if (!candidates.length) return
+  const tier = el.tierSelect ? el.tierSelect.value : 'standard'
+  S.stagedUploading = true
+  S.submittingIds = new Set(candidates.map((f) => f.id))
+  for (const item of candidates) {
+    item.status = 'uploading'
+    item.progress = 0
+    item.errorMsg = ''
+    item.taskId = null
+  }
+  setParseMsg('')
+  renderStagedFiles()
+  try {
+    await runStagedUploads(candidates, PARSE_UPLOAD_CONCURRENCY, (item) => uploadStagedFile(item, tier))
+    const succeeded = candidates.filter((f) => f.status === 'done' && f.taskId)
+    const failed = candidates.filter((f) => f.status !== 'done' || !f.taskId)
+    S.stagedUploading = false
+    await refreshTasks()
+    if (failed.length === 0 && succeeded.length > 0) {
+      const firstTaskId = succeeded[0].taskId
+      S.stagedFiles = []
+      S.submittingIds = new Set()
+      renderStagedFiles()
+      closeParsePage()
+      if (firstTaskId) await selectTask(firstTaskId)
+    } else {
+      S.submittingIds = new Set()
+      renderStagedFiles()
+    }
+  } finally {
+    if (S.stagedUploading) {
+      S.stagedUploading = false
+      S.submittingIds = new Set()
+      renderStagedFiles()
+    }
+  }
+}
+
+function bindParseEvents() {
+  if (el.uploadToggle) el.uploadToggle.addEventListener('click', openParsePage)
+  el.parseBack?.addEventListener('click', () => closeParsePage())
+  el.parseDropzone?.addEventListener('click', openParsePicker)
+  el.parseDropzone?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      e.dataTransfer.dropEffect = 'copy'
+      openParsePicker()
+    }
+  })
+  el.parseChooseBtn?.addEventListener('click', openParsePicker)
+  el.parseSubmit?.addEventListener('click', submitStagedFiles)
+  el.parseClearDone?.addEventListener('click', clearCompletedStaged)
+
+  const zone = el.parseDropzone
+  const setActive = (active) => zone?.classList.toggle('dragover', active)
+  if (zone) {
+    zone.addEventListener('dragover', (e) => {
+      if (!S.parseOpen) return
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
       setActive(true)
     })
-    target.addEventListener('dragleave', (e) => {
-      if (e.target === target) setActive(false)
+    zone.addEventListener('dragleave', (e) => {
+      if (e.target === zone || !zone.contains(e.relatedTarget)) setActive(false)
     })
-    target.addEventListener('drop', (e) => {
+    zone.addEventListener('drop', (e) => {
       e.preventDefault()
       e.stopPropagation()
       setActive(false)
-      if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files)
+      if (S.parseOpen && e.dataTransfer?.files?.length) stageFiles(e.dataTransfer.files)
     })
   }
   // 落在页面其它区域时，阻止浏览器直接打开文件
@@ -987,8 +1176,11 @@ function switchTab(tab) {
 }
 
 function bindEvents() {
-  el.fileInput.addEventListener('change', () => uploadFiles(el.fileInput.files))
-  bindDropTargets()
+  el.fileInput.addEventListener('change', () => {
+    if (S.parseOpen) stageFiles(el.fileInput.files)
+    el.fileInput.value = ''
+  })
+  bindParseEvents()
   el.pdfScroll.addEventListener('scroll', onPdfScroll, { passive: true })
   el.mdView.addEventListener('scroll', onRightScroll, { passive: true })
   el.jsonView.addEventListener('scroll', onRightScroll, { passive: true })
@@ -1046,8 +1238,6 @@ function bindEvents() {
   el.taskBatchDownload.addEventListener('click', downloadSelectedTasks)
   el.taskDeleteSelected.addEventListener('click', deleteSelectedTasks)
   el.taskClearAll.addEventListener('click', clearAllTasks)
-  el.uploadToggle.addEventListener('click', () => el.uploadPanel.classList.toggle('hidden'))
-  el.uploadPanel.addEventListener('click', () => el.fileInput.click())
   el.taskFilesBtn.addEventListener('click', () => openDrawer())
   el.fullscreenBtn.addEventListener('click', toggleFullscreen)
   document.addEventListener('fullscreenchange', updateFullscreenButton)
@@ -1055,7 +1245,11 @@ function bindEvents() {
   el.fileClose.addEventListener('click', closeDrawer)
   el.fileRefresh.addEventListener('click', () => renderFileList())
   el.fileSearch.addEventListener('input', () => renderFileList())
-  el.fileUploadBtn.addEventListener('click', () => el.fileInput.click())
+  el.fileUploadBtn.addEventListener('click', () => {
+    closeDrawer()
+    openParsePage()
+    openParsePicker()
+  })
   el.fileSelectAll.addEventListener('change', () => {
     const keyword = (el.fileSearch.value || '').trim().toLowerCase()
     const rows = S.tasks.filter((t) => !keyword || String(t.filename || '').toLowerCase().includes(keyword))
