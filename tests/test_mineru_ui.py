@@ -862,3 +862,54 @@ def test_ingest_endpoint_auth_and_store(monkeypatch, tmp_path):
     )
     assert r.status_code == 200 and r.json()["result_cached"] is False
     assert failed in ui.EXTERNAL_CACHE
+
+
+def test_queue_newest_first_and_file_drawer_times():
+    """队列最新任务置顶；文件管理展示开始时间与转换耗时（耗时 = 结束 - 开始）。"""
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "mineru_ui" / "static"
+    js = (base / "app.js").read_text(encoding="utf-8")
+    css = (base / "style.css").read_text(encoding="utf-8")
+
+    # 队列不再按状态分组置顶，统一按最新时间倒序
+    assert "statusRank" not in js
+    assert "sortTasksNewestFirst(S.tasks)" in js
+    # 文件管理行列出开始时间与转换时间
+    assert "开始时间：" in js and "转换时间：" in js
+    assert "taskStartTimeText(task)" in js and "taskConversionTimeText(task)" in js
+    assert "sortTasksNewestFirst(rows)" in js
+    assert ".file-row-times" in css
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用，跳过前端时间函数测试")
+    start = js.index("function formatDuration")
+    end = js.index("function formatSize")
+    snippet = js[start:end]
+    script = """
+const assert = require('assert')
+""" + snippet + """
+const tasks = [
+  { task_id: 'old', created_at: 1700000000 },
+  { task_id: 'new', created_at: 1700000100 },
+  { task_id: 'ing', upload_time: '2026-12-21T10:05:00', start_time: '2026-12-21T10:05:01' },
+  { task_id: 'wait', start_time: '2023-11-14T00:00:00' },
+]
+assert.deepStrictEqual(sortTasksNewestFirst(tasks).map(t => t.task_id), ['ing', 'new', 'old', 'wait'])
+assert.strictEqual(taskStartTimeText({ start_time: '2026-12-21T10:10:21' }), '2026-12-21 10:10:21')
+assert.strictEqual(taskStartTimeText({}), '-')
+assert.strictEqual(taskConversionTimeText({ start_time: '2026-12-21T10:00:00', end_time: '2026-12-21T10:01:25' }), '1m 25s')
+assert.strictEqual(taskConversionTimeText({ processing_time: 0 }), '0s')
+assert.strictEqual(taskConversionTimeText({ status: 'processing', start_time: '2026-12-21T10:00:00' }, Date.parse('2026-12-21T10:00:05')), '5s')
+assert.strictEqual(taskConversionTimeText({ status: 'uploaded' }), '-')
+assert.strictEqual(taskConversionTimeText({ start_time: '2026-12-21T10:00:00' }), '-')
+console.log('ok')
+"""
+    env = dict(os.environ, TZ="Asia/Shanghai")
+    res = subprocess.run([node, "-"], input=script, text=True, capture_output=True, env=env)
+    assert res.returncode == 0, f"node 执行失败: {res.stderr}"
+    assert res.stdout.strip() == "ok"

@@ -49,6 +49,7 @@ MINERU_ASTER_API_KEY=<从 0600 Key 文件读取，勿写入仓库/镜像/日志>
 - 结果缓存：后台循环对 completed 任务读取详情 `_center.zip_object_id`，用 `/ocr/mineru/api/download_zip?object_id=obj_zip` 流式下载（默认不限制大小、保留磁盘余量、ZIP 安全解压且强制条目位于预期结果前缀下），同时缓存 08 自己上传的任务（按 upstream_id）与外部 API 任务；源 PDF 来自 ZIP 内 `source/`（本机上传任务优先本地上传源文件）。
 - 查看/下载：markdown / asset / source / download 优先 08 本地缓存；缺失时按需拉取一次中心详情并缓存；下载与批量下载改用临时文件流式打 ZIP，不把 GB 级内容读进内存。
 - 中心模式不再调用未登记接口：上传不调 `/api/queue/status|start`（引擎上传自动起队列），设置页不调 `/api/retention`。
+- 列表/文件管理（v1.0.59）：任务队列按最新任务置顶（创建/上传时间倒序，兼容外部/ingest 任务缺 `created_at` 时回落 `upload_time`/`start_time` 等）；文件管理抽屉每条记录展示“开始时间”和“转换时间”（转换耗时 = 结束时间 − 开始时间，处理中实时计算，未开始显示 `-`）。
 - 删除仍为 08 本地隐藏 + 清缓存（不删引擎/中心数据），支持 `obj_<32hex>` 外部任务 ID；节点/引擎按已有 retention 清理。
 - 已知限制：缓存容量默认 `MINERU_UI_EXTERNAL_CACHE_MAX=500`、TTL 30 天（需要保留全量时调大/按磁盘规划）；中心对象索引无 TTL，删除契约仍待 Aster 后续定义；控制器容器停后若 08 尚未缓存且节点不可达，内容接口返回 404/502（08 会提示尚未缓存）。
 

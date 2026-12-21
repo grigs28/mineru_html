@@ -473,6 +473,11 @@ body[data-theme="dark"] .pane-head { background: rgba(20, 29, 44, 0.86); }
 .file-row-main { flex: 1; min-width: 0; }
 .file-row-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .file-row-meta { display: flex; gap: 8px; font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+.file-row-times {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  font-size: 11px; color: var(--text-muted); margin-top: 3px;
+}
+.file-row-times .file-time { white-space: nowrap; }
 .file-row-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .mini-btn {
   border: 1px solid var(--border); background: var(--surface);

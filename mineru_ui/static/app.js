@@ -161,21 +161,8 @@ function renderTasks() {
     el.taskList.innerHTML = '<div class="empty">还没有任务</div>'
     return
   }
-  const statusRank = (task) => {
-    const status = task.status || 'pending'
-    if (status === 'processing') return 0        // 正在解析置顶
-    if (['waiting', 'uploaded', 'queued', 'pending'].includes(status)) return 1
-    if (status === 'completed') return 2
-    return 3
-  }
-  const sorted = [...S.tasks].sort((a, b) => {
-    const rankDiff = statusRank(a) - statusRank(b)
-    if (rankDiff !== 0) return rankDiff
-    if (a.status === 'queued' && b.status === 'queued') {
-      return (a.queue_position || 9999) - (b.queue_position || 9999)
-    }
-    return (b.created_at || 0) - (a.created_at || 0)
-  })
+  // 队列管理：最新的任务在最上面（按创建/上传时间倒序）
+  const sorted = sortTasksNewestFirst(S.tasks)
   el.taskList.innerHTML = ''
   for (const task of sorted) {
     const item = document.createElement('div')
@@ -321,21 +308,79 @@ function formatDuration(seconds) {
   return `${hours}h ${minutes % 60}m`
 }
 
+// 兼容 Unix 秒/毫秒与 ISO 字符串（引擎时间多为无时区本地时间）
+function parseTaskTimeMs(value) {
+  if (value === null || value === undefined || value === '') return NaN
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return NaN
+    return value < 1e12 ? value * 1000 : value
+  }
+  const text = String(value).trim()
+  if (!text) return NaN
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const num = Number(text)
+    if (!Number.isFinite(num) || num <= 0) return NaN
+    return num < 1e12 ? num * 1000 : num
+  }
+  const ms = Date.parse(text)
+  return Number.isNaN(ms) ? NaN : ms
+}
+
+function formatDateTimeMs(ms) {
+  if (Number.isNaN(ms)) return '-'
+  const d = new Date(ms)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+    + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+// 排序用“最新”时间：优先创建/上传时间，其次开始/结束/缓存时间
+function taskSortTimeMs(task) {
+  if (!task || typeof task !== 'object') return 0
+  const candidates = [task.created_at, task.upload_time, task.start_time, task.end_time, task.cached_at]
+  for (const value of candidates) {
+    const ms = parseTaskTimeMs(value)
+    if (!Number.isNaN(ms)) return ms
+  }
+  return 0
+}
+
+function sortTasksNewestFirst(tasks) {
+  return [...(tasks || [])].sort((a, b) => taskSortTimeMs(b) - taskSortTimeMs(a))
+}
+
+function taskStartTimeText(task) {
+  const start = parseTaskTimeMs(task?.start_time ?? task?.startTime)
+  return Number.isNaN(start) ? '-' : formatDateTimeMs(start)
+}
+
+// 转换耗时（秒）：优先 processing_time，否则结束时间 - 开始时间；处理中按当前时间计算
+function taskDurationSeconds(task, nowMs = Date.now()) {
+  if (!task || typeof task !== 'object') return null
+  const raw = task.processing_time
+  if (raw !== null && raw !== undefined && raw !== '') {
+    const pt = Number(raw)
+    if (Number.isFinite(pt) && pt >= 0) return pt
+  }
+  const start = parseTaskTimeMs(task.start_time ?? task.startTime)
+  if (Number.isNaN(start)) return null
+  const end = parseTaskTimeMs(task.end_time ?? task.endTime)
+  if (!Number.isNaN(end) && end >= start) return (end - start) / 1000
+  if (task.status === 'processing') return Math.max(0, (nowMs - start) / 1000)
+  return null
+}
+
+function taskConversionTimeText(task, nowMs = Date.now()) {
+  const seconds = taskDurationSeconds(task, nowMs)
+  return seconds === null ? '-' : formatDuration(seconds)
+}
+
 function taskTimeText(task) {
-  if (task.processing_time) return `用时 ${formatDuration(task.processing_time)}`
-  const start = task.start_time ? Date.parse(task.start_time) : NaN
-  const end = task.end_time ? Date.parse(task.end_time) : NaN
-  if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
-    return `用时 ${formatDuration((end - start) / 1000)}`
-  }
-  if (!Number.isNaN(start) && task.status === 'processing') {
-    return `用时 ${formatDuration((Date.now() - start) / 1000)}`
-  }
+  const duration = taskDurationSeconds(task)
+  if (duration !== null) return `用时 ${formatDuration(duration)}`
   const waitingStatus = ['uploaded', 'waiting', 'pending', 'queued']
   if (waitingStatus.includes(task.status)) {
-    const created = typeof task.created_at === 'number'
-      ? task.created_at * 1000
-      : (task.created_at ? Date.parse(task.created_at) : NaN)
+    const created = parseTaskTimeMs(task.created_at)
     if (!Number.isNaN(created)) return `等待 ${formatDuration((Date.now() - created) / 1000)}`
   }
   return ''
@@ -1122,7 +1167,7 @@ function renderFileList() {
     el.fileList.innerHTML = '<div class="empty">没有文件</div>'
     return
   }
-  const sorted = [...rows].sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+  const sorted = sortTasksNewestFirst(rows)
   for (const task of sorted) {
     const row = document.createElement('div')
     row.className = 'file-row'
@@ -1138,6 +1183,10 @@ function renderFileList() {
           <span class="badge ${escapeHtml(status)}">${escapeHtml(label)}</span>
           <span>${formatSize(task.size)}</span>
           <span>${Number(task.progress) || 0}%</span>
+        </div>
+        <div class="file-row-times">
+          <span class="file-time" title="开始转换时间">开始时间：${escapeHtml(taskStartTimeText(task))}</span>
+          <span class="file-time" title="转换耗时（结束时间 − 开始时间）">转换时间：${escapeHtml(taskConversionTimeText(task))}</span>
         </div>
       </div>
       <div class="file-row-actions">
