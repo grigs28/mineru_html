@@ -41,7 +41,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.61")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.62")
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
@@ -92,7 +92,6 @@ def _parse_submit_retry_delays(raw: str, count: int) -> tuple[float, ...]:
 SUBMIT_RETRY_DELAYS_S = _parse_submit_retry_delays(
     os.getenv("MINERU_UI_SUBMIT_RETRY_DELAYS_S", "10,20,30"), SUBMIT_RETRIES
 )
-SUBMIT_RETRYABLE_STATUSES = {429, 502, 503, 504}
 # Aster 网关会先 unquote 再转发；中文/空格路径需二次编码才能安全穿过
 QUOTE_TWICE = os.getenv("MINERU_API_QUOTE_TWICE", "1") == "1"
 ALLOWED_TIERS = {"flash", "basic", "standard", "advanced"}
@@ -112,7 +111,8 @@ ERROR_MESSAGES = {
     "upstream_rejected": "MinerU 拒绝了提交（服务端已记录详情）",
     "upstream_unreachable": "无法连接 MinerU（服务端已记录详情）",
     "upstream_timeout": "提交 MinerU 超时（可能已进入队列，请稍后在任务列表确认，勿重复提交）",
-    "upstream_invalid_response": "MinerU 返回异常（未返回任务 id）",
+    "upstream_ambiguous": "上游网关异常，提交结果未知；请先确认任务列表，避免重复提交",
+    "upstream_invalid_response": "MinerU 返回异常（未返回任务 id，请先确认任务列表再重试）",
     "submit_failed": "提交失败（服务端已记录详情）",
 }
 
@@ -261,6 +261,9 @@ async def _lifespan(_app: FastAPI):
         meta = STATE[local_id]
         if not meta.get("upstream_id") and meta.get("phase") in ("uploaded", "submitting"):
             meta["phase"] = "uploaded"
+            meta["submit_attempts"] = 0
+            meta["last_submit_error"] = ""
+            meta["next_retry_at"] = None
             _save_state()
             _enqueue(local_id)
         elif meta.get("phase") == "error" and now - float(meta.get("created_at") or now) > retention:
@@ -271,6 +274,10 @@ async def _lifespan(_app: FastAPI):
     yield
     external_cache_task.cancel()
     await asyncio.gather(external_cache_task, return_exceptions=True)
+    for timer in list(_submit_retry_timers):
+        timer.cancel()
+    if _submit_retry_timers:
+        await asyncio.gather(*list(_submit_retry_timers), return_exceptions=True)
     await _close_upstream()
 
 
@@ -1059,8 +1066,48 @@ async def _ensure_queue_running(client: httpx.AsyncClient) -> None:
         pass
 
 
+_submit_retry_timers: set[asyncio.Task] = set()
+
+
 async def _submit_retry_sleep(seconds: float) -> None:
     await asyncio.sleep(max(0.0, float(seconds)))
+
+
+def _submit_response_safe_retry(resp) -> bool:
+    """仅对明确未创建任务的响应重试，避免 502/504 等结果未知时重复建任务。"""
+    if resp.status_code == 429:
+        return True
+    if resp.status_code == 503:
+        try:
+            payload = resp.json()
+        except Exception:
+            return False
+        return isinstance(payload, dict) and bool(
+            payload.get("reason") or payload.get("retryable") is True
+        )
+    return False
+
+
+def _schedule_submit_retry(local_id: str, delay: float) -> asyncio.Task:
+    """延迟到期后把任务重新放回提交队列，不阻塞单并发 worker 处理其它任务。"""
+    async def runner() -> None:
+        try:
+            await _submit_retry_sleep(delay)
+            meta = STATE.get(local_id)
+            if not isinstance(meta, dict) or meta.get("upstream_id"):
+                return
+            if meta.get("phase") != "submitting":
+                return
+            meta["next_retry_at"] = None
+            _save_state()
+            _enqueue(local_id)
+        except asyncio.CancelledError:
+            raise
+
+    task = asyncio.create_task(runner(), name=f"mineru-ui-submit-retry-{local_id}")
+    _submit_retry_timers.add(task)
+    task.add_done_callback(_submit_retry_timers.discard)
+    return task
 
 
 async def _submit_one(local_id: str) -> None:
@@ -1069,9 +1116,12 @@ async def _submit_one(local_id: str) -> None:
         return
     meta["phase"] = "submitting"
     meta["error"] = ""
-    meta["submit_attempts"] = 0
-    meta["last_submit_error"] = ""
     meta["next_retry_at"] = None
+    attempts = meta.get("submit_attempts")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+        attempts = 0
+    meta["submit_attempts"] = attempts
+    meta.setdefault("last_submit_error", "")
     _save_state()
     source = Path(meta.get("source", ""))
     if not source.is_file():
@@ -1082,94 +1132,95 @@ async def _submit_one(local_id: str) -> None:
         _save_state()
         return
 
-    retries_done = 0
-    while True:
-        meta["phase"] = "submitting"
-        meta["submit_attempts"] = retries_done + 1
-        meta["next_retry_at"] = None
-        _save_state()
-        error_code = ""
-        error_detail = ""
-        retryable = False
-        try:
-            async with _client(timeout=TIMEOUT) as client:
-                if not CENTER_MODE:
-                    await _ensure_queue_running(client)
-                with open(source, "rb") as fh:
-                    resp = await client.post(
-                        f"{MINERU_API}/api/upload_with_progress",
-                        files={"files": (meta.get("filename") or local_id, fh, "application/octet-stream")},
-                        data={"source": "api", "tier": meta.get("tier") or "standard"},
-                    )
-            if resp.status_code == 200:
-                try:
-                    raw_payload = resp.json()
-                except Exception:
-                    raw_payload = None
-                payload = raw_payload if isinstance(raw_payload, dict) else {}
-                task_ids = payload.get("task_ids") or []
-                if task_ids:
-                    meta["upstream_id"] = task_ids[0]
-                    meta["phase"] = "submitted"
-                    meta["submitted_at"] = time.time()
-                    meta["error"] = ""
-                    meta["last_submit_error"] = ""
-                    meta["next_retry_at"] = None
-                    zip_ids = payload.get("zip_ids") or []
-                    if zip_ids and isinstance(zip_ids[0], str) and zip_ids[0]:
-                        meta["zip_object_id"] = zip_ids[0]
-                        _ZIP_OBJECT_IDS[task_ids[0]] = zip_ids[0]
-                    _save_state()
-                    return
-                error_code = "upstream_invalid_response"
-                error_detail = resp.text[:300]
-                retryable = True
-                logger.warning(f"提交 71 未返回 task id（第 {meta['submit_attempts']} 次尝试）: {error_detail}")
-            elif resp.status_code in SUBMIT_RETRYABLE_STATUSES:
-                error_code = "upstream_rejected"
-                error_detail = f"HTTP {resp.status_code} {resp.text[:300]}"
-                retryable = True
-                logger.warning(f"提交 71 暂时失败（第 {meta['submit_attempts']} 次尝试）: {error_detail}")
-            else:
-                error_code = "upstream_rejected"
-                error_detail = f"HTTP {resp.status_code} {resp.text[:300]}"
-                logger.warning(f"提交 71 被拒绝（不可重试，第 {meta['submit_attempts']} 次尝试）: {error_detail}")
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-            error_code = "upstream_unreachable"
-            error_detail = f"{type(exc).__name__}: {exc}"
+    attempt_no = attempts + 1
+    meta["submit_attempts"] = attempt_no
+    _save_state()
+    error_code = ""
+    error_detail = ""
+    retryable = False
+    try:
+        async with _client(timeout=TIMEOUT) as client:
+            if not CENTER_MODE:
+                await _ensure_queue_running(client)
+            with open(source, "rb") as fh:
+                resp = await client.post(
+                    f"{MINERU_API}/api/upload_with_progress",
+                    files={"files": (meta.get("filename") or local_id, fh, "application/octet-stream")},
+                    data={"source": "api", "tier": meta.get("tier") or "standard"},
+                )
+        if resp.status_code == 200:
+            try:
+                raw_payload = resp.json()
+            except Exception:
+                raw_payload = None
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+            task_ids = payload.get("task_ids") or []
+            if task_ids:
+                meta["upstream_id"] = task_ids[0]
+                meta["phase"] = "submitted"
+                meta["submitted_at"] = time.time()
+                meta["error"] = ""
+                meta["last_submit_error"] = ""
+                meta["next_retry_at"] = None
+                zip_ids = payload.get("zip_ids") or []
+                if zip_ids and isinstance(zip_ids[0], str) and zip_ids[0]:
+                    meta["zip_object_id"] = zip_ids[0]
+                    _ZIP_OBJECT_IDS[task_ids[0]] = zip_ids[0]
+                _save_state()
+                return
+            error_code = "upstream_invalid_response"
+            error_detail = resp.text[:300]
+            logger.warning(f"提交 71 未返回 task id（结果未知，不自动重试，第 {attempt_no} 次尝试）: {error_detail}")
+        elif _submit_response_safe_retry(resp):
+            error_code = "upstream_rejected"
+            error_detail = f"HTTP {resp.status_code} {resp.text[:300]}"
             retryable = True
-            logger.warning(f"提交 71 连接失败（第 {meta['submit_attempts']} 次尝试）: {error_detail}")
-        except httpx.TimeoutException as exc:
-            # 读/写超时时请求可能已到达中心，自动重试可能产生重复任务，保守不重试
-            error_code = "upstream_timeout"
-            error_detail = f"{type(exc).__name__}: {exc}"
-            logger.warning(f"提交 71 超时（不自动重试，第 {meta['submit_attempts']} 次尝试）: {error_detail}")
-        except Exception as exc:
-            error_code = "upstream_unreachable"
-            error_detail = f"{type(exc).__name__}: {exc}"
-            logger.warning(f"提交 71 失败（第 {meta['submit_attempts']} 次尝试）: {error_detail}")
+            logger.warning(f"提交 71 暂时失败（第 {attempt_no} 次尝试）: {error_detail}")
+        elif resp.status_code in (502, 503, 504):
+            error_code = "upstream_ambiguous"
+            error_detail = f"HTTP {resp.status_code} {resp.text[:300]}"
+            logger.warning(f"提交 71 网关异常（结果未知，不自动重试，第 {attempt_no} 次尝试）: {error_detail}")
+        else:
+            error_code = "upstream_rejected"
+            error_detail = f"HTTP {resp.status_code} {resp.text[:300]}"
+            logger.warning(f"提交 71 被拒绝（不可重试，第 {attempt_no} 次尝试）: {error_detail}")
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        error_code = "upstream_unreachable"
+        error_detail = f"{type(exc).__name__}: {exc}"
+        retryable = True
+        logger.warning(f"提交 71 连接失败（第 {attempt_no} 次尝试）: {error_detail}")
+    except httpx.TimeoutException as exc:
+        # 读/写超时时请求可能已到达中心，自动重试可能产生重复任务，保守不重试
+        error_code = "upstream_timeout"
+        error_detail = f"{type(exc).__name__}: {exc}"
+        logger.warning(f"提交 71 超时（不自动重试，第 {attempt_no} 次尝试）: {error_detail}")
+    except Exception as exc:
+        error_code = "upstream_unreachable"
+        error_detail = f"{type(exc).__name__}: {exc}"
+        logger.warning(f"提交 71 失败（第 {attempt_no} 次尝试）: {error_detail}")
 
-        if retryable and retries_done < SUBMIT_RETRIES:
-            delay = SUBMIT_RETRY_DELAYS_S[min(retries_done, len(SUBMIT_RETRY_DELAYS_S) - 1)] if SUBMIT_RETRY_DELAYS_S else 0.0
-            retries_done += 1
-            meta["last_submit_error"] = error_code
-            meta["next_retry_at"] = time.time() + delay
-            _save_state()
-            logger.warning(
-                f"提交 71 将在 {delay:g}s 后进行第 {retries_done}/{SUBMIT_RETRIES} 次重试: "
-                f"{error_code} ({error_detail})"
-            )
-            await _submit_retry_sleep(delay)
-            continue
-
-        meta["phase"] = "error"
-        meta["error"] = error_code
+    if retryable and attempt_no <= SUBMIT_RETRIES:
+        retry_index = attempt_no - 1
+        delays = SUBMIT_RETRY_DELAYS_S
+        delay = delays[min(retry_index, len(delays) - 1)] if delays else 0.0
         meta["last_submit_error"] = error_code
-        meta["next_retry_at"] = None
-        if retryable and retries_done > 0:
-            logger.warning(f"提交 71 重试 {retries_done} 次后仍失败: {error_code} ({error_detail})")
+        meta["next_retry_at"] = time.time() + delay
         _save_state()
+        logger.warning(
+            f"提交 71 将在 {delay:g}s 后进行第 {attempt_no}/{SUBMIT_RETRIES} 次重试: "
+            f"{error_code} ({error_detail})"
+        )
+        _schedule_submit_retry(local_id, delay)
         return
+
+    meta["phase"] = "error"
+    meta["error"] = error_code
+    meta["last_submit_error"] = error_code
+    meta["next_retry_at"] = None
+    if retryable and attempt_no > 1:
+        logger.warning(f"提交 71 重试 {attempt_no - 1} 次后仍失败: {error_code} ({error_detail})")
+    _save_state()
+    return
 
 
 def _load_local_settings() -> dict:

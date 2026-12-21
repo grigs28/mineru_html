@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.89] - 2026-12-21
+
+### 🛡️ 提交重试安全加固：避免重复建任务与非阻塞调度
+- 收窄自动重试范围（避免 502/504/异常 200 结果未知时重复创建上游任务）：仅重试 HTTP 429、HTTP 503 且响应 JSON 明确带 `reason`（如 Aster placement `no_candidate`，在转发引擎/创建任务前拒绝）或 `retryable=true`、以及连接失败/连接超时（请求未建立）；HTTP 502/504、无明确 reason 的 503 归为 `upstream_ambiguous`，200 无 task_ids 归为 `upstream_invalid_response`，均不自动重试并提示先确认任务列表
+- 重试不再在单并发 `_submit_worker` 内 sleep：改为持久化 `next_retry_at` 并通过延迟定时任务到期后重新 `_enqueue`，worker 可继续处理其它排队任务，消除 head-of-line 阻塞；定时任务纳入 `_submit_retry_timers` 并在关闭时取消；08 重启时清理重试状态重新从首次提交开始
+- `_submit_one` 改为单次尝试 + `SUBMIT_RETRIES` 调度，保留 `submit_attempts`/`last_submit_error`/`next_retry_at` 持久化与 UI“等待重试”状态；提交重试默认仍为 3 次、间隔 10/20/30 秒
+- **UI 镜像版本 1.0.62**；新增/更新重试、模糊网关不重试、延迟重新入队、重试状态文案等用例，全量测试全部通过
+
 ## [1.2.88] - 2026-12-21
 
 ### ✨ 08 提交 MinerU/Aster 失败自动重试（首试 + 3 次重试）
