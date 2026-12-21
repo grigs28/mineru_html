@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.88] - 2026-12-21
+
+### ✨ 08 提交 MinerU/Aster 失败自动重试（首试 + 3 次重试）
+- `mineru_ui/app.py` `_submit_one` 增加提交重试：对 HTTP 429/502/503/504、连接失败/连接超时、HTTP 200 未返回 task_ids（如 Aster 维护 drain 期间 `503 no_candidate`）自动重试 3 次，默认间隔 **10s / 20s / 30s**（累计 60s，覆盖本次约 58s 维护窗口）；可通过 `MINERU_UI_SUBMIT_RETRIES`（默认 3）与 `MINERU_UI_SUBMIT_RETRY_DELAYS_S`（默认 `10,20,30`）调整
+- 400/401/403/404/413 等确定性错误立即失败不重试；读/写超时（可能已进入队列）不自动重试，错误码 `upstream_timeout` 并提示先确认任务列表避免重复提交
+- 重试期间任务保持提交中状态并持久化 `submit_attempts`、`last_submit_error`、`next_retry_at`，UI 状态显示“等待重试（已尝试 N 次）”；重试耗尽后才置 `failed`，每轮写入 WARNING 日志包含次数/间隔/错误详情
+- **UI 镜像版本 1.0.61**；测试：新增 503 重试成功、3 次耗尽失败、4xx 不重试、200 空 task_ids/连接失败重试、读超时不重试等用例，全量测试全部通过
+
 ## [1.2.87] - 2026-12-21
 
 ### ✨ 08 WebUI 新建解析页（借鉴 PaddleOCR 上传布局，保留左栏）

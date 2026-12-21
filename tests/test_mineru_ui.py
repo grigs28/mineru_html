@@ -955,3 +955,155 @@ def test_parse_page_layout_keeps_sidebar_and_moves_upload_right():
     assert "/api/upload" in js and "tier" in js
     # 解析页样式
     assert ".parse-grid" in css and ".parse-dropzone" in css and ".parse-settings-card" in css
+
+
+class _FakeSubmitResp:
+    def __init__(self, status_code, payload=None, text=""):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+def _fake_submit_env(monkeypatch, tmp_path, responses):
+    """构造 _submit_one 测试环境：假上游顺序返回响应/异常，记录调用与 sleep。"""
+    import mineru_ui.app as ui
+
+    src = tmp_path / "a.png"
+    src.write_bytes(b"\x89PNG\r\n\x1a\nfloor")
+    monkeypatch.setattr(ui, "STATE", {
+        "local-1": {
+            "id": "local-1", "filename": "a.png", "size": 14,
+            "source": str(src), "phase": "uploaded", "upstream_id": None,
+            "tier": "standard", "created_at": 100.0,
+        },
+    })
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+    monkeypatch.setattr(ui, "SUBMIT_RETRIES", 3)
+    monkeypatch.setattr(ui, "SUBMIT_RETRY_DELAYS_S", (10.0, 20.0, 30.0))
+    calls = []
+    sleeps = []
+
+    Resp = _FakeSubmitResp
+    queue = list(responses)
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, *a, **kw):
+            calls.append(url)
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        meta = ui.STATE["local-1"]
+        assert meta["phase"] == "submitting"
+        assert meta["last_submit_error"]
+        assert meta["next_retry_at"] is not None
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(ui, "_submit_retry_sleep", fake_sleep)
+    return ui, calls, sleeps, Resp
+
+
+def test_submit_retries_503_three_times_with_delays_then_succeeds(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, sleeps, Resp = _fake_submit_env(monkeypatch, tmp_path, [
+        _FakeSubmitResp(503, {"error": "无可用放置候选", "reason": "no_candidate"}, "503"),
+        _FakeSubmitResp(503, {"error": "无可用放置候选", "reason": "no_candidate"}, "503"),
+        _FakeSubmitResp(503, {"error": "无可用放置候选", "reason": "no_candidate"}, "503"),
+        _FakeSubmitResp(200, {"task_ids": ["up-1"], "zip_ids": ["zip-1"]}),
+    ])
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert len(calls) == 4
+    assert sleeps == [10.0, 20.0, 30.0]
+    assert meta["phase"] == "submitted"
+    assert meta["upstream_id"] == "up-1"
+    assert meta["submit_attempts"] == 4
+    assert meta["last_submit_error"] == ""
+    assert meta.get("next_retry_at") is None
+
+
+def test_submit_retry_exhausted_marks_failed_after_three_retries(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, sleeps, Resp = _fake_submit_env(monkeypatch, tmp_path, [
+        _FakeSubmitResp(503, {"reason": "no_candidate"}, "503") for _ in range(4)
+    ])
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert len(calls) == 4
+    assert sleeps == [10.0, 20.0, 30.0]
+    assert meta["phase"] == "error"
+    assert meta["error"] == "upstream_rejected"
+    assert meta["submit_attempts"] == 4
+    assert meta["last_submit_error"] == "upstream_rejected"
+    assert meta.get("next_retry_at") is None
+
+
+def test_submit_does_not_retry_non_retryable_4xx(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, sleeps, Resp = _fake_submit_env(monkeypatch, tmp_path, [
+        _FakeSubmitResp(400, {"detail": "unsupported tier"}, "400"),
+    ])
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert len(calls) == 1
+    assert sleeps == []
+    assert meta["phase"] == "error"
+    assert meta["error"] == "upstream_rejected"
+    assert meta["submit_attempts"] == 1
+
+
+def test_submit_retries_invalid_200_and_connect_error(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, sleeps, Resp = _fake_submit_env(monkeypatch, tmp_path, [
+        _FakeSubmitResp(200, {"task_ids": []}),
+        ui.httpx.ConnectError("refused"),
+        _FakeSubmitResp(200, {"task_ids": ["up-2"], "zip_ids": []}),
+    ])
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert len(calls) == 3
+    assert sleeps == [10.0, 20.0]
+    assert meta["phase"] == "submitted"
+    assert meta["upstream_id"] == "up-2"
+    assert meta["submit_attempts"] == 3
+
+
+def test_submit_read_timeout_not_retried(monkeypatch, tmp_path):
+    import asyncio
+    import mineru_ui.app as ui
+
+    ui, calls, sleeps, Resp = _fake_submit_env(monkeypatch, tmp_path, [
+        ui.httpx.ReadTimeout("slow"),
+    ])
+    asyncio.run(ui._submit_one("local-1"))
+    meta = ui.STATE["local-1"]
+    assert len(calls) == 1
+    assert sleeps == []
+    assert meta["phase"] == "error"
+    assert meta["error"] == "upstream_timeout"
+    assert "upstream_timeout" in ui.ERROR_MESSAGES
