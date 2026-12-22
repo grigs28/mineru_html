@@ -44,11 +44,12 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.64")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.65")
 
 # 08 统一认证（yz-login）：只保护 UI 根页面，现有 API 全部保持放行
 YZ_LOGIN_URL = os.getenv("YZ_LOGIN_URL", "http://192.168.0.8").rstrip("/")
 YZ_APP_ID = os.getenv("YZ_APP_ID", "15").strip() or "15"
+YZ_APP_SECRET = os.getenv("YZ_APP_SECRET", "").strip()
 SESSION_COOKIE = "mineru_ui_session"
 SESSION_TTL_S = max(300, int(os.getenv("MINERU_UI_SESSION_TTL_S", str(12 * 3600))))
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or base64.urlsafe_b64encode(os.urandom(32)).decode()
@@ -98,13 +99,27 @@ def _yz_logout_redirect_url() -> str:
 
 
 async def _verify_yz_ticket(ticket: str) -> dict | None:
-    """调用 yz-login /api/ticket/verify 校验一次性 ticket（5 分钟有效）。"""
+    """调用 yz-login /api/ticket/verify 校验一次性 ticket（5 分钟有效）。
+
+    携带 app_id/app_secret 让 yz-login 校验票据所属应用必须是本应用（app 15），
+    防止其它已注册应用的 ticket 被重放到本应用登录回调。
+    """
+    if not YZ_APP_SECRET:
+        logger.error("YZ_APP_SECRET 未配置，拒绝 SSO ticket 校验（fail closed）")
+        return None
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
-            resp = await client.get(f"{YZ_LOGIN_URL}/api/ticket/verify", params={"ticket": ticket})
+            resp = await client.get(
+                f"{YZ_LOGIN_URL}/api/ticket/verify",
+                params={"ticket": ticket, "app_id": YZ_APP_ID, "app_secret": YZ_APP_SECRET},
+            )
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, dict) and data.get("ok") is True:
+                username = data.get("username")
+                if not isinstance(username, str) or not username.strip():
+                    logger.warning("yz-login ticket 校验响应缺少有效 username")
+                    return None
                 return data
             logger.warning(f"yz-login ticket 校验被拒绝: {str(resp.text)[:200]}")
         else:

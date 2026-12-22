@@ -1355,3 +1355,56 @@ def test_ui_logout_and_user_wiring():
     assert "fetch('/api/auth/me'" in js
     assert "loadUser()" in js
     assert "app.js?v=1031" in html and "style.css?v=1031" in html
+
+
+def test_verify_yz_ticket_binds_app_and_validates_username(monkeypatch):
+    """ticket 校验必须带 app_id/app_secret 绑定到本应用，且响应必须有有效 username。"""
+    import asyncio
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "YZ_LOGIN_URL", "http://sso.test")
+    monkeypatch.setattr(ui, "YZ_APP_ID", "15")
+    monkeypatch.setattr(ui, "YZ_APP_SECRET", "app-15-secret")
+    calls = []
+
+    class Resp:
+        def __init__(self, payload, status=200):
+            self._payload = payload
+            self.status_code = status
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    next_resp = {"item": Resp({"ok": True, "username": "alice", "display_name": "Alice"})}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, *a, **kw):
+            calls.append({"url": url, "params": kw.get("params")})
+            return next_resp["item"]
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+
+    data = asyncio.run(ui._verify_yz_ticket("ticket-1"))
+    assert data and data["username"] == "alice"
+    assert calls[0]["url"] == "http://sso.test/api/ticket/verify"
+    assert calls[0]["params"] == {"ticket": "ticket-1", "app_id": "15", "app_secret": "app-15-secret"}
+
+    # 缺 username 必须拒绝
+    next_resp["item"] = Resp({"ok": True, "username": "", "display_name": "x"})
+    assert asyncio.run(ui._verify_yz_ticket("ticket-2")) is None
+
+    # 未配置 YZ_APP_SECRET 时 fail closed，不发起请求
+    monkeypatch.setattr(ui, "YZ_APP_SECRET", "")
+    before = len(calls)
+    assert asyncio.run(ui._verify_yz_ticket("ticket-3")) is None
+    assert len(calls) == before

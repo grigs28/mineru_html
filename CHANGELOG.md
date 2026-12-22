@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.93] - 2026-12-22
+
+### 🛡️ SSO ticket 校验加固：绑定应用 15 与 username 校验
+- `_verify_yz_ticket` 调用 yz-login `/api/ticket/verify` 时携带 `app_id` + `app_secret`（env `YZ_APP_SECRET`），由 yz-login 校验票据所属应用必须是 MinerU app 15，防止其它应用 ticket 被重放到本应用回调；未配置 `YZ_APP_SECRET` 时 fail closed 拒绝校验
+- 校验响应必须包含非空字符串 `username` 才签发会话 Cookie；生产 env 增加 `YZ_APP_SECRET`（0600，不提交/不打印）
+- 说明：现有 `/api/*`、`/internal/ingest/task`（已有独立 token 鉴权）、`/health`、`/static/*` 仍保持匿名/原有鉴权不变，按用户要求“不影响现有 API 调用”；仅 UI 根页面 `/` 与 `/api/auth/me` 接入会话登录
+- **UI 镜像版本 1.0.65**；新增 ticket 应用绑定、缺 username、缺 secret fail-closed 测试，全量测试全部通过
+
 ## [1.2.92] - 2026-12-22
 
 ### ✨ 08 MinerU UI 接入 yz-login 统一认证（app_id=15）并实现退出登录
