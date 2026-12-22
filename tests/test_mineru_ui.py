@@ -1408,3 +1408,48 @@ def test_verify_yz_ticket_binds_app_and_validates_username(monkeypatch):
     before = len(calls)
     assert asyncio.run(ui._verify_yz_ticket("ticket-3")) is None
     assert len(calls) == before
+
+
+def test_sso_ticket_errors_do_not_leak_secret_and_httpx_logging_quiet(monkeypatch):
+    """SSO ticket 校验异常日志/httpx 日志不得输出 app_secret 或查询 URL。"""
+    import asyncio
+    import logging
+    import mineru_ui.app as ui
+
+    assert logging.getLogger("httpx").level >= logging.WARNING
+    assert logging.getLogger("httpcore").level >= logging.WARNING
+    monkeypatch.setattr(ui, "YZ_LOGIN_URL", "http://sso.test")
+    monkeypatch.setattr(ui, "YZ_APP_ID", "15")
+    monkeypatch.setattr(ui, "YZ_APP_SECRET", "super-secret-app-key")
+    captured = []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, *a, **kw):
+            raise RuntimeError(f"boom url={url} params={kw.get('params')}")
+
+    class CaptureLogger:
+        def warning(self, msg, *a, **kw):
+            captured.append(str(msg))
+
+        def error(self, msg, *a, **kw):
+            captured.append(str(msg))
+
+        def info(self, msg, *a, **kw):
+            captured.append(str(msg))
+
+    monkeypatch.setattr(ui.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(ui, "logger", CaptureLogger())
+    assert asyncio.run(ui._verify_yz_ticket("ticket-secret")) is None
+    joined = "\n".join(captured)
+    assert "super-secret-app-key" not in joined
+    assert "ticket-secret" not in joined
+    assert "boom url" not in joined

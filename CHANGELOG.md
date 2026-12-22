@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.94] - 2026-12-22
+
+### 🛡️ SSO 校验凭据脱敏：禁止 httpx 日志与异常文本泄漏 app_secret
+- `_verify_yz_ticket` 的异常/拒绝日志不再输出异常文本或响应体（仅输出异常类型/HTTP 状态码），避免异常消息携带含 `ticket`/`app_secret` 的请求 URL
+- 启动时设置 `httpx`/`httpcore` logger 级别为 WARNING，禁止调试日志打印校验 URL 查询参数；yz-login 侧 `/api/ticket/verify` 仅接受 GET query 参数（且其自身日志已将 `ticket`/`app_secret` 脱敏为 `***`），因此暂时保留参数传递，后续 yz-login 支持 Header/POST 或 HTTPS 后可切换
+- **UI 镜像版本 1.0.66**；新增异常日志脱敏与 logger 级别回归测试，全量测试全部通过
+
 ## [1.2.93] - 2026-12-22
 
 ### 🛡️ SSO ticket 校验加固：绑定应用 15 与 username 校验

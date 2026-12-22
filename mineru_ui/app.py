@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import shutil
 import stat
 from contextlib import asynccontextmanager
@@ -44,7 +45,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.65")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.66")
 
 # 08 统一认证（yz-login）：只保护 UI 根页面，现有 API 全部保持放行
 YZ_LOGIN_URL = os.getenv("YZ_LOGIN_URL", "http://192.168.0.8").rstrip("/")
@@ -53,6 +54,9 @@ YZ_APP_SECRET = os.getenv("YZ_APP_SECRET", "").strip()
 SESSION_COOKIE = "mineru_ui_session"
 SESSION_TTL_S = max(300, int(os.getenv("MINERU_UI_SESSION_TTL_S", str(12 * 3600))))
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or base64.urlsafe_b64encode(os.urandom(32)).decode()
+# 禁止 httpx/httpcore 在日志中输出含 ticket/app_secret 查询参数的请求 URL
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def _b64e(raw: bytes) -> str:
@@ -121,11 +125,12 @@ async def _verify_yz_ticket(ticket: str) -> dict | None:
                     logger.warning("yz-login ticket 校验响应缺少有效 username")
                     return None
                 return data
-            logger.warning(f"yz-login ticket 校验被拒绝: {str(resp.text)[:200]}")
+            logger.warning("yz-login ticket 校验被拒绝")
         else:
             logger.warning(f"yz-login ticket 校验失败: HTTP {resp.status_code}")
     except Exception as exc:
-        logger.error(f"yz-login ticket 校验异常: {type(exc).__name__}: {exc}")
+        # 不记录异常文本/响应体，避免 httpx 异常消息携带含 app_secret 的 URL
+        logger.error(f"yz-login ticket 校验异常: {type(exc).__name__}")
     return None
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
