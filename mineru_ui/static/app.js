@@ -1269,7 +1269,7 @@ function bindEvents() {
     applyTheme(dark ? 'light' : 'dark')
   })
   el.logoutBtn.addEventListener('click', () => {
-    alert('登录由 08 的统一认证（SSO）管理，待接入后从这里退出。')
+    window.location.href = '/logout'
   })
   window.addEventListener('resize', () => {
     if (!S.pdfDoc) return
@@ -1279,6 +1279,21 @@ function bindEvents() {
     S.fitScale = width / (first.width / (window.devicePixelRatio || 1) / S.zoom)
     rerenderVisible()
   })
+}
+
+async function loadUser() {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' })
+    if (res.status === 401) {
+      window.location.href = '/'
+      return
+    }
+    if (!res.ok) return
+    const data = await res.json()
+    if (data && data.ok) {
+      el.userName.textContent = data.display_name || data.username || 'MinerU'
+    }
+  } catch (e) { /* keep placeholder */ }
 }
 
 async function loadVersion() {
@@ -1489,6 +1504,7 @@ bindEvents()
 initTheme()
 initSidebar()
 loadVersion()
+loadUser()
 checkHealth()
 refreshTasks()
 S.pollTimer = setInterval(refreshTasks, 2000)

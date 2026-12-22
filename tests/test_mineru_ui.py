@@ -1274,3 +1274,84 @@ def test_submit_one_ignores_waiting_timer_or_error_phase(monkeypatch, tmp_path):
     meta["next_retry_at"] = None
     asyncio.run(ui._submit_one("local-1"))
     assert calls == []
+
+
+def test_sso_protects_ui_only_and_logout(monkeypatch):
+    """yz-login 只保护根 UI 页面；现有 API/静态资源保持匿名可用；登出清 Cookie 并跳 SSO。"""
+    from fastapi.testclient import TestClient
+    import mineru_ui.app as ui
+
+    monkeypatch.setattr(ui, "YZ_LOGIN_URL", "http://sso.test")
+    monkeypatch.setattr(ui, "YZ_APP_ID", "15")
+    monkeypatch.setattr(ui, "SESSION_SECRET", "unit-test-secret")
+    seen_tickets = []
+
+    async def fake_verify(ticket):
+        seen_tickets.append(ticket)
+        if ticket == "good":
+            return {"ok": True, "id": 7, "username": "alice", "display_name": "爱丽丝", "is_admin": 0}
+        return None
+
+    monkeypatch.setattr(ui, "_verify_yz_ticket", fake_verify)
+    client = TestClient(ui.app)
+
+    # 未登录访问 UI 根路径 -> 跳 yz-login（app_id 15）
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "http://sso.test/login?from=id:15"
+    # 现有 API/健康检查/静态资源不受认证影响
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/version").status_code == 200
+    assert client.get("/static/app.js?v=1031").status_code == 200
+
+    # 无效 ticket -> 回登录页
+    r = client.get("/?ticket=bad", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "http://sso.test/login?from=id:15"
+
+    # 有效 ticket -> 验票、写签名 Cookie、回根路径
+    r = client.get("/?ticket=good", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/"
+    assert "good" in seen_tickets
+    assert ui.SESSION_COOKIE in r.cookies
+    r = client.get("/")
+    assert r.status_code == 200 and "MinerU 工作台" in r.text
+
+    # 当前用户接口返回真实显示名
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.json() == {"ok": True, "username": "alice", "display_name": "爱丽丝", "is_admin": 0}
+
+    # /callback 同样可用，且错误 ticket 回登录页
+    r = client.get("/callback?ticket=bad", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "http://sso.test/login?from=id:15"
+
+    # 登出：清本地 Cookie 并跳 yz-login logout（app_id 15）；之后访问根路径重新要求登录
+    r = client.get("/logout", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "http://sso.test/logout?from=id:15"
+    assert 'max-age=0' in r.headers.get("set-cookie", "").lower() or "expires=" in r.headers.get("set-cookie", "").lower()
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "http://sso.test/login?from=id:15"
+
+    # 篡改 Cookie 无效
+    client.cookies.set(ui.SESSION_COOKIE, "tampered.signature")
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "http://sso.test/login?from=id:15"
+
+    # /api/auth/me 无有效 Cookie 返回 401
+    client.cookies.clear()
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_ui_logout_and_user_wiring():
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "mineru_ui" / "static"
+    js = (base / "app.js").read_text(encoding="utf-8")
+    html = (base / "index.html").read_text(encoding="utf-8")
+    assert "待接入后从这里退出" not in js
+    assert "window.location.href = '/logout'" in js
+    assert "async function loadUser()" in js
+    assert "fetch('/api/auth/me'" in js
+    assert "loadUser()" in js
+    assert "app.js?v=1031" in html and "style.css?v=1031" in html

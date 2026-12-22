@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.92] - 2026-12-22
+
+### ✨ 08 MinerU UI 接入 yz-login 统一认证（app_id=15）并实现退出登录
+- 仅保护 UI 根页面 `GET /` 与新增认证端点，**现有 API 全部保持放行**：`/api/*`、`/internal/ingest/task`、`/health`、`/static/*` 等无需 Cookie，不影响外部 API、控制器 ingest 与现有前端请求
+- 登录流程：未登录访问 `/` → 302 `http://192.168.0.8/login?from=id:15` → yz-login 回调 `/?ticket=...`（兼容 `/callback`）→ 后端调用 `http://192.168.0.8/api/ticket/verify` 验证一次性 ticket → 签发 HMAC 签名 HttpOnly Cookie `mineru_ui_session`（12h）→ 302 回 `/`；前端加载 `/api/auth/me` 显示真实 `display_name`（不再写死 MinerU）
+- 退出登录：`/logout` 清除本地会话 Cookie 并 302 到 `http://192.168.0.8/logout?from=id:15` 清除 yz-login 会话，再回到根路径重新要求登录；前端“退出登录”按钮不再弹占位提示，改为跳转 `/logout`
+- 配置：`YZ_LOGIN_URL`（默认 `http://192.168.0.8`）、`YZ_APP_ID`（默认 `15`）、`SESSION_SECRET`（生产 env 0600 持久化；未设置则启动随机生成）；新增 `/api/auth/me`（无会话返回 401）；**UI 镜像版本 1.0.64**、静态资源 `v=1031`
+- 测试：新增 yz-login 根页面重定向、ticket 成功/失败、Cookie 篡改、API/静态匿名放行、`/api/auth/me`、`/logout` 与前端接线用例，全量测试全部通过
+
 ## [1.2.91] - 2026-12-21
 
 ### ✨ 控制器 health 增加 `scoped_unload: true` 能力字段（Aster 0.40.32+ 跨卡预检）

@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
+import hashlib
+import hmac
 import io
 import json
 import shutil
@@ -26,7 +29,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
@@ -41,7 +44,74 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.63")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.64")
+
+# 08 统一认证（yz-login）：只保护 UI 根页面，现有 API 全部保持放行
+YZ_LOGIN_URL = os.getenv("YZ_LOGIN_URL", "http://192.168.0.8").rstrip("/")
+YZ_APP_ID = os.getenv("YZ_APP_ID", "15").strip() or "15"
+SESSION_COOKIE = "mineru_ui_session"
+SESSION_TTL_S = max(300, int(os.getenv("MINERU_UI_SESSION_TTL_S", str(12 * 3600))))
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or base64.urlsafe_b64encode(os.urandom(32)).decode()
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _make_session_cookie(user: dict) -> str:
+    """签发 HMAC 会话 Cookie：payload(b64).signature。"""
+    payload = _b64e(json.dumps({
+        "u": user.get("username"),
+        "d": user.get("display_name") or user.get("username"),
+        "admin": user.get("is_admin", 0),
+        "exp": int(time.time()) + SESSION_TTL_S,
+    }, ensure_ascii=False).encode())
+    sig = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_session_cookie(value: str) -> dict | None:
+    """校验会话 Cookie，有效返回 {u, d, admin, exp}，否则 None。"""
+    try:
+        payload, sig = str(value or "").split(".", 1)
+        expect = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expect):
+            return None
+        data = json.loads(_b64d(payload))
+        if not isinstance(data, dict) or float(data.get("exp", 0)) < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _yz_login_redirect_url() -> str:
+    return f"{YZ_LOGIN_URL}/login?from=id:{YZ_APP_ID}"
+
+
+def _yz_logout_redirect_url() -> str:
+    return f"{YZ_LOGIN_URL}/logout?from=id:{YZ_APP_ID}"
+
+
+async def _verify_yz_ticket(ticket: str) -> dict | None:
+    """调用 yz-login /api/ticket/verify 校验一次性 ticket（5 分钟有效）。"""
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
+            resp = await client.get(f"{YZ_LOGIN_URL}/api/ticket/verify", params={"ticket": ticket})
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("ok") is True:
+                return data
+            logger.warning(f"yz-login ticket 校验被拒绝: {str(resp.text)[:200]}")
+        else:
+            logger.warning(f"yz-login ticket 校验失败: HTTP {resp.status_code}")
+    except Exception as exc:
+        logger.error(f"yz-login ticket 校验异常: {type(exc).__name__}: {exc}")
+    return None
 # 中心模式：经 Aster /ocr/mineru/* 按卡分发与对象索引；08 本地缓存全部结果
 CENTER_MODE = os.getenv("MINERU_UI_CENTER_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
@@ -2296,9 +2366,56 @@ async def ingest_task(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+async def _yz_login_callback(ticket: str):
+    if not ticket:
+        return RedirectResponse(url=_yz_login_redirect_url(), status_code=302)
+    user = await _verify_yz_ticket(ticket)
+    if not user:
+        logger.warning("yz-login 回调验票失败，重定向回登录页")
+        return RedirectResponse(url=_yz_login_redirect_url(), status_code=302)
+    resp = RedirectResponse(url="/", status_code=302)
+    resp.set_cookie(
+        SESSION_COOKIE, _make_session_cookie(user),
+        max_age=SESSION_TTL_S, httponly=True, samesite="lax", path="/",
+    )
+    logger.info(f"用户登录成功: {user.get('display_name')}({user.get('username')})")
+    return resp
+
+
 @app.get("/")
-async def index():
+async def index(request: Request, ticket: str = ""):
+    # yz-login 注册的 app_url 为根路径，登录后带 ?ticket=xxx 跳回
+    if ticket:
+        return await _yz_login_callback(ticket)
+    if _verify_session_cookie(request.cookies.get(SESSION_COOKIE, "")) is None:
+        return RedirectResponse(url=_yz_login_redirect_url(), status_code=302)
     return FileResponse(str(BASE_DIR / "static" / "index.html"))
+
+
+@app.get("/callback")
+async def yz_login_callback(ticket: str = ""):
+    return await _yz_login_callback(ticket)
+
+
+@app.get("/logout")
+async def logout():
+    """清本地会话 Cookie 后跳 yz-login 登出，再回到根路径触发登录页。"""
+    resp = RedirectResponse(url=_yz_logout_redirect_url(), status_code=302)
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    user = _verify_session_cookie(request.cookies.get(SESSION_COOKIE, ""))
+    if user is None:
+        return JSONResponse(status_code=401, content={"ok": False})
+    return {
+        "ok": True,
+        "username": user.get("u"),
+        "display_name": user.get("d"),
+        "is_admin": user.get("admin", 0),
+    }
 
 
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
