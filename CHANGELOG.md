@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.95] - 2026-12-23
+
+### 🐛 修复 08 UI 任务列表/详情长时间空白（/api/tasks 串行详情查询超时）
+- 根因：中心任务累积到 1231 条、08 本地 `tasks.json` 有 1122 条带 upstream 记录且多数无本地结果缓存；`_list_tasks_center` 对每个本地任务缺少 `cached_info` 时逐条串行 `await _center_detail_cached`，导致一次 `/api/tasks` 需数分钟；浏览器 2 秒轮询占满连接，页面长期停在“选择左侧任务…”/“加载解析结果…”空态
+- 修复：列表优先使用本地任务元数据 + 推送/结果缓存元数据直接拼装；无缓存条目并入并发详情补全池（上限 `CENTER_LIST_DETAIL_MAX`，信号量 8），不再逐条串行；终态（completed/failed）中心详情缓存 TTL 默认延长至 300s（`MINERU_UI_CENTER_TERMINAL_TTL_S` 可调），活动任务仍用 5s TTL
+- 新增回归测试：100 条本地任务设置 `CENTER_LIST_DETAIL_MAX=5` 时详情查询 ≤5 次且全部任务返回；**UI 镜像版本 1.0.67**，全量测试全部通过
+
 ## [1.2.94] - 2026-12-22
 
 ### 🛡️ SSO 校验凭据脱敏：禁止 httpx 日志与异常文本泄漏 app_secret

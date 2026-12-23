@@ -45,7 +45,7 @@ DEFAULT_LOCAL_SETTINGS = {"local_task_days": 30}
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MINERU_API = os.getenv("MINERU_API_URL", "http://192.168.0.71:5555").rstrip("/")
-UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.66")
+UI_VERSION = os.getenv("MINERU_UI_VERSION", "1.0.67")
 
 # 08 统一认证（yz-login）：只保护 UI 根页面，现有 API 全部保持放行
 YZ_LOGIN_URL = os.getenv("YZ_LOGIN_URL", "http://192.168.0.8").rstrip("/")
@@ -138,6 +138,7 @@ ASTER_API_KEY = os.getenv("MINERU_ASTER_API_KEY", "").strip()
 CENTER_OBJ_RE = re.compile(r"^obj_[0-9a-fA-F]{32}$")
 CENTER_PAGE_LIMIT = 200
 CENTER_META_TTL_S = float(os.getenv("MINERU_UI_CENTER_META_TTL_S", "5"))
+CENTER_TERMINAL_DETAIL_TTL_S = max(CENTER_META_TTL_S, float(os.getenv("MINERU_UI_CENTER_TERMINAL_TTL_S", "300")))
 CENTER_NEGATIVE_TTL_S = float(os.getenv("MINERU_UI_CENTER_NEGATIVE_TTL_S", "10"))
 CENTER_LIST_DETAIL_MAX = max(0, int(os.getenv("MINERU_UI_CENTER_LIST_DETAIL_MAX", "50")))
 INGEST_TOKEN = os.getenv("MINERU_UI_INGEST_TOKEN", "").strip()
@@ -842,7 +843,9 @@ async def _center_detail_cached(client: httpx.AsyncClient, task_id: str) -> dict
         _record_center_negative(task_id)
         _CENTER_DETAIL_CACHE[task_id] = (now + CENTER_NEGATIVE_TTL_S, None)
     else:
-        _CENTER_DETAIL_CACHE[task_id] = (now + CENTER_META_TTL_S, data)
+        status = str(data.get("status") or "").lower()
+        ttl = CENTER_TERMINAL_DETAIL_TTL_S if status in ("completed", "failed") else CENTER_META_TTL_S
+        _CENTER_DETAIL_CACHE[task_id] = (now + ttl, data)
     if len(_CENTER_DETAIL_CACHE) > 2000:
         for key in list(_CENTER_DETAIL_CACHE.keys())[:1000]:
             _CENTER_DETAIL_CACHE.pop(key, None)
@@ -1673,7 +1676,8 @@ async def _list_tasks_center() -> dict:
     }
     out: list[dict] = []
     seen_gids: set[str] = set()
-    pending_fill: list[tuple[int, str]] = []
+    # (out_idx, gid, local_id_or_None, local_meta_or_None)
+    pending_fill: list[tuple[int, str, str | None, dict | None]] = []
     async with _client(timeout=httpx.Timeout(10.0)) as client:
         try:
             remote = await _fetch_center_task_list(client)
@@ -1689,41 +1693,51 @@ async def _list_tasks_center() -> dict:
             center_status = str(item.get("status") or "")
             local = state_by_upstream.get(gid)
             cache = EXTERNAL_CACHE.get(gid)
-            cached_info = _cached_result_info(gid) if isinstance(cache, dict) else None
+            cache_dict = dict(cache) if isinstance(cache, dict) else None
+            cached_info = _cached_result_info(gid) if cache_dict is not None else None
             if local:
                 local_id, meta = local
-                data: dict = {}
-                if not cached_info or center_status.lower() not in ("completed", "failed"):
-                    detail = await _center_detail_cached(client, gid)
-                    if isinstance(detail, dict):
-                        data = dict(detail)
-                if not data and isinstance(cache, dict):
-                    data = dict(cache)
-                if not data:
-                    out.append(_local_phase_item(local_id, meta))
-                    continue
-                task = _public_result_path(dict(data))
-                task["task_id"] = local_id
-                task["filename"] = meta.get("filename") or task.get("filename") or local_id
-                task["size"] = meta.get("size")
-                task["external"] = False
-                if not task.get("status") and center_status:
-                    task["status"] = center_status
-                task["created_at"] = meta.get("created_at") or task.get("created_at")
-                task["source_available"] = (
+                source_available = (
                     Path(meta.get("source", "")).is_file() or bool(_cached_source_info(gid))
                 )
-                if cached_info:
-                    task["result_cached"] = True
-                out.append(task)
-            elif isinstance(cache, dict) and cached_info:
-                task = dict(cache)
+                if cache_dict is not None:
+                    # 本地已有推送/缓存元数据：直接拼装列表项，避免逐条查询中心详情
+                    task = _public_result_path(dict(cache_dict))
+                    task.update({
+                        "task_id": local_id,
+                        "filename": meta.get("filename") or task.get("filename") or local_id,
+                        "size": meta.get("size"),
+                        "external": False,
+                        "created_at": (
+                            meta.get("created_at") or task.get("created_at") or item.get("created_at")
+                        ),
+                        "source_available": source_available,
+                        "result_cached": bool(cached_info),
+                    })
+                    if center_status:
+                        task["status"] = center_status
+                    out.append(task)
+                    continue
+                slot = {
+                    "task_id": local_id,
+                    "filename": meta.get("filename") or local_id,
+                    "size": meta.get("size"),
+                    "status": center_status or "pending",
+                    "created_at": meta.get("created_at") or item.get("created_at"),
+                    "external": False,
+                    "source_available": source_available,
+                    "result_cached": False,
+                }
+                out.append(slot)
+                pending_fill.append((len(out) - 1, gid, local_id, meta))
+            elif cache_dict is not None:
+                task = dict(cache_dict)
                 task["task_id"] = gid
                 task["external"] = True
                 if center_status:
                     task["status"] = center_status
                 task["source_available"] = _cached_source_info(gid) is not None
-                task["result_cached"] = True
+                task["result_cached"] = bool(cached_info)
                 out.append(task)
             else:
                 slot = {
@@ -1732,7 +1746,7 @@ async def _list_tasks_center() -> dict:
                     "external": True, "source_available": False, "result_cached": False,
                 }
                 out.append(slot)
-                pending_fill.append((len(out) - 1, gid))
+                pending_fill.append((len(out) - 1, gid, None, None))
 
         if pending_fill:
             if CENTER_LIST_DETAIL_MAX <= 0:
@@ -1741,21 +1755,39 @@ async def _list_tasks_center() -> dict:
                 pending_fill = pending_fill[:CENTER_LIST_DETAIL_MAX]
             sem = asyncio.Semaphore(8)
 
-            async def _fill(idx: int, gid: str) -> None:
+            async def _fill(idx: int, gid: str, local_id: str | None,
+                            meta: dict | None) -> None:
                 async with sem:
                     detail = await _center_detail_cached(client, gid)
                 if not isinstance(detail, dict):
                     return
                 task = _public_result_path(dict(detail))
-                task["task_id"] = gid
-                task["external"] = True
-                task["source_available"] = False
-                task["result_cached"] = False
-                task["status"] = task.get("status") or out[idx].get("status")
-                task["created_at"] = out[idx].get("created_at") or task.get("created_at") or task.get("upload_time")
+                if local_id and isinstance(meta, dict):
+                    task["task_id"] = local_id
+                    task["filename"] = meta.get("filename") or task.get("filename") or local_id
+                    task["size"] = meta.get("size")
+                    task["external"] = False
+                    task["status"] = task.get("status") or out[idx].get("status")
+                    task["created_at"] = (
+                        meta.get("created_at") or out[idx].get("created_at")
+                        or task.get("created_at") or task.get("upload_time")
+                    )
+                    task["source_available"] = (
+                        Path(meta.get("source", "")).is_file() or bool(_cached_source_info(gid))
+                    )
+                    task["result_cached"] = bool(_cached_result_info(gid))
+                else:
+                    task["task_id"] = gid
+                    task["external"] = True
+                    task["source_available"] = False
+                    task["result_cached"] = False
+                    task["status"] = task.get("status") or out[idx].get("status")
+                    task["created_at"] = (
+                        out[idx].get("created_at") or task.get("created_at") or task.get("upload_time")
+                    )
                 out[idx] = task
 
-            await asyncio.gather(*(_fill(idx, gid) for idx, gid in pending_fill))
+            await asyncio.gather(*(_fill(idx, gid, lid, meta) for idx, gid, lid, meta in pending_fill))
 
     # 中心不可达/无对象时的本机保留：缓存任务 + 未缓存的本机任务基础状态
     for gid, cache in list(EXTERNAL_CACHE.items()):
@@ -1776,7 +1808,6 @@ async def _list_tasks_center() -> dict:
             continue
         out.append(_local_phase_item(local_id, meta))
     return {"tasks": out}
-
 
 @app.get("/api/tasks")
 async def list_tasks():

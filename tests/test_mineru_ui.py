@@ -1453,3 +1453,54 @@ def test_sso_ticket_errors_do_not_leak_secret_and_httpx_logging_quiet(monkeypatc
     assert "super-secret-app-key" not in joined
     assert "ticket-secret" not in joined
     assert "boom url" not in joined
+
+
+def test_center_list_many_local_tasks_does_not_serial_fetch_details(monkeypatch, tmp_path):
+    """大量本地任务列表不得逐条串行查询中心详情；详情补全受 CENTER_LIST_DETAIL_MAX 限制。"""
+    import asyncio
+    import mineru_ui.app as ui
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(ui, "CENTER_MODE", True)
+    monkeypatch.setattr(ui, "ASTER_API_KEY", "k")
+    monkeypatch.setattr(ui, "MINERU_API", "https://center/ocr/mineru")
+    monkeypatch.setattr(ui, "EXTERNAL_RESULTS_DIR", tmp_path / "external_results")
+    monkeypatch.setattr(ui, "EXTERNAL_CACHE", {})
+    monkeypatch.setattr(ui, "DISMISSED", set())
+    monkeypatch.setattr(ui, "CENTER_LIST_DETAIL_MAX", 5)
+    monkeypatch.setattr(ui, "_CENTER_DETAIL_CACHE", {})
+    monkeypatch.setattr(ui, "_CENTER_NEGATIVE_CACHE", {})
+    monkeypatch.setattr(ui, "_save_state", lambda: None)
+
+    state = {}
+    remote = []
+    for i in range(100):
+        gid = f"obj_{i:032x}"
+        lid = f"local-{i}"
+        state[lid] = {
+            "id": lid, "filename": f"doc-{i}.pdf", "size": 100 + i,
+            "source": str(tmp_path / f"missing-{i}.pdf"), "created_at": 1000.0 + i,
+            "phase": "submitted", "upstream_id": gid,
+        }
+        remote.append({"object_id": gid, "task_id": gid, "status": "completed", "created_at": 1000.0 + i})
+    monkeypatch.setattr(ui, "STATE", state)
+
+    async def fake_list(_client):
+        return remote
+
+    detail_calls = []
+
+    async def fake_detail(_client, gid):
+        detail_calls.append(gid)
+        return {"task_id": gid, "filename": "x.pdf", "status": "completed"}
+
+    monkeypatch.setattr(ui, "_fetch_center_task_list", fake_list)
+    monkeypatch.setattr(ui, "_fetch_center_detail", fake_detail)
+
+    tasks = TestClient(ui.app).get("/api/tasks").json()["tasks"]
+    assert len(tasks) == 100
+    assert len(detail_calls) <= 5, f"too many detail calls: {len(detail_calls)}"
+    by_id = {t["task_id"]: t for t in tasks}
+    assert by_id["local-99"]["filename"] == "doc-99.pdf"
+    assert by_id["local-99"]["size"] == 199
+    assert by_id["local-99"]["status"] == "completed"
