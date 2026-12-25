@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.99] - 2026-12-25
+
+### 🐛 修复双模型懒加载冷启动超时（引擎 load 175s 过短）与请求取消 inflight 泄漏
+- 根因：引擎控制面 `DEFAULT_LOAD_TIMEOUT_S=175s`，新模型容器首次冷加载（torch.compile/CUDA graph/JIT warmup）实测约 210s，导致第二模型加载被引擎自身超时取消并进入 unloading，触发并发上传请求 180s 超时
+- 引擎 `DEFAULT_LOAD_TIMEOUT_S` 默认改为 **300s**，支持环境变量 `MINERU_CONTROL_LOAD_TIMEOUT_S` 覆盖；控制器 `load_timeout_s`（默认 300+10s HTTP 超时）保持不变；重建并部署 `mineru-web:1.2.99` 到 70/71 全部 6 个模型容器
+- 修复代理层在 `acquire_worker` 等待懒加载期间客户端断开（CancelledError）未执行 `_cleanup` 导致 `inflight/placement_refs` 泄漏、卡长期无法空闲/退租的问题
+- 测试：新增引擎默认加载超时下限测试，全量 **276 passed**
+
 ## [1.2.98] - 2026-12-25
 
 ### ⚙️ 每 GPU 双模型改为按需懒加载（前 2 并发只加载 A，第 3 并发再加载 B）

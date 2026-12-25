@@ -2576,3 +2576,10 @@ def test_multi_worker_lazy_second_load_serialized_and_warm_partial():
         await service.release_inflight(0)
 
     asyncio.run(run())
+
+
+def test_engine_control_load_timeout_allows_cold_dual_model():
+    """冷加载 vLLM 可能超过 175s；默认引擎控制面 load 超时必须 >=300s。"""
+    from src.control import service as control_service
+
+    assert control_service.DEFAULT_LOAD_TIMEOUT_S >= 300.0

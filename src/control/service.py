@@ -12,6 +12,7 @@ Aster 契约要点：
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -19,7 +20,9 @@ from typing import Callable, Optional, Protocol
 
 UNLOAD_GPU_THRESHOLD_MB = 1024
 DEFAULT_SYNC_UNLOAD_TIMEOUT_S = 55.0
-DEFAULT_LOAD_TIMEOUT_S = 175.0
+# 冷加载 vLLM（含 torch.compile / CUDA graph / JIT kernel warmup）实测可达 200s+；
+# 默认 300s 且允许通过 MINERU_CONTROL_LOAD_TIMEOUT_S 调整，避免首次加载/第二模型加载被误杀。
+DEFAULT_LOAD_TIMEOUT_S = max(60.0, float(os.getenv("MINERU_CONTROL_LOAD_TIMEOUT_S", "300")))
 
 VALID_STATES = {"loaded", "unloaded", "loading", "unloading", "error"}
 

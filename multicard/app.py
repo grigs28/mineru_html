@@ -650,6 +650,10 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
             except ServiceError as exc:
                 await _cleanup()
                 return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+            except asyncio.CancelledError:
+                # 请求在等待第二模型加载期间被客户端取消：必须回收 inflight/placement 引用
+                await _cleanup()
+                raise
             except Exception as exc:  # noqa: BLE001
                 await _cleanup()
                 log.warning("acquire worker failed gpu %s: %s", card.spec.gpu, type(exc).__name__)
