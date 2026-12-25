@@ -636,14 +636,25 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                 except ServiceError as exc:
                     return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
 
-            worker_idx = await service.acquire_worker(card)
-            worker = card.spec.worker_specs()[worker_idx]
+            worker_idx = None
 
             async def _cleanup():
                 await service.release_inflight(card.spec.gpu)
-                await service.release_worker_inflight(card.spec.gpu, worker_idx)
+                if worker_idx is not None:
+                    await service.release_worker_inflight(card.spec.gpu, worker_idx)
                 if placed:
                     await service.release_placement_ref(card.spec.gpu)
+
+            try:
+                worker_idx = await service.acquire_worker(card)
+            except ServiceError as exc:
+                await _cleanup()
+                return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
+            except Exception as exc:  # noqa: BLE001
+                await _cleanup()
+                log.warning("acquire worker failed gpu %s: %s", card.spec.gpu, type(exc).__name__)
+                return JSONResponse({"error": "worker_unavailable"}, status_code=503)
+            worker = card.spec.worker_specs()[worker_idx]
 
             if path == "/file_parse":
                 return await _forward_file_parse_stream(card, request, path, _cleanup, spec=worker)

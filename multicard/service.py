@@ -54,6 +54,8 @@ class CardState:
     reserved_by: object | None = None
     placement_refs: int = 0
     worker_inflight: list[int] = field(default_factory=list)  # 每模型实例在途请求（负载均衡）
+    worker_loaded: list[bool] = field(default_factory=list)  # 每模型实例当前是否已加载
+    worker_load_tasks: list[asyncio.Task | None] = field(default_factory=list)
     read_refs: int = 0  # 在途只读请求（任务详情/结果/ZIP 下载），期间不触发空闲卸载
     read_hold_started: float = 0.0  # 首个只读请求开始时间，用于限制最长推迟卸载时间
     yield_requested: bool = False
@@ -183,7 +185,10 @@ class MultiCardService:
     ) -> None:
         self.cards: dict[int, CardState] = {gpu: CardState(spec=spec) for gpu, spec in sorted(cards.items())}
         for card in self.cards.values():
-            card.worker_inflight = [0 for _ in card.spec.worker_specs()]
+            n = len(card.spec.worker_specs())
+            card.worker_inflight = [0 for _ in range(n)]
+            card.worker_loaded = [False for _ in range(n)]
+            card.worker_load_tasks = [None for _ in range(n)]
         self.settings = settings
         self.config_client = config_client
         self.lease_client = lease_client
@@ -991,10 +996,10 @@ class MultiCardService:
             await asyncio.sleep(1.0)
         return False
 
-    async def _start_container(self, card: CardState) -> bool:
-        """确保该卡所有模型容器已运行（停机后首次接活时 docker start）。"""
-        workers = card.spec.worker_specs()
-        containers = self._worker_containers(card)
+    async def _start_container(self, card: CardState, worker: WorkerSpec | None = None) -> bool:
+        """确保指定模型容器（默认全部）已运行（停机后首次接活时 docker start）。"""
+        workers = (worker,) if worker is not None else (card.spec.worker_specs()[0],)
+        containers = [w.container for w in workers if w.container]
         if not containers:
             return True
         timeout = max(1.0, float(self.settings.full_release_timeout_s))
@@ -1230,26 +1235,169 @@ class MultiCardService:
             if card.busy == 0:
                 self._touch_active(card)
 
-    async def acquire_worker(self, card: CardState) -> int:
-        """为一次卡内请求选择负载最小的模型实例并登记在途数。"""
+    def _ensure_worker_lists(self, card: CardState) -> None:
+        n = len(card.spec.worker_specs())
+        if len(card.worker_inflight) != n:
+            card.worker_inflight = [0 for _ in range(n)]
+        if len(card.worker_loaded) != n:
+            card.worker_loaded = [False for _ in range(n)]
+        if len(card.worker_load_tasks) != n:
+            card.worker_load_tasks = [None for _ in range(n)]
+        # 兼容旧状态/测试直接设置 model_state=ready/loaded_hot：默认主模型已加载
+        if n and not any(card.worker_loaded) and card.model_state in ("ready", "loaded_hot"):
+            card.worker_loaded[0] = True
+
+    def _loaded_worker_specs(self, card: CardState) -> list[WorkerSpec]:
+        specs = card.spec.worker_specs()
+        self._ensure_worker_lists(card)
+        return [specs[i] for i in range(len(specs)) if card.worker_loaded[i]]
+
+    def _reset_worker_loaded_locked(self, card: CardState) -> None:
+        self._ensure_worker_lists(card)
+        n = len(card.spec.worker_specs())
+        card.worker_loaded = [False for _ in range(n)]
+        for task in card.worker_load_tasks:
+            if task is not None and not task.done():
+                task.cancel()
+        card.worker_load_tasks = [None for _ in range(n)]
+
+    def _worker_loads_locked(self, card: CardState) -> list[int]:
+        specs = card.spec.worker_specs()
+        n = len(specs)
+        loads = [0] * n
+        for tid, status in card.tasks.items():
+            if status in ACTIVE_TASK_STATUSES:
+                idx = self.task_worker.get(tid, 0)
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= n:
+                    idx = 0
+                loads[idx] += 1
+        for i in range(n):
+            loads[i] += card.worker_inflight[i]
+        return loads
+
+    async def _activate_worker(self, card: CardState, idx: int) -> bool:
+        """按需加载单个模型实例：第二模型必须等第一模型已经加载完成才启动加载。"""
+        specs = card.spec.worker_specs()
+        if idx < 0 or idx >= len(specs):
+            return False
+        worker = specs[idx]
+        try:
+            async with self._lock:
+                self._ensure_worker_lists(card)
+                if idx > 0 and not card.worker_loaded[0]:
+                    return False
+                if card.model_state not in ("ready", "loaded_hot"):
+                    return False
+            if worker.container:
+                if not await self._start_container(card, worker=worker):
+                    raise RuntimeError("container_start_failed")
+            await self.control_client.load(worker)
+            async with self._lock:
+                if card.model_state not in ("ready", "loaded_hot"):
+                    # 卡已被清理（极端并发）：卸载刚加载的实例
+                    cleanup = True
+                else:
+                    cleanup = False
+                    self._ensure_worker_lists(card)
+                    card.worker_loaded[idx] = True
+                    card.last_error = None
+            if cleanup:
+                try:
+                    await asyncio.wait_for(self.control_client.unload(worker), timeout=30.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
+            return True
+        except Exception as exc:  # noqa: BLE001
+            try:
+                await asyncio.wait_for(self.control_client.unload(worker), timeout=30.0)
+            except Exception:  # noqa: BLE001
+                pass
+            async with self._lock:
+                self._ensure_worker_lists(card)
+                card.worker_loaded[idx] = False
+                card.last_error = f"worker{idx}_load: {type(exc).__name__}: {exc}"
+            return False
+
+    async def ensure_worker_loaded(self, card: CardState, idx: int) -> bool:
+        """确保指定模型实例已加载；同一实例并发触发只执行一次加载任务。"""
+        specs = card.spec.worker_specs()
+        if idx < 0 or idx >= len(specs):
+            return False
         async with self._lock:
-            specs = card.spec.worker_specs()
-            n = len(specs)
-            if not card.worker_inflight or len(card.worker_inflight) != n:
-                card.worker_inflight = [0 for _ in specs]
+            self._ensure_worker_lists(card)
+            if card.worker_loaded[idx]:
+                return True
+            if idx > 0 and not card.worker_loaded[0]:
+                return False
+            if card.model_state not in ("ready", "loaded_hot"):
+                return False
+            task = card.worker_load_tasks[idx]
+            if task is None or task.done():
+                task = asyncio.create_task(
+                    self._activate_worker(card, idx),
+                    name=f"mineru-ctrl-worker-{card.spec.gpu}-{idx}",
+                )
+                card.worker_load_tasks[idx] = task
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            if card.worker_load_tasks[idx] is done_task:
+                card.worker_load_tasks[idx] = None
+
+        task.add_done_callback(_cleanup)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        async with self._lock:
+            self._ensure_worker_lists(card)
+            return bool(card.worker_loaded[idx])
+
+    async def acquire_worker(self, card: CardState) -> int:
+        """选择已加载实例；已加载实例满载时才按需加载下一个模型实例。"""
+        specs = card.spec.worker_specs()
+        n = len(specs)
+        need_load_idx = None
+        async with self._lock:
+            self._ensure_worker_lists(card)
             if n <= 1:
+                if n == 1 and not card.worker_loaded[0] and card.model_state in ("ready", "loaded_hot"):
+                    # 单实例兼容路径：未标记 loaded 时视为已加载
+                    card.worker_loaded[0] = True
                 card.worker_inflight[0] += 1
                 return 0
-            active = [0] * n
-            for tid, status in card.tasks.items():
-                if status in ACTIVE_TASK_STATUSES:
-                    idx = self.task_worker.get(tid, 0)
-                    if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= n:
-                        idx = 0
-                    active[idx] += 1
-            idx = min(range(n), key=lambda i: (active[i] + card.worker_inflight[i], i))
-            card.worker_inflight[idx] += 1
-            return idx
+            loads = self._worker_loads_locked(card)
+            caps = [max(1, int(w.concurrency)) for w in specs]
+            # 1) 已加载且有空闲并发：优先使用已加载模型
+            candidates = [i for i in range(n) if card.worker_loaded[i] and loads[i] < caps[i]]
+            if candidates:
+                idx = min(candidates, key=lambda i: (loads[i], i))
+                card.worker_inflight[idx] += 1
+                return idx
+            # 2) 已加载模型都满了：选一个未加载模型并按需加载（第3个并发触发第二模型）
+            unloaded = [i for i in range(n) if not card.worker_loaded[i] and loads[i] < caps[i]]
+            if unloaded:
+                idx = min(unloaded, key=lambda i: (loads[i], i))
+                card.worker_inflight[idx] += 1
+                need_load_idx = idx
+            else:
+                # 全部模型都满载（或正在加载中已占满）：交给负载最小的已加载实例排队
+                loaded = [i for i in range(n) if card.worker_loaded[i]]
+                pool = loaded or list(range(n))
+                idx = min(pool, key=lambda i: (loads[i], i))
+                card.worker_inflight[idx] += 1
+                return idx
+        if need_load_idx is not None:
+            ok = await self.ensure_worker_loaded(card, need_load_idx)
+            if not ok:
+                async with self._lock:
+                    self._ensure_worker_lists(card)
+                    card.worker_inflight[need_load_idx] = max(0, card.worker_inflight[need_load_idx] - 1)
+                raise ServiceError("worker_load_failed", 503)
+            return need_load_idx
+        return idx
 
     async def release_worker_inflight(self, gpu: int, worker: int) -> None:
         async with self._lock:
@@ -1330,6 +1478,7 @@ class MultiCardService:
                 if released:
                     card.lease_lost_pending = False
                 card.model_state = "idle"
+                self._reset_worker_loaded_locked(card)
                 card.next_try_at = now + self.settings.retry_backoff_s
                 card.release_retry_at = now + max(1.0, self.settings.retry_backoff_s)
                 card.last_error = message if released else f"{message}; lease_release_failed"
@@ -1380,8 +1529,19 @@ class MultiCardService:
                         pass
                     return
                 if hot:
-                    # 同域热复用：容器/模型健康且目标卡无其它残留进程时直接复用，跳过 cleaner/start/load
-                    if await self._warm_engine_ready(card, retries=3) and await self._warm_foreign_clear(card):
+                    # 同域热复用：只校验此前已加载的模型实例（未加载的第二模型保持按需）
+                    async with self._lock:
+                        self._ensure_worker_lists(card)
+                        if not any(card.worker_loaded) and card.spec.worker_specs():
+                            # 兼容旧状态：warm 主模型至少是待校验候选，后续 health 校验失败会冷加载
+                            card.worker_loaded[0] = True
+                        loaded_specs = self._loaded_worker_specs(card)
+                        first_loaded = bool(card.worker_loaded and card.worker_loaded[0])
+                    if (
+                        first_loaded and loaded_specs
+                        and await self._warm_engine_ready(card, retries=3, workers=loaded_specs)
+                        and await self._warm_foreign_clear(card)
+                    ):
                         async with self._lock:
                             card.model_state = "ready"
                             card.release_retry_at = 0.0
@@ -1398,6 +1558,8 @@ class MultiCardService:
                         await self._fail_activation(card, acquired, f"warm_cleanup: {err}")
                         acquired = None
                         return
+                    async with self._lock:
+                        self._reset_worker_loaded_locked(card)
                     # 完整卸载已完成：后续失败回落 idle，不再回到虚假 loaded_hot
                     fallback_state = "idle"
                 if self.cleaner is not None and self.settings.cleanup_enabled:
@@ -1412,17 +1574,21 @@ class MultiCardService:
                             if released:
                                 card.lease_lost_pending = False
                             card.model_state = fallback_state if released else "error"
+                            if released:
+                                self._reset_worker_loaded_locked(card)
                             card.next_try_at = self._clock() + max(2.0, self.settings.retry_backoff_s)
                             card.last_error = f"cleanup: {clean.error}"
                         acquired = None
                         return
+                workers = card.spec.worker_specs()
+                primary = workers[0]
+                # 冷加载/首次激活只加载第一个模型；第二个模型等第3个并发按需加载（且等第一个加载完成）
                 if not await self._start_container(card):
                     await self._fail_activation(card, acquired, "container_start_failed")
                     acquired = None
                     return
                 try:
-                    for worker in card.spec.worker_specs():
-                        await self.control_client.load(worker)
+                    await self.control_client.load(primary)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1430,6 +1596,8 @@ class MultiCardService:
                     acquired = None
                     return
                 async with self._lock:
+                    self._ensure_worker_lists(card)
+                    card.worker_loaded = [i == 0 for i in range(len(workers))]
                     card.model_state = "ready"
                     self._mark_work_active(card)
                     card.last_error = None
@@ -1506,6 +1674,7 @@ class MultiCardService:
                     if released:
                         card.lease = None
                         card.lease_lost_pending = False
+                        self._reset_worker_loaded_locked(card)
                         self._clear_yield_locked(card)
                         card.last_error = None
                     else:
@@ -1520,12 +1689,16 @@ class MultiCardService:
                     card.last_error = "cancelled"
             raise
 
-    async def _warm_engine_ready(self, card: CardState, retries: int = 1) -> bool:
-        """warm 复用/存活判断：该卡所有模型实例均 loaded 才视为健康。"""
+    async def _warm_engine_ready(self, card: CardState, retries: int = 1,
+                                 workers: list[WorkerSpec] | tuple[WorkerSpec, ...] | None = None) -> bool:
+        """warm 复用/存活判断：指定模型实例（默认全部）均 loaded 才视为健康。"""
         attempts = max(1, int(retries))
+        target_workers = list(workers) if workers is not None else list(card.spec.worker_specs())
+        if not target_workers:
+            return False
         for i in range(attempts):
             all_loaded = True
-            for worker in card.spec.worker_specs():
+            for worker in target_workers:
                 try:
                     health = await self.control_client.health(worker)
                 except Exception:  # noqa: BLE001
@@ -1640,6 +1813,7 @@ class MultiCardService:
                     card.lease = None if released else lease
                     if released:
                         card.lease_lost_pending = False
+                        self._reset_worker_loaded_locked(card)
                         self._clear_yield_locked(card)
                     card.next_try_at = 0.0
                     card.last_error = None if released else "lease_release_failed"
@@ -1723,6 +1897,7 @@ class MultiCardService:
                     card.lease = None if released else lease
                     if released:
                         card.lease_lost_pending = False
+                    self._reset_worker_loaded_locked(card)
                     card.last_error = None if released else "lease_release_failed"
                     if not released:
                         card.release_retry_at = self._clock() + max(1.0, self.settings.retry_backoff_s)
@@ -1764,6 +1939,7 @@ class MultiCardService:
                 async with self._lock:
                     card.lease = None
                     card.lease_lost_pending = False
+                    self._reset_worker_loaded_locked(card)
                     if ok:
                         card.model_state = "idle"
                         card.last_error = "lease_lost"
@@ -1807,6 +1983,7 @@ class MultiCardService:
                 async with self._lock:
                     card.lease = None if released else lease
                     card.model_state = "idle"
+                    self._reset_worker_loaded_locked(card)
                     card.next_try_at = 0.0
                     if released:
                         card.last_error = None
@@ -2078,7 +2255,10 @@ class MultiCardService:
                 return
             if now >= card.warm_check_at:
                 card.warm_check_at = now + 5.0
-                if not await self._warm_engine_ready(card, retries=3):
+                loaded_specs = self._loaded_worker_specs(card)
+                if not loaded_specs or not await self._warm_engine_ready(
+                    card, retries=3, workers=loaded_specs
+                ):
                     # warm 容器被外部停止/损坏：完整清理并回 idle，避免虚假 warm
                     await self._unload_model_only(card, force=True)
                     return

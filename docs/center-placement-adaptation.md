@@ -30,6 +30,7 @@ MINERU_CTRL_FULL_VRAM_RELEASE=1
   v1.2.85 收尾：placement 准入与 `pending_adopts` 登记在调度锁内原子完成；adopt 返回与等待循环复查 `lease_lost_pending`（期间丢失则拒绝并归还新租约）；`pending_adopts` 持续到 placement 真正拿到名额；`loaded_hot` 上仍有租约时只串行重试带 `release_retry_at` 的遗留退租，不误释放新 adopt 租约；健康/存活检查 3 次短重试；热复用不健康卸载成功后回退 `idle`；`_container_running` 取消时也回收子进程；cleaner 域取 `settings.domain`。
   v1.2.91：`/control/health`（以及 `/health`/`/status`）返回 `scoped_unload: true`，供 Aster 0.40.32+ 跨卡能力预检自动选择 scoped `/control/unload {"gpus":[...]}`；响应仍为 `{"ok":true,"cards":[...]}`，409 busy 不变。
   上线：代码部署后与 Aster `IMAGEHUB_GPU_WARM_RELEASE` 同窗口写入上述 env 并重启控制器；验证同域 15s lease 清空但容器/显存保留、下次请求容器 PID 不变且耗时明显下降；跨域 IMG/TTS/ASR 触发 Aster prepare 调 `/control/unload` 清目标卡。回滚：同窗口改 `AUTO_UNLOAD=1`、`AUTO_RELEASE_LEASE=0` 重启，恢复 15s 空闲卸载+完整释放。
+- 多模型按需加载（v1.2.98）：每卡 2 个模型实例（每实例 2 并发、总容量 4）；冷启动/前 2 并发只加载主实例 A，第 3 个并发（A 满载）才加载 B，且必须等 A 加载完成后串行加载；同实例并发触发共享一次加载；热复用只校验已加载实例；全量卸载清理全部实例并重置状态。
 - 多模型实例（v1.2.97）：`cards.json` 每卡支持 `workers[]` 多实例（每实例 `concurrency:2`，2 实例合成 4 并发）；心跳 `workers` 按容量之和上报，placement 头按卡容量校验；`/control/load|unload|health` 和容器 start/stop/restart/显存确认覆盖全部实例；上传按最闲实例负载均衡，任务详情/下载/输出按 `task_worker` 回原实例并持久化。生产 70/71 已部署每 GPU 2 个容器（24G/4CPU），Aster 中心 OCR/mineru `workers_map`/`workers` 需同步为 4。
 - 切换配置：
 ```dotenv

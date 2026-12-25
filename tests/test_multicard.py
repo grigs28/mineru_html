@@ -2245,6 +2245,7 @@ def test_hot_reuse_cleans_foreign_processes_on_target_gpu():
         card = service.cards[0]
         card.model_state = "loaded_hot"
         card.lease = None
+        card.worker_loaded = [True]
         control.loaded.add(0)
         card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_foreign"))
         assert cleaner.calls == [0]
@@ -2353,32 +2354,50 @@ def test_multi_worker_capacity_heartbeat_placement_and_tasks(monkeypatch, tmp_pa
             parse_placement_headers(headers, domain="OCR", expected_model="mineru",
                                     known_gpus={0}, allowed_gpus=(0,), workers={0: 2}, mem_budget_mb=0)
 
-        # 激活冷加载：两个模型实例都要 /control/load
+        # 冷激活：前 2 并发只加载第一个模型（A）；第二个模型不启动
         card = await service.acquire_for_work()
         assert card.model_state == "ready"
-        assert sorted(control.loads) == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
-        assert await service._warm_engine_ready(card) is True
+        assert control.loads == ["http://127.0.0.1:27861"]
+        service._ensure_worker_lists(card)
+        assert card.worker_loaded == [True, False]
+        # 前两个并发请求都选 A
+        idx1 = await service.acquire_worker(card)
+        idx2 = await service.acquire_worker(card)
+        assert (idx1, idx2) == (0, 0)
+        # 第 3 个并发（A 的 2 并发已满）才加载 B；A 已在加载完成后才加载 B
+        idx3 = await service.acquire_worker(card)
+        assert idx3 == 1
+        assert control.loads == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
+        assert card.worker_loaded == [True, True]
+        for idx in (0, 0, 1):
+            await service.release_worker_inflight(0, idx)
+        loaded_specs = service._loaded_worker_specs(card)
+        assert await service._warm_engine_ready(card, workers=loaded_specs) is True
         control.loaded.discard("http://127.0.0.1:27871")
-        assert await service._warm_engine_ready(card) is False
+        assert await service._warm_engine_ready(card, workers=loaded_specs) is False
 
         # 任务归属 worker：登记/负载均衡/持久记录/输出目录按 worker 区分
         await service.register_tasks(0, ["t_a", "t_b"], worker=0)
-        await service.register_tasks(0, ["t_b"], worker=1)
-        assert service.task_worker["t_a"] == 0 and service.task_worker["t_b"] == 1
-        idx = await service.acquire_worker(card)
-        assert idx == 0  # 两个 worker 当前 active 都为0，等负载下取 0
-        await service.release_worker_inflight(0, idx)
+        assert service.task_worker["t_a"] == 0 and service.task_worker["t_b"] == 0
+        await service.register_tasks(0, ["t_c"], worker=1)
+        assert service.task_worker["t_c"] == 1
+        # B 加载后：按负载分配（A 1 个任务、B 空闲 -> 选 B；A 满载 2 -> 仍选 B）
         card.tasks["t_a"] = "processing"
         card.tasks["t_b"] = "completed"
+        card.tasks["t_c"] = "completed"
+        idx = await service.acquire_worker(card)
+        assert idx == 1
+        await service.release_worker_inflight(0, idx)
+        card.tasks["t_b"] = "processing"  # A 满载 2
         idx2 = await service.acquire_worker(card)
         assert idx2 == 1
         await service.release_worker_inflight(0, idx2)
         service.task_records["t_a"]["task"]["result_path"] = "./output/top_a/vlm"
-        service.task_records["t_b"]["task"]["result_path"] = "./output/top_b/vlm"
+        service.task_records["t_c"]["task"]["result_path"] = "./output/top_b/vlm"
         assert service.task_top_dir("t_a") == (out_a / "top_a").resolve()
-        assert service.task_top_dir("t_b") == (out_b / "top_b").resolve()
+        assert service.task_top_dir("t_c") == (out_b / "top_b").resolve()
         assert service.task_output_root("t_a") == out_a.resolve()
-        assert service.task_output_root("t_b") == out_b.resolve()
+        assert service.task_output_root("t_c") == out_b.resolve()
 
         # 卸载遍历两个实例（重新标记双实例 loaded）
         control.loaded.update({"http://127.0.0.1:27861", "http://127.0.0.1:27871"})
@@ -2407,16 +2426,22 @@ def test_proxy_multi_worker_upload_and_task_routing(monkeypatch):
             seen.append((request.url.port, request.url.path))
             path = request.url.path
             port = request.url.port
+            upload_counter = handler.upload_counter
             if path == "/api/upload_with_progress":
-                tid = "t_w0" if port == 27860 else "t_w1"
+                if port == 27860:
+                    upload_counter["w0"] += 1
+                    tid = f"t_w0_{upload_counter['w0']}"
+                else:
+                    upload_counter["w1"] += 1
+                    tid = f"t_w1_{upload_counter['w1']}"
                 return httpx.Response(200, json={"task_ids": [tid]})
-            if path in ("/api/task/t_w0", "/api/task/t_w1"):
+            if path.startswith("/api/task/"):
                 tid = path.rsplit("/", 1)[-1]
                 return httpx.Response(200, json={"task_id": tid, "status": "completed"})
             if path == "/api/tasks":
-                tid = "t_w0" if port == 27860 else "t_w1"
-                return httpx.Response(200, json=[{"task_id": tid, "status": "processing"}])
+                return httpx.Response(200, json=[])
             return httpx.Response(404, json={"error": "not found"})
+        handler.upload_counter = {"w0": 0, "w1": 0}
 
         proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         app = create_app(service, settings, proxy_client=proxy_client)
@@ -2425,19 +2450,22 @@ def test_proxy_multi_worker_upload_and_task_routing(monkeypatch):
             try:
                 r = await client.post("/api/upload_with_progress", content=b"x",
                                       headers={"content-type": "multipart/form-data; boundary=x"})
-                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w0"]
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w0_1"]
                 r = await client.post("/api/upload_with_progress", content=b"x",
                                       headers={"content-type": "multipart/form-data; boundary=x"})
-                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w1"]
-                assert service.task_worker["t_w0"] == 0 and service.task_worker["t_w1"] == 1
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w0_2"]
+                # 前两个请求只加载并使用 A；第 3 个请求触发按需加载 B
+                assert service.task_worker["t_w0_1"] == 0 and service.task_worker["t_w0_2"] == 0
+                assert [x for x in control.loads if x.endswith("27861")] == ["http://127.0.0.1:27861"]
+                assert [x for x in control.loads if x.endswith("27871")] == []
+                r = await client.post("/api/upload_with_progress", content=b"x",
+                                      headers={"content-type": "multipart/form-data; boundary=x"})
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w1_1"]
+                assert service.task_worker["t_w1_1"] == 1
+                assert control.loads == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
 
-                r = await client.get("/api/task/t_w1")
-                assert r.status_code == 200 and seen[-1] == (27870, "/api/task/t_w1")
-                r = await client.get("/api/tasks")
-                assert r.status_code == 200
-                assert sorted(t["task_id"] for t in r.json()) == ["t_w0", "t_w1"]
-                # 任务映射指向正确模型实例
-                assert service.task_worker["t_w0"] == 0 and service.task_worker["t_w1"] == 1
+                r = await client.get("/api/task/t_w1_1")
+                assert r.status_code == 200 and seen[-1] == (27870, "/api/task/t_w1_1")
             finally:
                 await proxy_client.aclose()
 
@@ -2486,5 +2514,65 @@ def test_multi_worker_stop_container_stops_every_worker_and_confirms(monkeypatch
         stopped = [c[-1] for c in calls if c[:2] == ("docker", "stop")]
         assert stopped == ["mineru-web-0a", "mineru-web-0b"]
         assert confirmed["n"] == 1
+
+    asyncio.run(run())
+
+
+def test_multi_worker_lazy_second_load_serialized_and_warm_partial():
+    from multicard.service import MultiCardService
+
+    async def run():
+        class SlowControl(FakeMultiControl):
+            def __init__(self):
+                super().__init__()
+                self.b_load_calls = 0
+
+            async def load(self, spec):
+                if spec.control_url.endswith("27871"):
+                    self.b_load_calls += 1
+                    await asyncio.sleep(0.05)
+                return await super().load(spec)
+
+        spec = _multi_worker_spec(0, "", "")
+        settings = _settings(center_placement=True, workers=2, auto_unload=False,
+                             auto_release_lease=True, lease_release_grace_s=0)
+        control = SlowControl()
+        service = MultiCardService({0: spec}, settings, FakeConfig(allowed=(0,)),
+                                   FakeLeaseClient(), control, clock=lambda: 1000.0)
+        card = service.cards[0]
+
+        # 未完成第一模型加载时，不允许加载第二模型
+        card.model_state = "loading"
+        service._ensure_worker_lists(card)
+        card.worker_loaded = [False, False]
+        assert await service.ensure_worker_loaded(card, 1) is False
+        assert control.loads == []
+
+        # 冷启动/首请求只加载 A
+        card.model_state = "idle"
+        card.lease = None
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_lazy1", workers=4))
+        assert card.model_state == "ready"
+        assert control.loads == ["http://127.0.0.1:27861"]
+        assert card.worker_loaded == [True, False]
+
+        # 空闲热退租只退租保留显存；仅 A 加载时热复用不会提前加载 B
+        await service.release_inflight(0)
+        await service.release_placement_ref(0)
+        assert await service._release_lease_keep_model(card) is True
+        assert card.model_state == "loaded_hot" and card.lease is None
+        card = await service.acquire_for_placed_work(_placement_headers(0, placement_id="plc_lazy2", workers=4))
+        assert card.model_state == "ready"
+        assert control.loads == ["http://127.0.0.1:27861"]
+        assert card.worker_loaded == [True, False]
+
+        # 占满 A 的 2 并发后，有两个并发请求同时触发 B：只加载一次并都分配到 B
+        await service.register_tasks(0, ["ta1", "ta2"], worker=0)
+        results = await asyncio.gather(service.acquire_worker(card), service.acquire_worker(card))
+        assert results == [1, 1]
+        assert control.b_load_calls == 1
+        assert control.loads == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
+        assert card.worker_loaded == [True, True]
+        await service.release_inflight(0)
 
     asyncio.run(run())
