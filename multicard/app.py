@@ -637,13 +637,20 @@ def create_app(service: MultiCardService, settings: Settings, proxy_client: http
                     return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status_code)
 
             worker_idx = None
+            cleanup_task = None
 
             async def _cleanup():
-                await service.release_inflight(card.spec.gpu)
-                if worker_idx is not None:
-                    await service.release_worker_inflight(card.spec.gpu, worker_idx)
-                if placed:
-                    await service.release_placement_ref(card.spec.gpu)
+                nonlocal cleanup_task
+                if cleanup_task is None:
+                    async def _do_cleanup():
+                        await service.release_inflight(card.spec.gpu)
+                        if worker_idx is not None:
+                            await service.release_worker_inflight(card.spec.gpu, worker_idx)
+                        if placed:
+                            await service.release_placement_ref(card.spec.gpu)
+
+                    cleanup_task = asyncio.create_task(_do_cleanup())
+                await asyncio.shield(cleanup_task)
 
             try:
                 worker_idx = await service.acquire_worker(card)

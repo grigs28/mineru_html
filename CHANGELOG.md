@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.2.100] - 2026-12-25
+
+### 🛡️ 懒加载取消清理与加载中保护（安全审查修复）
+- `acquire_worker` 在等待第二模型按需加载期间被取消（CancelledError）或异常时，对称回收已预占的 `worker_inflight`，避免取消请求泄漏容量
+- 代理层 `_cleanup` 改为幂等单任务 + `asyncio.shield`，客户端断开时回收 `inflight`/`worker_inflight`/`placement_refs`，二次取消也不会跳过释放
+- 加载中保护：存在 `worker_load_tasks` 在途加载时，`_release_lease_keep_model`、`_unload_model_only`、`_unload_and_release`、`unload_all`、`_tick_card` 空闲卸载、`handle_lease_lost` 均拒绝/跳过卸载与退租，防止取消请求释放计费后并发停容器/抢卡
+- 测试：全量 **276 passed**
+
 ## [1.2.99] - 2026-12-25
 
 ### 🐛 修复双模型懒加载冷启动超时（引擎 load 175s 过短）与请求取消 inflight 泄漏

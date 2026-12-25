@@ -1252,6 +1252,9 @@ class MultiCardService:
         self._ensure_worker_lists(card)
         return [specs[i] for i in range(len(specs)) if card.worker_loaded[i]]
 
+    def _worker_load_pending_locked(self, card: CardState) -> bool:
+        return any(t is not None and not t.done() for t in card.worker_load_tasks)
+
     def _reset_worker_loaded_locked(self, card: CardState) -> None:
         self._ensure_worker_lists(card)
         n = len(card.spec.worker_specs())
@@ -1390,7 +1393,13 @@ class MultiCardService:
                 card.worker_inflight[idx] += 1
                 return idx
         if need_load_idx is not None:
-            ok = await self.ensure_worker_loaded(card, need_load_idx)
+            try:
+                ok = await self.ensure_worker_loaded(card, need_load_idx)
+            except BaseException:
+                async with self._lock:
+                    self._ensure_worker_lists(card)
+                    card.worker_inflight[need_load_idx] = max(0, card.worker_inflight[need_load_idx] - 1)
+                raise
             if not ok:
                 async with self._lock:
                     self._ensure_worker_lists(card)
@@ -1650,6 +1659,7 @@ class MultiCardService:
                         or card.placement_refs != 0
                         or self._read_block_active(card, self._clock())
                         or self._has_pending_push(card.spec.gpu)
+                        or self._worker_load_pending_locked(card)
                     ):
                         return False
                     if not force and self._clock() - card.last_active < self.settings.idle_grace_s:
@@ -1756,6 +1766,7 @@ class MultiCardService:
                     or card.pending_adopts != 0
                     or card.placement_refs != 0
                     or card.reserved_by is not None
+                    or self._worker_load_pending_locked(card)
                 ):
                     return False
                 lease = card.lease
@@ -1789,6 +1800,7 @@ class MultiCardService:
                         or card.busy != 0
                         or self._read_block_active(card, self._clock())
                         or self._has_pending_push(card.spec.gpu)
+                        or self._worker_load_pending_locked(card)
                         or (card.model_state == "loaded_hot" and card.lease is not None)
                     ):
                         return False
@@ -1855,6 +1867,7 @@ class MultiCardService:
                 or (c.activation_task is not None and not c.activation_task.done())
                 or self._read_block_active(c, now)
                 or self._has_pending_push(c.spec.gpu)
+                or self._worker_load_pending_locked(c)
             ]
             if busy_gpus or (gpus is None and self.waiting > 0):
                 return 409, {
@@ -1923,6 +1936,7 @@ class MultiCardService:
                         or card.placement_refs != 0
                         or self._read_block_active(card, now)
                         or self._has_pending_push(card.spec.gpu)
+                        or self._worker_load_pending_locked(card)
                     ):
                         # 正在工作的卡不得卸载显存/退租；禁止新准入并置 available=false，
                         # 待工作结束后的 tick 再清理
@@ -2318,6 +2332,7 @@ class MultiCardService:
             and card.placement_refs == 0
             and not self._read_block_active(card, now)
             and not self._has_pending_push(card.spec.gpu)
+            and not self._worker_load_pending_locked(card)
         ):
             disallowed = card.spec.gpu not in set(self.config.allowed_gpus)
             if disallowed or card.yield_requested:
