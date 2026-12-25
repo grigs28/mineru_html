@@ -1,5 +1,14 @@
 # 更新日志
 
+## [1.2.97] - 2026-12-25
+
+### ✨ 每 GPU 2 个模型实例（每个 2 并发，合计 4 并发）控制器支持
+- `cards.json` 新增每卡 `workers[]` 多模型配置（`WorkerSpec`：api_url/control_url/control_token/container/host_output_dir/concurrency，默认 2）；旧单实例配置保持兼容；卡容量 = 各实例并发之和（2×2=4），heartbeat `workers` 与 placement `X-Aster-Workers` 按卡容量校验
+- 控制器控制面/生命周期遍历该卡全部实例：`/control/health` 启动对账、`/control/load` 逐个加载、`/control/unload` 全部卸载、容器 start/stop/restart/显存核验覆盖全部容器；Cleaner 保护全部容器；热复用要求全部实例 loaded
+- 代理层按多实例路由：上传/`file_parse` 按最闲实例负载均衡（`acquire_worker`），任务持久化 `task_worker` 归属；`/api/tasks`、`/api/file_list`、broadcast、任务详情/下载/ZIP/output raw 与宿主机输出目录按实例聚合/回原实例；`task_records` 持久化 `worker` 字段
+- 测试：新增多 worker 配置/容量/placement 校验、双实例激活/健康/任务归属/输出目录/停止/代理路由测试，全量 **274 passed**
+- 生产部署：70（GPU0/1 各 2 个容器：`mineru-web-0/0b`、`mineru-web-1/1b`；端口 27860-27867；输出 `/opt/mineru/web_mineru-*`）、71（`mineru-web/mineru-web-b`；端口 7860/5557、7864/7865），每容器 24G 内存/4 CPU；Aster 中心 OCR/mineru `workers_map`/`workers` 调为 4
+
 ## [1.2.96] - 2026-12-25
 
 ### ⚙️ MinerU 容器内存上限 16G → 24G

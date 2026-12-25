@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from .config import CardSpec, Settings
+from .config import CardSpec, Settings, WorkerSpec
 from .lease import AdoptError, Lease, LeaseClient, LeaseError, LeaseLost
 from .placement import PlacementRejected, PlacementRequest, make_group_id, parse_placement_headers
 
@@ -53,6 +53,7 @@ class CardState:
     tick_task: asyncio.Task | None = None
     reserved_by: object | None = None
     placement_refs: int = 0
+    worker_inflight: list[int] = field(default_factory=list)  # 每模型实例在途请求（负载均衡）
     read_refs: int = 0  # 在途只读请求（任务详情/结果/ZIP 下载），期间不触发空闲卸载
     read_hold_started: float = 0.0  # 首个只读请求开始时间，用于限制最长推迟卸载时间
     yield_requested: bool = False
@@ -181,6 +182,8 @@ class MultiCardService:
         clock=time.time,
     ) -> None:
         self.cards: dict[int, CardState] = {gpu: CardState(spec=spec) for gpu, spec in sorted(cards.items())}
+        for card in self.cards.values():
+            card.worker_inflight = [0 for _ in card.spec.worker_specs()]
         self.settings = settings
         self.config_client = config_client
         self.lease_client = lease_client
@@ -191,6 +194,7 @@ class MultiCardService:
         self._shutdown = asyncio.Event()
         self.config = config_client.last
         self.task_map: dict[str, int] = {}
+        self.task_worker: dict[str, int] = {}  # task_id -> 所属模型实例下标（同卡多引擎）
         self.waiting = 0
         self._wait_seq = 0
         self._waiter_since: dict[int, float] = {}
@@ -245,13 +249,18 @@ class MultiCardService:
                     continue
                 if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu not in self.cards:
                     continue
-                loaded = {"task": dict(task), "gpu": gpu,
+                raw_worker = rec.get("worker", 0)
+                worker = raw_worker if isinstance(raw_worker, int) and not isinstance(raw_worker, bool) else 0
+                if worker < 0 or worker >= len(self.cards[gpu].spec.worker_specs()):
+                    worker = 0
+                loaded = {"task": dict(task), "gpu": gpu, "worker": worker,
                           "updated_at": float(rec.get("updated_at") or 0)}
                 for extra in ("pushed", "push_state", "pushed_at"):
                     if extra in rec:
                         loaded[extra] = rec[extra]
                 self.task_records[tid] = loaded
                 self.task_map[tid] = gpu
+                self.task_worker[tid] = worker
         for attr, key in (
             ("task_objects", "task_objects"),
             ("_task_object_urls", "task_object_urls"),
@@ -323,35 +332,58 @@ class MultiCardService:
             return ""
         return top
 
-    def task_top_dir(self, tid: str) -> Path | None:
+    def worker_specs(self, card: CardState | None = None, gpu: int | None = None) -> tuple[WorkerSpec, ...]:
+        if card is None:
+            card = self.cards.get(gpu) if gpu is not None else None
+        return card.spec.worker_specs() if card is not None else ()
+
+    def card_capacity(self, card: CardState) -> int:
+        return card.spec.capacity(self.settings.workers)
+
+    def _ordered_output_dirs(self, tid: str) -> list[Path]:
         rec = self.task_records.get(tid)
         if not isinstance(rec, dict):
-            return None
+            return []
         card = self.cards.get(rec.get("gpu"))
-        if card is None or not card.spec.host_output_dir:
-            return None
+        if card is None:
+            return []
+        specs = card.spec.worker_specs()
+        idx = self.task_worker.get(tid, rec.get("worker", 0))
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(specs):
+            idx = 0
+        ordered = ([specs[idx]] if specs else []) + [sp for i, sp in enumerate(specs) if i != idx]
+        roots: list[Path] = []
+        for sp in ordered:
+            if not sp.host_output_dir:
+                continue
+            try:
+                roots.append(Path(sp.host_output_dir).resolve())
+            except OSError:
+                continue
+        return roots
+
+    def task_top_dir(self, tid: str) -> Path | None:
         top = self._task_top_rel(tid)
         if not top:
             return None
-        try:
-            root = Path(card.spec.host_output_dir).resolve()
-            target = (root / top).resolve()
-            target.relative_to(root)
-        except (OSError, ValueError):
-            return None
-        return target if target.exists() else None
+        for root in self._ordered_output_dirs(tid):
+            try:
+                target = (root / top).resolve()
+                target.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if target.exists():
+                return target
+        return None
 
     def task_output_root(self, tid: str) -> Path | None:
-        rec = self.task_records.get(tid)
-        if not isinstance(rec, dict):
+        roots = self._ordered_output_dirs(tid)
+        if not roots:
             return None
-        card = self.cards.get(rec.get("gpu"))
-        if card is None or not card.spec.host_output_dir:
-            return None
-        try:
-            return Path(card.spec.host_output_dir).resolve()
-        except OSError:
-            return None
+        for root in roots:
+            if root.exists():
+                return root
+        return roots[0]
 
     def output_top_known(self, top: str) -> bool:
         if not top:
@@ -620,10 +652,14 @@ class MultiCardService:
                 break
             self.task_records.pop(victim, None)
             self.task_map.pop(victim, None)
+            self.task_worker.pop(victim, None)
             self._forget_task_objects(victim)
             self._state_dirty = True
 
     # ── 生命周期 ────────────────────────────────────────────────
+    def _worker_containers(self, card: CardState) -> list[str]:
+        return [w.container for w in card.spec.worker_specs() if w.container]
+
     async def _container_running(self, container: str) -> bool | None:
         if not container:
             return None
@@ -664,20 +700,24 @@ class MultiCardService:
         # 启动对账：上次控制器异常退出可能残留已加载/加载中模型；
         # 先标记为 error 阻断调度，由 tick 确认卸载成功后再放回 idle。
         for card in self.cards.values():
-            try:
-                health = await self.control_client.health(card.spec)
-            except Exception:
-                # 控制面不可达但容器仍在跑（可能是上次遗留的 warm 容器）：置 error 由 tick 清理
-                if card.spec.container and await self._container_running(card.spec.container) is True:
-                    card.model_state = "error"
-                    card.next_try_at = 0.0
-                    card.last_error = "startup_cleanup: control_unreachable"
-                continue
-            state = str(health.get("state") or "")
-            if health.get("model_loaded") or (state and state != "unloaded"):
+            startup_error = None
+            for worker in card.spec.worker_specs():
+                try:
+                    health = await self.control_client.health(worker)
+                except Exception:
+                    # 控制面不可达但容器仍在跑（可能是上次遗留的 warm 容器）：置 error 由 tick 清理
+                    if worker.container and await self._container_running(worker.container) is True:
+                        startup_error = "startup_cleanup: control_unreachable"
+                        break
+                    continue
+                state = str(health.get("state") or "")
+                if health.get("model_loaded") or (state and state != "unloaded"):
+                    startup_error = f"startup_cleanup: state={state or 'unknown'}"
+                    break
+            if startup_error:
                 card.model_state = "error"
                 card.next_try_at = 0.0
-                card.last_error = f"startup_cleanup: state={state or 'unknown'}"
+                card.last_error = startup_error
         self._bg_tasks = [
             asyncio.create_task(self._config_loop(), name="mineru-ctrl-config"),
             asyncio.create_task(self._poll_loop(), name="mineru-ctrl-tasks"),
@@ -739,75 +779,83 @@ class MultiCardService:
                         card.last_error = "lease_release_failed"
 
     async def _unload_model(self, card: CardState, timeout: float) -> tuple[bool, str | None]:
-        try:
-            health = await self.control_client.health(card.spec)
-        except Exception as exc:  # noqa: BLE001
-            return False, f"health: {type(exc).__name__}"
-        if health.get("state") == "unloaded" and not health.get("model_loaded"):
-            return True, None
-        if not health.get("model_loaded") and not health.get("state"):
-            return True, None
-        try:
-            await asyncio.wait_for(self.control_client.unload(card.spec), timeout=timeout)
-            return True, None
-        except Exception as exc:  # noqa: BLE001
-            return False, f"unload: {type(exc).__name__}: {exc}"
+        errors: list[str] = []
+        for worker in card.spec.worker_specs():
+            try:
+                health = await self.control_client.health(worker)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"health: {type(exc).__name__}")
+                continue
+            if health.get("state") == "unloaded" and not health.get("model_loaded"):
+                continue
+            if not health.get("model_loaded") and not health.get("state"):
+                continue
+            try:
+                await asyncio.wait_for(self.control_client.unload(worker), timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"unload: {type(exc).__name__}: {exc}")
+        if errors:
+            return False, "; ".join(errors)
+        return True, None
 
     async def _restart_container(self, card: CardState) -> bool:
-        """docker restart 该卡容器并等到控制面就绪且模型未加载。
-
-        用于：① 卸载后清除主进程残留 CUDA 上下文（全部释放显存）；
-        ② 控制面卸载失败时的强制兜底。
-        """
-        container = card.spec.container
-        if not container:
+        """docker restart 该卡全部模型容器并等到控制面就绪且模型未加载。"""
+        containers = self._worker_containers(card)
+        if not containers:
             return False
         timeout = max(1.0, float(self.settings.full_release_timeout_s))
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "restart", "--", container,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
-        except asyncio.TimeoutError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            return False
-        except Exception:  # noqa: BLE001
-            return False
-        if rc != 0:
-            return False
+        for container in containers:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "docker", "restart", "--", container,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            except asyncio.TimeoutError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return False
+            except Exception:  # noqa: BLE001
+                return False
+            if rc != 0:
+                return False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                health = await self.control_client.health(card.spec)
-                state = str(health.get("state") or "")
-                mem = health.get("gpu_mem_mb")
-                mem_ok = mem is None or (
-                    isinstance(mem, (int, float)) and not isinstance(mem, bool) and mem <= 0
-                )
-                if (
-                    health.get("ok") is True
-                    and health.get("model_loaded") is False
-                    and state == "unloaded"
-                    and mem_ok
-                ):
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
+            all_ready = True
+            for worker in card.spec.worker_specs():
+                try:
+                    health = await self.control_client.health(worker)
+                    state = str(health.get("state") or "")
+                    mem = health.get("gpu_mem_mb")
+                    mem_ok = mem is None or (
+                        isinstance(mem, (int, float)) and not isinstance(mem, bool) and mem <= 0
+                    )
+                    ok = (
+                        health.get("ok") is True
+                        and health.get("model_loaded") is False
+                        and state == "unloaded"
+                        and mem_ok
+                    )
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if not ok:
+                    all_ready = False
+                    break
+            if all_ready:
+                return True
             await asyncio.sleep(1.0)
         return False
 
@@ -863,21 +911,21 @@ class MultiCardService:
         return cid
 
     async def _confirm_vram_released(self, card: CardState) -> bool:
-        """确认该卡容器已停止且 nvidia-smi 计算进程中不再有属于它的进程（显存全部释放）。
-
-        查询失败按未确认处理（fail-closed），不清空租约。
-        """
-        container = card.spec.container
-        if not container:
+        """确认该卡全部模型容器已停止且 nvidia-smi 计算进程中不再有属于它们的进程。"""
+        containers = self._worker_containers(card)
+        if not containers:
             return True
-        cid = await self._container_id(container)
-        if not cid:
-            return False
-        res = await self._exec_capture(
-            ["docker", "inspect", "--format", "{{.State.Running}}", "--", container], timeout=10.0
-        )
-        if res is None or res[0] != 0 or res[1].strip().lower() != "false":
-            return False
+        cids: list[str] = []
+        for container in containers:
+            cid = await self._container_id(container)
+            if not cid:
+                return False
+            res = await self._exec_capture(
+                ["docker", "inspect", "--format", "{{.State.Running}}", "--", container], timeout=10.0
+            )
+            if res is None or res[0] != 0 or res[1].strip().lower() != "false":
+                return False
+            cids.append(cid.lower())
         apps = await self._exec_capture(
             ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
             timeout=10.0,
@@ -890,50 +938,52 @@ class MultiCardService:
                 continue
             parts = [x.strip() for x in line.split(",")]
             if len(parts) < 2 or not re.fullmatch(r"[0-9]+", parts[0]):
-                # 无法解析/归属的 GPU 进程：fail-closed，不视为已释放
                 return False
             cgroup = self._proc_cgroup(int(parts[0]))
             if cgroup is None:
-                # 进程可能刚退出或 cgroup 不可读：本轮未确认，调用方稍后重试
                 return False
-            if cid in cgroup.lower():
+            low = cgroup.lower()
+            if any(cid in low for cid in cids):
                 return False
         return True
 
     async def _stop_container(self, card: CardState) -> bool:
-        """docker stop 卡容器并确认显存已彻底释放（进程全部退出且 GPU 上无其进程）。"""
-        container = card.spec.container
-        if not container:
+        """docker stop 该卡全部模型容器并确认显存已彻底释放。"""
+        containers = self._worker_containers(card)
+        if not containers:
             return False
         timeout = max(1.0, float(self.settings.full_release_timeout_s))
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "stop", "-t", "10", "--", container,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
-        except asyncio.TimeoutError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            return False
-        except Exception:  # noqa: BLE001
-            return False
-        if rc != 0:
-            return False
-        # 显存确认：未确认前不返回成功（调用方因此不会释放租约）
+        for container in containers:
+            # 已经停止的容器跳过 docker stop，避免把“未运行”当失败
+            if await self._container_running(container) is False:
+                continue
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "docker", "stop", "-t", "10", "--", container,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            except asyncio.TimeoutError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return False
+            except Exception:  # noqa: BLE001
+                return False
+            if rc != 0:
+                return False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if await self._confirm_vram_released(card):
@@ -942,58 +992,75 @@ class MultiCardService:
         return False
 
     async def _start_container(self, card: CardState) -> bool:
-        """确保卡容器已运行（停机后首次接活时 docker start；已运行/loaded_hot 直接复用）。"""
-        container = card.spec.container
-        if not container:
+        """确保该卡所有模型容器已运行（停机后首次接活时 docker start）。"""
+        workers = card.spec.worker_specs()
+        containers = self._worker_containers(card)
+        if not containers:
             return True
-        # 控制面已健康（容器在跑，含 loaded_hot 已加载模型）时无需 docker start
-        try:
-            health = await self.control_client.health(card.spec)
-            if health.get("ok") is True:
-                return True
-        except Exception:  # noqa: BLE001
-            pass
         timeout = max(1.0, float(self.settings.full_release_timeout_s))
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "start", "--", container,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
-        except asyncio.TimeoutError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            return False
-        except Exception:  # noqa: BLE001
-            return False
-        if rc != 0:
-            return False
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        healthy_workers: set[int] = set()
+        need_start: list[tuple[int, WorkerSpec]] = []
+        for idx, worker in enumerate(workers):
             try:
-                health = await self.control_client.health(card.spec)
-                state = str(health.get("state") or "")
-                if (
-                    health.get("ok") is True
-                    and health.get("model_loaded") is False
-                    and state == "unloaded"
-                ):
-                    return True
+                health = await self.control_client.health(worker)
+                if health.get("ok") is True:
+                    healthy_workers.add(idx)
+                    continue
             except Exception:  # noqa: BLE001
                 pass
+            if not worker.container:
+                return False
+            need_start.append((idx, worker))
+        if not need_start:
+            return True
+        for _idx, worker in need_start:
+            container = worker.container
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "docker", "start", "--", container,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            except asyncio.TimeoutError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return False
+            except Exception:  # noqa: BLE001
+                return False
+            if rc != 0:
+                return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            all_ready = True
+            for idx, worker in need_start:
+                try:
+                    health = await self.control_client.health(worker)
+                    state = str(health.get("state") or "")
+                    ok = (
+                        health.get("ok") is True
+                        and health.get("model_loaded") is False
+                        and state == "unloaded"
+                    )
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if not ok:
+                    all_ready = False
+                    break
+            if all_ready:
+                return True
             await asyncio.sleep(1.0)
         return False
 
@@ -1001,7 +1068,7 @@ class MultiCardService:
         """在模型已卸载后执行“全部释放显存”：停止该卡容器以清掉主进程 CUDA 上下文。"""
         if not self.settings.full_vram_release:
             return True, None
-        if not card.spec.container:
+        if not self._worker_containers(card):
             # 未配置容器名无法停止/重启，只能完成控制面卸载
             return True, None
         if await self._stop_container(card):
@@ -1014,7 +1081,7 @@ class MultiCardService:
         """卸载并确认显存全部释放。返回 (ok, error, container_recycled)。"""
         ok, err = await self._unload_model(card, timeout=timeout)
         recycled = False
-        if not ok and force_restart_on_fail and card.spec.container:
+        if not ok and force_restart_on_fail and self._worker_containers(card):
             if self.settings.full_vram_release:
                 # 全释放模式：直接停容器即可释放其全部显存（比 restart 更彻底）
                 if await self._stop_container(card):
@@ -1027,7 +1094,7 @@ class MultiCardService:
             ok, err = await self._full_release_after_unload(card)
             if not ok:
                 return False, err, False
-            recycled = bool(self.settings.full_vram_release and card.spec.container)
+            recycled = bool(self.settings.full_vram_release and self._worker_containers(card))
         return True, None, recycled
 
     async def refresh_config(self):
@@ -1163,23 +1230,60 @@ class MultiCardService:
             if card.busy == 0:
                 self._touch_active(card)
 
-    async def register_tasks(self, gpu: int, task_ids: list[str]) -> None:
+    async def acquire_worker(self, card: CardState) -> int:
+        """为一次卡内请求选择负载最小的模型实例并登记在途数。"""
+        async with self._lock:
+            specs = card.spec.worker_specs()
+            n = len(specs)
+            if not card.worker_inflight or len(card.worker_inflight) != n:
+                card.worker_inflight = [0 for _ in specs]
+            if n <= 1:
+                card.worker_inflight[0] += 1
+                return 0
+            active = [0] * n
+            for tid, status in card.tasks.items():
+                if status in ACTIVE_TASK_STATUSES:
+                    idx = self.task_worker.get(tid, 0)
+                    if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= n:
+                        idx = 0
+                    active[idx] += 1
+            idx = min(range(n), key=lambda i: (active[i] + card.worker_inflight[i], i))
+            card.worker_inflight[idx] += 1
+            return idx
+
+    async def release_worker_inflight(self, gpu: int, worker: int) -> None:
+        async with self._lock:
+            card = self.cards.get(gpu)
+            if not card or not (0 <= worker < len(card.worker_inflight)):
+                return
+            card.worker_inflight[worker] = max(0, card.worker_inflight[worker] - 1)
+
+    async def register_tasks(self, gpu: int, task_ids: list[str], worker: int = 0) -> None:
         async with self._lock:
             card = self.cards.get(gpu)
             if not card:
                 return
+            n = len(card.spec.worker_specs())
+            if worker < 0 or worker >= n:
+                worker = 0
             now = self._clock()
             for tid in task_ids:
                 if isinstance(tid, str) and tid:
                     self.task_map[tid] = gpu
+                    self.task_worker[tid] = worker
                     card.tasks[tid] = "pending"
                     card.task_since[tid] = now
                     if tid not in self.task_records:
                         self.task_records[tid] = {
                             "task": {"task_id": tid, "status": "pending", "result_path": None},
-                            "gpu": gpu, "updated_at": now,
+                            "gpu": gpu, "worker": worker, "updated_at": now,
                         }
                         self._state_dirty = True
+                    else:
+                        rec = self.task_records[tid]
+                        if rec.get("worker") != worker:
+                            rec["worker"] = worker
+                            self._state_dirty = True
             self._mark_work_active(card, now)
         self._persist_state(force=True)
 
@@ -1187,9 +1291,30 @@ class MultiCardService:
         gpu = self.task_map.get(task_id)
         return self.cards.get(gpu) if gpu is not None else None
 
-    def map_task(self, task_id: str, gpu: int) -> None:
+    def map_task(self, task_id: str, gpu: int, worker: int | None = None) -> None:
         if task_id:
             self.task_map[task_id] = gpu
+            if worker is not None:
+                card = self.cards.get(gpu)
+                n = len(card.spec.worker_specs()) if card else 0
+                if n <= 0:
+                    worker = 0
+                elif worker < 0 or worker >= n:
+                    worker = 0
+                self.task_worker[task_id] = worker
+
+    def worker_spec_for_task(self, task_id: str, card: CardState | None = None) -> WorkerSpec | None:
+        if card is None:
+            card = self.card_for_task(task_id)
+        if card is None:
+            return None
+        specs = card.spec.worker_specs()
+        if not specs:
+            return None
+        idx = self.task_worker.get(task_id, 0)
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(specs):
+            idx = 0
+        return specs[idx]
 
     # ── 卡状态机 ────────────────────────────────────────────────
     async def _fail_activation(self, card: CardState, lease: Lease, message: str) -> None:
@@ -1296,7 +1421,8 @@ class MultiCardService:
                     acquired = None
                     return
                 try:
-                    await self.control_client.load(card.spec)
+                    for worker in card.spec.worker_specs():
+                        await self.control_client.load(worker)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1395,19 +1521,24 @@ class MultiCardService:
             raise
 
     async def _warm_engine_ready(self, card: CardState, retries: int = 1) -> bool:
-        """warm 复用/存活判断：容器可访问、模型仍驻留且控制面状态为 loaded。"""
+        """warm 复用/存活判断：该卡所有模型实例均 loaded 才视为健康。"""
         attempts = max(1, int(retries))
         for i in range(attempts):
-            try:
-                health = await self.control_client.health(card.spec)
-            except Exception:  # noqa: BLE001
-                health = None
-            if (
-                isinstance(health, dict)
-                and health.get("ok") is True
-                and health.get("model_loaded") is True
-                and str(health.get("state") or "") == "loaded"
-            ):
+            all_loaded = True
+            for worker in card.spec.worker_specs():
+                try:
+                    health = await self.control_client.health(worker)
+                except Exception:  # noqa: BLE001
+                    health = None
+                if not (
+                    isinstance(health, dict)
+                    and health.get("ok") is True
+                    and health.get("model_loaded") is True
+                    and str(health.get("state") or "") == "loaded"
+                ):
+                    all_loaded = False
+                    break
+            if all_loaded:
                 return True
             if i + 1 < attempts:
                 await asyncio.sleep(0.2)
@@ -1714,12 +1845,21 @@ class MultiCardService:
         )
 
     async def _poll_card(self, gpu: int, card: CardState) -> None:
-        try:
-            r = await self.control_client_http_get(f"{card.spec.api_url}/api/tasks")
-            data = r.json()
-        except Exception:
-            return
-        if not isinstance(data, list):
+        items: list[tuple[int, dict]] = []
+        ok_workers = 0
+        for idx, worker in enumerate(card.spec.worker_specs()):
+            try:
+                r = await self.control_client_http_get(f"{worker.api_url}/api/tasks")
+                data = r.json()
+            except Exception:
+                continue
+            if not isinstance(data, list):
+                continue
+            ok_workers += 1
+            for task in data:
+                if isinstance(task, dict):
+                    items.append((idx, task))
+        if ok_workers == 0:
             return
         now = self._clock()
         stale_before = now - max(3.0, self.settings.task_poll_s * 3)
@@ -1727,22 +1867,21 @@ class MultiCardService:
         async with self._lock:
             was_busy = card.busy
             seen: set[str] = set()
-            for task in data:
-                if not isinstance(task, dict):
-                    continue
+            for idx, task in items:
                 tid = task.get("task_id")
                 if not isinstance(tid, str) or not tid:
                     continue
                 seen.add(tid)
                 self.task_map[tid] = gpu
+                self.task_worker[tid] = idx
                 card.task_since.setdefault(tid, now)
                 card.task_last_seen[tid] = now
                 rec_task = dict(task)
                 prev_rec = self.task_records.get(tid)
                 prev_task = prev_rec.get("task") if isinstance(prev_rec, dict) else None
-                if prev_task != rec_task:
+                if prev_task != rec_task or not isinstance(prev_rec, dict) or prev_rec.get("worker") != idx:
                     new_rec = dict(prev_rec) if isinstance(prev_rec, dict) else {}
-                    new_rec.update({"task": rec_task, "gpu": gpu, "updated_at": now})
+                    new_rec.update({"task": rec_task, "gpu": gpu, "worker": idx, "updated_at": now})
                     self.task_records[tid] = new_rec
                     self._state_dirty = True
                     if str(rec_task.get("status") or "") in ("completed", "failed") and (
@@ -1816,6 +1955,7 @@ class MultiCardService:
                             self._state_dirty = True
                         if self.task_map.get(tid) == gpu:
                             self.task_map.pop(tid, None)
+                        self.task_worker.pop(tid, None)
                     if (
                         self.settings.center_placement
                         and tid in self.task_objects
@@ -2344,7 +2484,7 @@ class MultiCardService:
                 "active": int(card.running_tasks),
                 "queue": int(card.queued_tasks),
                 "oldest_wait_s": round(oldest_wait, 3),
-                "workers": int(self.settings.workers),
+                "workers": int(self.card_capacity(card)),
                 "available": bool(available),
                 "loaded": bool(loaded),
                 "actual_gpus": [gpu] if loaded else [],
@@ -2408,7 +2548,7 @@ class MultiCardService:
             expected_model=self.settings.engine,
             known_gpus=set(self.cards),
             allowed_gpus=self.config.allowed_gpus,
-            workers=self.settings.workers,
+            workers={g: self.card_capacity(c) for g, c in self.cards.items()},
             mem_budget_mb=self.settings.mem_budget_mb,
         )
         card = self.cards[req.gpu]

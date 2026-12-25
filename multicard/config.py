@@ -10,6 +10,18 @@ from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
+class WorkerSpec:
+    """单张物理 GPU 上的一个 MinerU 模型实例（一容器/业务口/控制口）。"""
+    gpu: int
+    api_url: str
+    control_url: str
+    control_token: str
+    container: str = ""
+    host_output_dir: str = ""
+    concurrency: int = 2
+
+
+@dataclass(frozen=True)
 class CardSpec:
     gpu: int
     api_url: str
@@ -17,6 +29,23 @@ class CardSpec:
     control_token: str
     container: str = ""
     host_output_dir: str = ""  # 宿主机挂载的引擎 /app/output 目录（停容器后只读服务用）
+    workers: tuple[WorkerSpec, ...] = ()
+
+    def worker_specs(self) -> tuple[WorkerSpec, ...]:
+        """本卡的所有模型实例；旧配置自动退化为单实例。"""
+        if self.workers:
+            return self.workers
+        return (WorkerSpec(
+            gpu=self.gpu, api_url=self.api_url, control_url=self.control_url,
+            control_token=self.control_token, container=self.container,
+            host_output_dir=self.host_output_dir, concurrency=1,
+        ),)
+
+    def capacity(self, legacy_workers: int) -> int:
+        """对外声明的每卡并发容量：多实例配置按实例并发求和；旧配置沿用 workers。"""
+        if not self.workers:
+            return max(1, int(legacy_workers))
+        return max(1, sum(max(1, int(w.concurrency)) for w in self.workers))
 
 
 @dataclass(frozen=True)
@@ -135,6 +164,25 @@ def _loopback_http_url(url: str) -> bool:
     return parts.scheme == "http" and host in ("127.0.0.1", "localhost", "::1") and bool(parts.port)
 
 
+def _validate_worker_urls(label: str, api_url: str, control_url: str, token: str) -> None:
+    if not _loopback_http_url(api_url):
+        raise ValueError(f"{label}.api_url 必须是回环 http 地址")
+    if not _loopback_http_url(control_url):
+        raise ValueError(f"{label}.control_url 必须是回环 http 地址")
+    if not token:
+        raise ValueError(f"{label}.control_token 不能为空")
+
+
+def _validate_container_name(label: str, container: str) -> None:
+    if container and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", container):
+        raise ValueError(f"{label}.container 非法")
+
+
+def _validate_host_output_dir(label: str, host_output_dir: str) -> None:
+    if host_output_dir and not host_output_dir.startswith("/"):
+        raise ValueError(f"{label}.host_output_dir 必须是绝对路径")
+
+
 def load_cards(path: str | Path) -> dict[int, CardSpec]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("cards"), dict):
@@ -148,21 +196,51 @@ def load_cards(path: str | Path) -> dict[int, CardSpec]:
             raise ValueError(f"cards[{key}].gpu 必须是非负整数")
         if gpu in cards:
             raise ValueError(f"重复的 GPU 配置: {gpu}")
+        raw_workers = value.get("workers")
+        if raw_workers is not None:
+            if not isinstance(raw_workers, list) or not raw_workers:
+                raise ValueError(f"cards[{key}].workers 必须是非空数组")
+            workers: list[WorkerSpec] = []
+            containers: set[str] = set()
+            for idx, item in enumerate(raw_workers):
+                label = f"cards[{key}].workers[{idx}]"
+                if not isinstance(item, dict):
+                    raise ValueError(f"{label} 必须是对象")
+                api_url = str(item.get("api_url") or "").rstrip("/")
+                control_url = str(item.get("control_url") or "").rstrip("/")
+                token = str(item.get("control_token") or "")
+                container = str(item.get("container") or "").strip()
+                host_output_dir = str(item.get("host_output_dir") or "").strip().rstrip("/")
+                _validate_worker_urls(label, api_url, control_url, token)
+                _validate_container_name(label, container)
+                _validate_host_output_dir(label, host_output_dir)
+                if container:
+                    if container in containers:
+                        raise ValueError(f"{label}.container 重复: {container}")
+                    containers.add(container)
+                raw_conc = item.get("concurrency", 2)
+                if isinstance(raw_conc, bool) or not isinstance(raw_conc, int) or raw_conc < 1 or raw_conc > 16:
+                    raise ValueError(f"{label}.concurrency 必须在 1..16")
+                workers.append(WorkerSpec(
+                    gpu=gpu, api_url=api_url, control_url=control_url,
+                    control_token=token, container=container,
+                    host_output_dir=host_output_dir, concurrency=raw_conc,
+                ))
+            first = workers[0]
+            cards[gpu] = CardSpec(
+                gpu=gpu, api_url=first.api_url, control_url=first.control_url,
+                control_token=first.control_token, container=first.container,
+                host_output_dir=first.host_output_dir, workers=tuple(workers),
+            )
+            continue
         api_url = str(value.get("api_url") or "").rstrip("/")
         control_url = str(value.get("control_url") or "").rstrip("/")
-        if not _loopback_http_url(api_url):
-            raise ValueError(f"cards[{key}].api_url 必须是回环 http 地址")
-        if not _loopback_http_url(control_url):
-            raise ValueError(f"cards[{key}].control_url 必须是回环 http 地址")
         token = str(value.get("control_token") or "")
-        if not token:
-            raise ValueError(f"cards[{key}].control_token 不能为空")
         container = str(value.get("container") or "").strip()
-        if container and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", container):
-            raise ValueError(f"cards[{key}].container 非法")
         host_output_dir = str(value.get("host_output_dir") or "").strip().rstrip("/")
-        if host_output_dir and not host_output_dir.startswith("/"):
-            raise ValueError(f"cards[{key}].host_output_dir 必须是绝对路径")
+        _validate_worker_urls(f"cards[{key}]", api_url, control_url, token)
+        _validate_container_name(f"cards[{key}]", container)
+        _validate_host_output_dir(f"cards[{key}]", host_output_dir)
         cards[gpu] = CardSpec(
             gpu=gpu, api_url=api_url, control_url=control_url,
             control_token=token, container=container,

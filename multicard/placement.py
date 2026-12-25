@@ -97,7 +97,7 @@ def parse_placement_headers(
     expected_model: str,
     known_gpus: set[int],
     allowed_gpus: tuple[int, ...] | list[int],
-    workers: int,
+    workers: int | Mapping[int, int],
     mem_budget_mb: int,
 ) -> PlacementRequest:
     placement_id = _header(headers, "X-Aster-Placement-Id")
@@ -132,7 +132,13 @@ def parse_placement_headers(
         mem_val = int(mem_raw)
     except (TypeError, ValueError):
         raise PlacementRejected(400, placement_id, "bad_mem_budget")
-    if workers_raw.startswith("-") or workers_val != int(workers):
+    if isinstance(workers, Mapping):
+        expected_workers = workers.get(gpu)
+        if expected_workers is None:
+            raise PlacementRejected(400, placement_id, "workers_mismatch")
+    else:
+        expected_workers = workers
+    if workers_raw.startswith("-") or workers_val != int(expected_workers):
         raise PlacementRejected(400, placement_id, "workers_mismatch")
     if mem_raw.startswith("-") or mem_val != int(mem_budget_mb):
         raise PlacementRejected(400, placement_id, "mem_budget_mismatch")

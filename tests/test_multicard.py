@@ -2254,3 +2254,237 @@ def test_hot_reuse_cleans_foreign_processes_on_target_gpu():
         await service.release_inflight(0)
         await service.release_placement_ref(0)
     asyncio.run(run())
+
+
+class FakeMultiControl:
+    """按 control_url 区分同卡多个模型实例的伪控制面。"""
+    def __init__(self):
+        self.loaded: set[str] = set()
+        self.loads: list[str] = []
+        self.unloads: list[str] = []
+
+    async def load(self, spec):
+        self.loads.append(spec.control_url)
+        self.loaded.add(spec.control_url)
+        return {"ok": True, "loaded": True}
+
+    async def unload(self, spec):
+        self.unloads.append(spec.control_url)
+        self.loaded.discard(spec.control_url)
+        return {"ok": True, "released": True}
+
+    async def health(self, spec):
+        loaded = spec.control_url in self.loaded
+        return {"ok": True, "model_loaded": loaded, "state": "loaded" if loaded else "unloaded"}
+
+    async def aclose(self):
+        pass
+
+
+def _multi_worker_spec(gpu: int = 0, out_a: str = "", out_b: str = "") -> CardSpec:
+    from multicard.config import WorkerSpec
+    workers = (
+        WorkerSpec(gpu=gpu, api_url="http://127.0.0.1:27860", control_url="http://127.0.0.1:27861",
+                   control_token="tok-a", container="mineru-web-0a", host_output_dir=out_a, concurrency=2),
+        WorkerSpec(gpu=gpu, api_url="http://127.0.0.1:27870", control_url="http://127.0.0.1:27871",
+                   control_token="tok-b", container="mineru-web-0b", host_output_dir=out_b, concurrency=2),
+    )
+    return CardSpec(gpu=gpu, api_url=workers[0].api_url, control_url=workers[0].control_url,
+                    control_token=workers[0].control_token, container=workers[0].container,
+                    host_output_dir=out_a, workers=workers)
+
+
+def test_load_cards_multi_worker_config(tmp_path):
+    import json
+    from multicard.config import load_cards
+
+    payload = {"cards": {"0": {"gpu": 0, "workers": [
+        {"api_url": "http://127.0.0.1:27860", "control_url": "http://127.0.0.1:27861",
+         "control_token": "a", "container": "mineru-web-0a", "host_output_dir": "/tmp/a", "concurrency": 2},
+        {"api_url": "http://127.0.0.1:27870", "control_url": "http://127.0.0.1:27871",
+         "control_token": "b", "container": "mineru-web-0b", "host_output_dir": "/tmp/b", "concurrency": 2},
+    ]}}}
+    p = tmp_path / "cards.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    cards = load_cards(p)
+    assert len(cards[0].worker_specs()) == 2
+    assert cards[0].capacity(2) == 4
+    # 重复容器拒绝
+    bad = {"cards": {"0": {"gpu": 0, "workers": [
+        {"api_url": "http://127.0.0.1:27860", "control_url": "http://127.0.0.1:27861",
+         "control_token": "a", "container": "same"},
+        {"api_url": "http://127.0.0.1:27870", "control_url": "http://127.0.0.1:27871",
+         "control_token": "b", "container": "same"},
+    ]}}}
+    p.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_cards(p)
+
+
+def test_multi_worker_capacity_heartbeat_placement_and_tasks(monkeypatch, tmp_path):
+    from multicard.placement import make_group_id, parse_placement_headers, PlacementRejected
+    from multicard.service import MultiCardService
+
+    async def run():
+        out_a = tmp_path / "wa"
+        out_b = tmp_path / "wb"
+        (out_a / "top_a").mkdir(parents=True)
+        (out_b / "top_b").mkdir(parents=True)
+        spec = _multi_worker_spec(0, str(out_a), str(out_b))
+        settings = _settings(center_placement=True, workers=2, per_card_capacity=2, auto_unload=False)
+        cfg = FakeConfig(allowed=(0,))
+        lease = FakeLeaseClient()
+        control = FakeMultiControl()
+        service = MultiCardService({0: spec}, settings, cfg, lease, control, clock=lambda: 1000.0)
+        card = service.cards[0]
+        assert service.card_capacity(card) == 4
+        hb = service.heartbeat_models()
+        assert len(hb) == 1 and hb[0]["workers"] == 4
+
+        headers = {
+            "X-Aster-Placement-Id": "plc_m1", "X-Aster-Request-Id": "req-1", "X-Aster-Attempt-Id": "att-1",
+            "X-Aster-Model": "mineru", "X-Aster-Group-Id": make_group_id("OCR", [0]),
+            "X-Aster-Gpus": "[0]", "X-Aster-Workers": "4", "X-Aster-Mem-Budget-Mb": "0",
+        }
+        # workers 必须按卡容量 4 校验
+        parse_placement_headers(headers, domain="OCR", expected_model="mineru",
+                                known_gpus={0}, allowed_gpus=(0,), workers={0: 4}, mem_budget_mb=0)
+        with pytest.raises(PlacementRejected):
+            parse_placement_headers(headers, domain="OCR", expected_model="mineru",
+                                    known_gpus={0}, allowed_gpus=(0,), workers={0: 2}, mem_budget_mb=0)
+
+        # 激活冷加载：两个模型实例都要 /control/load
+        card = await service.acquire_for_work()
+        assert card.model_state == "ready"
+        assert sorted(control.loads) == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
+        assert await service._warm_engine_ready(card) is True
+        control.loaded.discard("http://127.0.0.1:27871")
+        assert await service._warm_engine_ready(card) is False
+
+        # 任务归属 worker：登记/负载均衡/持久记录/输出目录按 worker 区分
+        await service.register_tasks(0, ["t_a", "t_b"], worker=0)
+        await service.register_tasks(0, ["t_b"], worker=1)
+        assert service.task_worker["t_a"] == 0 and service.task_worker["t_b"] == 1
+        idx = await service.acquire_worker(card)
+        assert idx == 0  # 两个 worker 当前 active 都为0，等负载下取 0
+        await service.release_worker_inflight(0, idx)
+        card.tasks["t_a"] = "processing"
+        card.tasks["t_b"] = "completed"
+        idx2 = await service.acquire_worker(card)
+        assert idx2 == 1
+        await service.release_worker_inflight(0, idx2)
+        service.task_records["t_a"]["task"]["result_path"] = "./output/top_a/vlm"
+        service.task_records["t_b"]["task"]["result_path"] = "./output/top_b/vlm"
+        assert service.task_top_dir("t_a") == (out_a / "top_a").resolve()
+        assert service.task_top_dir("t_b") == (out_b / "top_b").resolve()
+        assert service.task_output_root("t_a") == out_a.resolve()
+        assert service.task_output_root("t_b") == out_b.resolve()
+
+        # 卸载遍历两个实例（重新标记双实例 loaded）
+        control.loaded.update({"http://127.0.0.1:27861", "http://127.0.0.1:27871"})
+        ok, err = await service._unload_model(card, timeout=5.0)
+        assert ok is True and err is None
+        assert sorted(control.unloads) == ["http://127.0.0.1:27861", "http://127.0.0.1:27871"]
+
+    asyncio.run(run())
+
+
+def test_proxy_multi_worker_upload_and_task_routing(monkeypatch):
+    import httpx
+    from multicard.app import create_app
+    from multicard.service import MultiCardService
+
+    async def run():
+        spec = _multi_worker_spec(0, "", "")
+        settings = _settings(status_token="ctrl-secret", center_placement=False, workers=2)
+        cfg = FakeConfig(allowed=(0,))
+        lease = FakeLeaseClient()
+        control = FakeMultiControl()
+        service = MultiCardService({0: spec}, settings, cfg, lease, control, clock=lambda: 1000.0)
+        seen = []
+
+        def handler(request: httpx.Request):
+            seen.append((request.url.port, request.url.path))
+            path = request.url.path
+            port = request.url.port
+            if path == "/api/upload_with_progress":
+                tid = "t_w0" if port == 27860 else "t_w1"
+                return httpx.Response(200, json={"task_ids": [tid]})
+            if path in ("/api/task/t_w0", "/api/task/t_w1"):
+                tid = path.rsplit("/", 1)[-1]
+                return httpx.Response(200, json={"task_id": tid, "status": "completed"})
+            if path == "/api/tasks":
+                tid = "t_w0" if port == 27860 else "t_w1"
+                return httpx.Response(200, json=[{"task_id": tid, "status": "processing"}])
+            return httpx.Response(404, json={"error": "not found"})
+
+        proxy_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_app(service, settings, proxy_client=proxy_client)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://ctrl") as client:
+            try:
+                r = await client.post("/api/upload_with_progress", content=b"x",
+                                      headers={"content-type": "multipart/form-data; boundary=x"})
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w0"]
+                r = await client.post("/api/upload_with_progress", content=b"x",
+                                      headers={"content-type": "multipart/form-data; boundary=x"})
+                assert r.status_code == 200 and r.json()["task_ids"] == ["t_w1"]
+                assert service.task_worker["t_w0"] == 0 and service.task_worker["t_w1"] == 1
+
+                r = await client.get("/api/task/t_w1")
+                assert r.status_code == 200 and seen[-1] == (27870, "/api/task/t_w1")
+                r = await client.get("/api/tasks")
+                assert r.status_code == 200
+                assert sorted(t["task_id"] for t in r.json()) == ["t_w0", "t_w1"]
+                # 任务映射指向正确模型实例
+                assert service.task_worker["t_w0"] == 0 and service.task_worker["t_w1"] == 1
+            finally:
+                await proxy_client.aclose()
+
+    asyncio.run(run())
+
+
+def test_multi_worker_stop_container_stops_every_worker_and_confirms(monkeypatch):
+    from multicard.service import MultiCardService
+
+    async def run():
+        spec = _multi_worker_spec(0)
+        settings = _settings(full_vram_release=True, workers=2)
+        control = FakeMultiControl()
+        service = MultiCardService({0: spec}, settings, FakeConfig(allowed=(0,)),
+                                   FakeLeaseClient(), control, clock=lambda: 1000.0)
+        card = service.cards[0]
+        calls = []
+
+        class Proc:
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            return Proc()
+
+        async def fake_running(container):
+            return True
+
+        confirmed = {"n": 0}
+
+        async def fake_confirm(c):
+            confirmed["n"] += 1
+            return True
+
+        async def fake_sleep(_s):
+            return None
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(service, "_container_running", fake_running)
+        monkeypatch.setattr(service, "_confirm_vram_released", fake_confirm)
+        assert await service._stop_container(card) is True
+        stopped = [c[-1] for c in calls if c[:2] == ("docker", "stop")]
+        assert stopped == ["mineru-web-0a", "mineru-web-0b"]
+        assert confirmed["n"] == 1
+
+    asyncio.run(run())
