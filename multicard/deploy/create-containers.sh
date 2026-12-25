@@ -10,7 +10,7 @@ run_card() {
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" --restart unless-stopped \
     --gpus "\"device=$gpu\"" \
-    --ipc=host --shm-size=32g --memory=16g --cpus=4 \
+    --ipc=host --shm-size=32g --memory=24g --cpus=4 \
     -p "127.0.0.1:${apiport}:7860" -p "127.0.0.1:${ctlport}:7861" \
     -v "/opt/mineru/web_mineru-${idx}/output:/app/output" \
     -v "/opt/mineru/web_mineru-${idx}/config:/app/config" \

@@ -124,7 +124,7 @@ src/control/ service.py(控制状态机/计数/load-unload) · mineru_backend.py
 - **docker 构建四坑**：①必须 `DOCKER_BUILDKIT=0`；②容器只有 `python3`（CMD 用 python3）；③apt 步骤用 `|| true` 允许失败（容器内 apt http method DNS 异常，python/pip 正常，vlm-engine 不依赖 libgl/fonts）；④4.x 文件类型用 `mineru.filetypes` 常量（无点），检查用 `suffix.lower().lstrip(".")`。
 - Dockerfile `COPY` 了 `gradio_app.py`、`src/`、`static/`、`config/`、`CHANGELOG.md`——**新增顶层 `.py` 入口或资源需同步更新 docker/Dockerfile 与 docker/compose.yaml**。
 - 全局用户指令要求：项目有修改时同步更新 `NOTICE` 文件（v0.7.0 起已建，记录 mineru/vllm 等第三方组件）。
-- 显存敏感：单 GPU 互斥（vllm 预分配），启动前必须停其他占显存容器；4.x 小模型 ONNX CPU，VLM vLLM；容器内存限 16G，`ipc: host` + `shm_size: 32gb`。
+- 显存敏感：单 GPU 互斥（vllm 预分配），启动前必须停其他占显存容器；4.x 小模型 ONNX CPU，VLM vLLM；容器内存限 24G，`ipc: host` + `shm_size: 32gb`。
 - 任何对外发布/版本变更，参考现有 `RELEASE_vX.Y.Z.md` 与 `CHANGELOG.md` 的格式续写。
 - **`QWEN.md` 内容已过时**（仍描述 v0.7.0 前的多后端 Pipeline/VLM Transformers/VLM SgLang 架构），以本文件（CLAUDE.md）与 CHANGELOG.md 为准；改架构时如保留 QWEN.md 需同步更新。
 - `docs/` 下多份分析文档（`vlm_sglang_engine_scheduling.md`、`model_loading_analysis.md` 等）写于 sglang 时代，引用前注意时效；`docker/README.md` 里 “`FROM mineru:latest`” 与实际 `FROM mineru-base:4.4` 不一致，以 Dockerfile 为准。

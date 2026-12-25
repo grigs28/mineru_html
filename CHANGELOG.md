@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.2.96] - 2026-12-25
+
+### ⚙️ MinerU 容器内存上限 16G → 24G
+- 根因：16G cgroup 上限下 `loaded_hot` 空闲已占约 11GiB，大 PDF/2 并发峰值超过 16GiB 触发内核 OOM kill（exit 137）并导致容器重启后 `control_unloaded` 级联
+- 调整：`docker/compose.yaml` `deploy.resources.limits.memory` 与 `multicard/deploy/create-containers.sh` `--memory` 改为 24G（`MemorySwap=48G`），并同步 `CLAUDE.md`；生产 70/71 的 `mineru-web*` 容器使用 `docker update --memory 24g --memory-swap 48g` 生效
+- 说明：24G 为单容器上限（70 两卡最坏约 48Gi，仍在主机可用内存内）；后续需配合控制器 ready 健康校验避免 OOM 重启级联
+
 ## [1.2.95] - 2026-12-23
 
 ### 🐛 修复 08 UI 任务列表/详情长时间空白（/api/tasks 串行详情查询超时）
